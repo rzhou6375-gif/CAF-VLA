@@ -1,0 +1,134 @@
+run_id: caf_vla_robocasa_7d
+run_root_dir: runs/stage1
+seed: 42
+
+framework:
+  name: QwenGR00T
+  deepstack_idx: 0
+  visual_tap: "pre_merger"
+  load_vlact_pretrained_ditb: false
+  vlact_pretrained_ckpt: DATA/VLAct_Qwen3_Pretrain/checkpoints/steps_100000_pytorch_model.pt
+  vlact_expected_sha256: "5da4b96f9c923eabf35b7ac4c8928bef847266a044dbb8a239e3696aa305095d"
+  qwenvl:
+    base_vlm: DATA/Qwen3-VL-4B-Instruct
+    attn_implementation: sdpa
+    vl_hidden_dim: 2560
+  action_model:
+    action_model_type: DiT-B
+    hidden_size: 1024
+    action_hidden_dim: 1024
+    add_pos_embed: true
+    max_seq_len: 1024
+    action_dim: 7
+    state_dim: 11
+    action_horizon: 16
+    repeated_diffusion_steps: 8
+    noise_beta_alpha: 1.5
+    noise_beta_beta: 1.0
+    noise_s: 0.999
+    num_timestep_buckets: 1000
+    num_inference_timesteps: 4
+    num_target_vision_tokens: 32
+    diffusion_model_cfg:
+      cross_attention_dim: 2560
+      dropout: 0.1
+      final_dropout: true
+      interleave_self_attention: true
+      norm_type: "ada_norm"
+      num_layers: 16
+      output_dim: 1024
+      positional_embeddings: null
+
+datasets:
+  vla_data:
+    include_state: true
+    obs_image_size: [256, 256]
+    per_device_batch_size: 16
+    num_workers: 2
+    num_views: 3
+    fit_stats_file: "fit_stats_singletask.json"
+    sampling_alpha: 1.0
+    augment_train: false
+    aug_pad_agentview: 0
+    aug_pad_wrist: 0
+    aug_p_crop: 0.0
+    aug_p_color: 0.0
+    tasks: []
+    n_fit_per_task: 50
+    n_holdout_per_task: 0
+
+trainer:
+  max_train_steps: 75000
+  expected_global_batch: 64
+  save_milestones: [75000]
+  num_warmup_steps: 3750
+  logging_frequency: 50
+  gradient_accumulation_steps: 2
+  gradient_checkpointing: true
+  max_grad_norm: 1.0
+  vision_train_mode: "full"
+  unfreeze_vit_last_n: 0
+  freeze_modules: ""
+  action_ema_decay: 0.0
+  action_ema_warmup: false
+  learning_rate:
+    base: 1.0e-5
+    qwen_vl_interface: 1.0e-5
+    vit_unfrozen: 5.0e-6
+    action_model: 1.0e-4
+  lr_scheduler_type: cosine_with_min_lr
+  scheduler_specific_kwargs:
+    min_lr_rate: 0.10
+  optimizer:
+    name: AdamW
+    betas: [0.9, 0.95]
+    eps: 1.0e-8
+    weight_decay: 0.01
+    decoupled_weight_decay: true
+
+stage2_fast:
+  tier: "M-4L"
+  mode: "dual_gated_e2e"
+  d_cond: 128
+  train_horizon: 8
+  clamp_tail_anchor: false
+  bounded_free_head: true
+  free_bound_quantile: 0.95
+  vis_bottleneck_rank: 0
+  ctx_direct_proj: true
+  per_robot_scale: false
+  include_robot_id: false
+  visual_readout_mode: "regime_split_gated"
+  use_plan_kv: true
+  plan_kv_mode: "bounded_local_delta"
+  plan_window_back: 1
+  plan_window_fwd: 2
+  plan_kv_beta_init: 0.05
+  p_plan_drop: 0.0
+  p_live_delta_drop: 0.0
+  role_attn_mask: false
+  detach_gate_in_mix: false
+  lambda_branch: 0.0
+  cross_attn_drop: 0.0
+  p_ctx_drop: 0.0
+  p_proprio_drop: 0.0
+  p_vis_tok_drop: 0.0
+  attn_drop: 0.10
+  ffn_drop: 0.10
+  num_cached_rollouts_k: 4
+  epochs: 25
+  save_epochs: []
+  batch_size: 64
+  lr: 3.0e-4
+  weight_decay: 0.05
+  lambda_q: 0.05
+  ema_decay: 0.999
+  ema_warmup: true
+  sampling_alpha: 1.0
+  fit_stats_file: "fit_stats_singletask.json"
+
+eval:
+  exec_horizon_primary: 8
+  pool_dev_n: 50
+  pool_test_n: 50
+  allow_tf32: false

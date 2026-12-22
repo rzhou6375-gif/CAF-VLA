@@ -1,0 +1,10 @@
+--extra-index-url https://download.pytorch.org/whl/cu129
+torch==2.8.0+cu129
+torchvision==0.23.0+cu129
+numpy>=1.26,<2
+h5py>=3.10
+scipy>=1.11
+pytest>=8
+pillow>=10
+pyyaml>=6
+huggingface-hub>=0.34,<1
