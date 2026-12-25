@@ -870,7 +870,7 @@ def download_assets(data_dir, include_sam3=False, skip_rua=False, offline=False,
         raise ValueError("ResNet-18 checksum mismatch")
     for repo, folder in models:
         verify_model(folder, repo, api, revisions.get(repo))
-    if kitchen and (not skip_raw):
+    if kitchen:
         unpack_kitchen(raw, Path(kitchen))
 
 

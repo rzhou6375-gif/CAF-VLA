@@ -144,7 +144,7 @@ def main():
                 results[key] = {}
                 for label, kind in DIAGNOSTICS.items():
                     ref.use_cmd = kind == "vla_cmd"
-                    steps = len(ref.cmd) if ref.use_cmd else len(ref.motion)
+                    steps = len(ref.motion)
                     env = _make_eval_env_from_manifest(manifest, task, max_steps=steps)
                     try:
                         results[key][label] = run_single_episode_lockstep(

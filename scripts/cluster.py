@@ -43,8 +43,8 @@ def _resolve_results_repo(explicit=""):
 
 
 def redact(text):
-    for key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "MS_TOKEN", "GITHUB_TOKEN", "WANDB_API_KEY"):
-        value = os.environ.get(key)
+    for key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "MS_TOKEN", "GITHUB_TOKEN", "SWANLAB_API_KEY", "WANDB_API_KEY"):
+        value = (os.environ.get(key) or "").strip()
         if value:
             for secret in (quote(value, safe=""), value):
                 text = text.replace(secret, "[redacted]")
@@ -357,6 +357,7 @@ def slot_env(ids, slot, base=None):
     ids = resolve_gpu_indices(ids, uuid_map=env.get("CAF_GPU_UUID_MAP"))
     prefix = Path("/tmp") / f"caf_{os.getpid()}_{slot}_{ids[0]}"
     port = find_free_port_block()
+    _sl_default = "online" if env.get("SWANLAB_API_KEY", "").strip() else "offline"
     env.update(
         CUDA_VISIBLE_DEVICES=",".join(ids),
         MASTER_PORT=str(port),
@@ -369,8 +370,10 @@ def slot_env(ids, slot, base=None):
         PYTHONUNBUFFERED="1",
         TOKENIZERS_PARALLELISM="false",
         OMP_NUM_THREADS="4",
-        WANDB_MODE=env.get("WANDB_MODE", "offline"),
+        SWANLAB_MODE=env.get("SWANLAB_MODE", _sl_default),
+        SWANLAB_ON_ONLINE_ERROR=env.get("SWANLAB_ON_ONLINE_ERROR", "offline"),
     )
+    env.pop("SWANLAB_DISABLED", None)
     env.pop("WANDB_DISABLED", None)
     if env.get("CAF_SKIP_EGL_ENV") != "1":
         configure_egl_env(ids[0], env)
@@ -660,7 +663,7 @@ def artifacts(directory, *, slow=None):
         slow = directory.name == "slow" or directory.parent.parent.name == "slow"
     batches = set()
     for path in sorted(directory.rglob("*")):
-        if any(p.startswith((".", "resume_state")) or p in ("server_logs", "wandb")
+        if any(p.startswith((".", "resume_state")) or p in ("server_logs", "wandb", "swanlog")
                for p in path.relative_to(directory).parts):
             continue
         if path.name.endswith(".failures") and path.is_dir():
@@ -976,7 +979,7 @@ class HuggingFaceResultsSync:
                     if name.startswith(("opt:", "producer_slow:")):
                         continue
                     path = (self.root / name.removeprefix("<ROOT>/")) if name.startswith("<ROOT>/") else Path(name)
-                    if "wandb" in path.parts:
+                    if "wandb" in path.parts or "swanlog" in path.parts:
                         continue
                     if path.is_relative_to(self.root / "features") and path.name.endswith(".c1.json"):
                         if path.is_file():
@@ -1398,7 +1401,10 @@ def run_streaming(command, env, log, cancelled):
         env["HF_HUB_OFFLINE"] = "1"
         env["TRANSFORMERS_OFFLINE"] = "1"
         env["HF_DATASETS_OFFLINE"] = "1"
-        env["WANDB_MODE"] = env.get("WANDB_MODE", "offline")
+        _sl_default = "online" if env.get("SWANLAB_API_KEY", "").strip() else "offline"
+        env["SWANLAB_MODE"] = env.get("SWANLAB_MODE", _sl_default)
+        env.setdefault("SWANLAB_ON_ONLINE_ERROR", "offline")
+        env.pop("SWANLAB_DISABLED", None)
         env.pop("WANDB_DISABLED", None)
     elif "--offline" in command.args:
         env = dict(env)
@@ -1848,58 +1854,116 @@ class Queue:
 class OptionalWandbRun:
     def __init__(self, *, project, name, log_dir, config=None, enabled=True):
         self._run = None
+        self._backend = None
         if not enabled:
             return
-        if os.environ.get("WANDB_DISABLED", "").strip().lower() in ("1", "true", "yes"):
+        if (
+            os.environ.get("SWANLAB_DISABLED", "").strip().lower() in ("1", "true", "yes")
+            or os.environ.get("WANDB_DISABLED", "").strip().lower() in ("1", "true", "yes")
+        ):
             return
-        mode = os.environ.get("WANDB_MODE", "offline").strip().lower() or "offline"
-        if mode == "disabled":
+        api_key = os.environ.get("SWANLAB_API_KEY", "").strip()
+        raw_mode = os.environ.get("SWANLAB_MODE", "").strip().lower()
+        if raw_mode == "disabled":
             return
+        if raw_mode in ("cloud", "online"):
+            mode = "online"
+        elif raw_mode in ("offline", "local"):
+            mode = raw_mode
+        else:
+            mode = "online" if api_key else "offline"
         try:
-            import wandb
+            import swanlab
         except Exception:
             return
-        wdir = Path(os.environ.get("WANDB_DIR", "") or (Path(log_dir) / "wandb"))
-        wdir.mkdir(parents=True, exist_ok=True)
-        os.environ.setdefault("WANDB_SILENT", "true")
-        def _try_init(m):
-            kw = dict(
-                project=os.environ.get("WANDB_PROJECT", "") or str(project),
-                name=str(name),
-                dir=str(wdir),
-                config=dict(config) if isinstance(config, dict) else None,
-                mode=m,
-                reinit="finish_previous",
-            )
-            if m == "online":
-                _settings_cls = getattr(wandb, "Settings", None)
-                if callable(_settings_cls):
-                    try:
-                        kw["settings"] = _settings_cls(init_timeout=15)
-                    except Exception:
-                        pass
-            try:
-                return wandb.init(**kw)
-            except (TypeError, ValueError):
-                kw["reinit"] = True
+        sdir = Path(os.environ.get("SWANLAB_LOG_DIR", "").strip() or (Path(log_dir) / "swanlog"))
+        try:
+            sdir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return
+        os.environ.setdefault("SWANLAB_ON_ONLINE_ERROR", "offline")
+        if (
+            mode == "online"
+            and os.environ.get("SWANLAB_SKIP_NET_PROBE", "0").strip() != "1"
+            and getattr(swanlab, "__file__", None)
+        ):
+            if not api_key and not (Path.home() / ".swanlab").exists():
+                mode = "offline"
+            else:
+                from urllib.parse import urlparse
+
                 try:
-                    return wandb.init(**kw)
-                except (TypeError, ValueError):
-                    if "settings" in kw:
-                        kw.pop("settings", None)
-                        return wandb.init(**kw)
-                    raise
+                    proxy_u = (
+                        os.environ.get("HTTPS_PROXY")
+                        or os.environ.get("https_proxy")
+                        or os.environ.get("HTTP_PROXY")
+                        or os.environ.get("http_proxy")
+                        or ""
+                    ).strip()
+                    target_u = proxy_u if proxy_u else (os.environ.get("SWANLAB_API_HOST", "").strip() or "https://api.swanlab.cn")
+                    parsed = urlparse(target_u if "://" in target_u else f"https://{target_u}")
+                    host = parsed.hostname or "api.swanlab.cn"
+                    port = parsed.port or (443 if parsed.scheme != "http" else 80)
+                    with socket.create_connection((host, int(port)), timeout=3.0):
+                        pass
+                except (OSError, ValueError):
+                    mode = "offline"
+
+        def _try_init(m):
+            get_run = getattr(swanlab, "get_run", None)
+            if callable(get_run):
+                try:
+                    prev = get_run()
+                    if prev is not None:
+                        fin_prev = getattr(prev, "finish", None) or getattr(swanlab, "finish", None)
+                        if callable(fin_prev):
+                            fin_prev()
+                except Exception:
+                    pass
+            if m == "online" and api_key and hasattr(swanlab, "login"):
+                try:
+                    swanlab.login(api_key=api_key, save=False)
+                except TypeError:
+                    swanlab.login(api_key=api_key)
+            kw = dict(
+                project=os.environ.get("SWANLAB_PROJECT", "") or str(project),
+                name=str(name),
+                log_dir=str(sdir),
+                config=dict(config) if isinstance(config, dict) else {},
+                mode=m,
+                reinit=True,
+                on_online_error="offline",
+            )
+            try:
+                return swanlab.init(**kw)
+            except TypeError:
+                kw_leg = dict(
+                    project=kw["project"],
+                    experiment_name=kw["name"],
+                    logdir=kw["log_dir"],
+                    config=kw["config"],
+                    mode=kw["mode"],
+                )
+                try:
+                    return swanlab.init(**kw_leg)
+                except TypeError:
+                    kw_leg.pop("logdir", None)
+                    return swanlab.init(**kw_leg)
 
         try:
             self._run = _try_init(mode)
+            self._backend = swanlab
         except Exception:
             if mode == "online":
                 try:
                     self._run = _try_init("offline")
+                    self._backend = swanlab
                 except Exception:
                     self._run = None
+                    self._backend = None
             else:
                 self._run = None
+                self._backend = None
 
     def log(self, metrics, step=None):
         if self._run is None or not isinstance(metrics, dict):
@@ -1915,10 +1979,12 @@ class OptionalWandbRun:
         if not payload:
             return
         try:
-            if step is None:
-                self._run.log(payload)
-            else:
-                self._run.log(payload, step=int(step))
+            log_fn = getattr(self._run, "log", None) or getattr(self._backend, "log", None)
+            if callable(log_fn):
+                if step is None:
+                    log_fn(payload)
+                else:
+                    log_fn(payload, step=int(step))
         except Exception:
             pass
 
@@ -1926,6 +1992,7 @@ class OptionalWandbRun:
         if self._run is None or not isinstance(data, dict):
             return
         flat = {}
+        str_items = {}
         for k, v in data.items():
             if isinstance(v, bool):
                 flat[str(k)] = int(v)
@@ -1934,18 +2001,28 @@ class OptionalWandbRun:
                 if math.isfinite(fv):
                     flat[str(k)] = fv
             elif isinstance(v, str):
+                str_items[str(k)] = v
+        summary_obj = getattr(self._run, "summary", None)
+        if summary_obj is not None:
+            for k, v in {**flat, **str_items}.items():
                 try:
-                    self._run.summary[str(k)] = v
+                    summary_obj[k] = v
                 except Exception:
                     pass
-        if flat:
-            for k, v in flat.items():
-                try:
-                    self._run.summary[k] = v
-                except Exception:
-                    pass
+        payload = dict(flat)
+        if str_items and self._backend is not None:
+            text_cls = getattr(self._backend, "Text", None)
+            if callable(text_cls):
+                for k, v in str_items.items():
+                    try:
+                        payload[k] = text_cls(v, caption=k)
+                    except Exception:
+                        pass
+        if payload:
             try:
-                self._run.log(flat)
+                log_fn = getattr(self._run, "log", None) or getattr(self._backend, "log", None)
+                if callable(log_fn):
+                    log_fn(payload)
             except Exception:
                 pass
 
@@ -1953,10 +2030,16 @@ class OptionalWandbRun:
         if self._run is None or not rows:
             return
         try:
-            import wandb
-
-            tbl = wandb.Table(columns=list(columns), data=[list(r) for r in rows])
-            self._run.log({str(key): tbl})
+            cols = [str(c) for c in columns]
+            header = "| " + " | ".join(cols) + " |"
+            sep = "| " + " | ".join("---" for _ in cols) + " |"
+            body = ["| " + " | ".join(str(v) for v in r) + " |" for r in rows]
+            md = "\n".join([header, sep, *body])
+            text_cls = getattr(self._backend, "Text", None) if self._backend is not None else None
+            val = text_cls(md, caption=str(key)) if callable(text_cls) else md
+            log_fn = getattr(self._run, "log", None) or getattr(self._backend, "log", None)
+            if callable(log_fn):
+                log_fn({str(key): val})
         except Exception:
             pass
 
@@ -1964,10 +2047,16 @@ class OptionalWandbRun:
         if self._run is None:
             return
         try:
-            self._run.finish()
+            fin_fn = getattr(self._run, "finish", None) or getattr(self._backend, "finish", None)
+            if callable(fin_fn):
+                fin_fn()
         except Exception:
             pass
         self._run = None
+        self._backend = None
+
+
+OptionalSwanLabRun = OptionalWandbRun
 
 
 if __name__ == "__main__":

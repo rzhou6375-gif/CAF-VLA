@@ -286,7 +286,10 @@ def read_manifest(pack_dir):
     ):
         raise ValueError("Invalid pack manifest digest")
     if (
-        manifest.get("hardware_egl_verified") is False
+        (
+            manifest.get("hardware_egl_verified") is False
+            or ("hardware_egl_verified" in manifest and manifest.get("hardware_egl_verified") is not True)
+        )
         and os.environ.get("CAF_ALLOW_SOFTWARE_EGL", "0") != "1"
     ):
         raise ValueError("Pack was rendered with software EGL and cannot be used for formal training/eval")
@@ -428,6 +431,7 @@ class MimicGenStage1Dataset(Dataset):
         image = self._rgb[int(self._rgb_offsets[offset_index]) + t0]
         state_raw = grp["state_11d"][t0].astype(np.float32)
         state_norm = self.state_encoder.encode_state(state_raw, robot_name)[None, :]
+        base_padded = None
         if self.target_type == "cmd":
             raw_traj = grp["actions_cmd_7d"][t0 : t0 + self.action_horizon]
             chunk, valid = slice_action_chunk_with_mask(raw_traj, 0, self.action_horizon)
@@ -435,16 +439,29 @@ class MimicGenStage1Dataset(Dataset):
         elif self.target_type == "motion":
             raw_traj = grp["actions_motion_7d"][t0 : t0 + self.action_horizon]
             chunk, valid = slice_action_chunk_with_mask(raw_traj, 0, self.action_horizon)
+            if self.action_dim == 12:
+                base = grp["base_action"][t0 : t0 + self.action_horizon]
+                if base.shape != (int(valid.sum()), 5) or (not np.isfinite(base).all()):
+                    raise ValueError(
+                        "Base action rows do not match the arm trajectory or contain non-finite values"
+                    )
+                base_padded = np.pad(base, ((0, self.action_horizon - len(base)), (0, 0)), mode="edge")
+                base_drive = base_padded[:, 4] > 0.0
+                if np.any(base_drive):
+                    chunk = chunk.copy()
+                    chunk[base_drive, :6] = 0.0
             chunk[:, :6] = self.dm_norm.normalize(chunk[:, :6])
         else:
             raise ValueError(f"Unknown target_type: {self.target_type}")
         if self.action_dim == 12:
-            base = grp["base_action"][t0 : t0 + self.action_horizon]
-            if base.shape != (int(valid.sum()), 5) or (not np.isfinite(base).all()):
-                raise ValueError("Base action rows do not match the arm trajectory or contain non-finite values")
-            chunk = np.column_stack(
-                (chunk, np.pad(base, ((0, self.action_horizon - len(base)), (0, 0)), mode="edge"))
-            )
+            if base_padded is None:
+                base = grp["base_action"][t0 : t0 + self.action_horizon]
+                if base.shape != (int(valid.sum()), 5) or (not np.isfinite(base).all()):
+                    raise ValueError(
+                        "Base action rows do not match the arm trajectory or contain non-finite values"
+                    )
+                base_padded = np.pad(base, ((0, self.action_horizon - len(base)), (0, 0)), mode="edge")
+            chunk = np.column_stack((chunk, base_padded))
         item = {
             "image": image,
             "lang": self.langs[ep_i],

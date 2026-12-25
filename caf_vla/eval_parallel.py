@@ -1,5 +1,6 @@
 from __future__ import annotations
 import argparse
+import hashlib
 import json
 import os
 
@@ -831,7 +832,7 @@ def run_single_episode_lockstep(
             t_f0 = time.perf_counter()
             current = extract_11d_static_state(cur_pos, cur_quat, cur_grip)
             sp_cmd = (
-                np.r_[b_chunk_raw[h], g_cmd_slow, full_plan[h, 7:].cpu().numpy()]
+                np.r_[b_chunk_raw[h], g_cmd_slow, np.clip(full_plan[h, 7:].cpu().numpy(), -1.0, 1.0)]
                 if (rc and spec.rc_action_mode == "12d")
                 else np.r_[b_chunk_raw[h], g_cmd_slow]
             )
@@ -858,26 +859,28 @@ def run_single_episode_lockstep(
                 fast_lat_ms.append((time.perf_counter() - t_f0) * 1000.0)
         elif spec.policy_kind in ("vla_cmd", "vla_motion"):
             assert b_chunk_raw is not None
-            u6_pre_np = b_chunk_raw[h]
-            if (
-                spec.policy_kind == "vla_motion"
-                and swap_s_ctrl is not None
-                and (swap_b_old_cal is not None)
-                and (swap_b_new_cal is not None)
-                and (
-                    not (
-                        np.array_equal(swap_b_new_cal, swap_b_old_cal)
-                        and np.allclose(swap_s_ctrl, np.eye(6), atol=1e-12, rtol=0.0)
+            if spec.policy_kind == "vla_motion" and is_base_drive:
+                u6 = np.zeros(6, dtype=np.float32)
+            else:
+                u6_pre_np = b_chunk_raw[h]
+                if (
+                    spec.policy_kind == "vla_motion"
+                    and swap_s_ctrl is not None
+                    and (swap_b_old_cal is not None)
+                    and (swap_b_new_cal is not None)
+                    and (
+                        not (
+                            np.array_equal(swap_b_new_cal, swap_b_old_cal)
+                            and np.allclose(swap_s_ctrl, np.eye(6), atol=1e-12, rtol=0.0)
+                        )
                     )
-                )
-            ):
-                u6_pre_np = swap_b_new_cal + swap_s_ctrl @ (u6_pre_np - swap_b_old_cal)
-            u6 = np.clip(u6_pre_np, -1.0, 1.0)
+                ):
+                    u6_pre_np = swap_b_new_cal + swap_s_ctrl @ (u6_pre_np - swap_b_old_cal)
+                u6 = np.clip(u6_pre_np, -1.0, 1.0)
         elif spec.policy_kind == "vla_motion_track":
             assert motion_tracker is not None
             if is_base_drive:
-                assert b_chunk_raw is not None
-                u6 = np.clip(b_chunk_raw[h], -1.0, 1.0).astype(np.float32)
+                u6 = np.zeros(6, dtype=np.float32)
                 motion_tracker.reset_anchor(cur_pos, cur_quat)
             else:
                 dm_h = act_norm.unnormalize(pred_chunk_norm[h : h + 1, :6])[0]
@@ -886,12 +889,7 @@ def run_single_episode_lockstep(
             assert space_adapter is not None
             dm_h = act_norm.unnormalize(pred_chunk_norm[h : h + 1, :6])[0]
             if is_base_drive:
-                if b1 is not None:
-                    u6 = np.clip(b1.predict_np(dm_h), -1.0, 1.0).astype(np.float32)
-                else:
-                    u6 = np.clip(
-                        space_adapter.W0 @ (dm_h / space_adapter.scale) + space_adapter.b0, -1.0, 1.0
-                    ).astype(np.float32)
+                u6 = np.zeros(6, dtype=np.float32)
                 space_adapter._last_cmd = None
             else:
                 u6 = space_adapter.predict(dm_h)
@@ -988,7 +986,10 @@ def run_single_episode_lockstep(
                 else:
                     u6_unclipped = fast_model.compose_command(b_t_tensor, out, sigma_t, clip_bounds=False)[0]
                 if is_base_drive:
-                    u6_unclipped = b_t_tensor[0]
+                    if spec.policy_kind in ("cmd_fresh", "cmd_stale"):
+                        u6_unclipped = b_t_tensor[0]
+                    else:
+                        u6_unclipped = torch.zeros(6, device=device, dtype=torch.float32)
                 if not torch.isfinite(u6_unclipped).all():
                     raise FloatingPointError(
                         f"Non-finite pre-clip composed command on {task_name} seed={ep_seed} step={step}!"
@@ -1046,7 +1047,7 @@ def run_single_episode_lockstep(
                 f"Non-finite 7D control action on {task_name} seed={ep_seed} step={step}: {act_7d}"
             )
         if rc and spec.rc_action_mode == "12d":
-            act_7d = np.concatenate((act_7d, full_plan[h, 7:].cpu().numpy()))
+            act_7d = np.concatenate((act_7d, np.clip(full_plan[h, 7:].cpu().numpy(), -1.0, 1.0)))
         issued_action = adapt_action(act_7d, spec.rc_action_mode) if rc else act_7d
         action_trace_rows.append(issued_action)
         if record_fail:
@@ -2171,7 +2172,6 @@ def main() -> None:
         for t in tasks:
             for s in seeds:
                 all_ep_pairs.append((t, s))
-    import hashlib
     import io
     from caf_vla.cache_builder import compute_file_sha256
 

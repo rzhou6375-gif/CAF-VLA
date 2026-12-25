@@ -81,7 +81,8 @@ def main() -> None:
         raise ValueError("Mismatched slow seed or task")
     ds.preload_caches_to_ram()
     H_exec = int(args.exec_horizon)
-    b_t_all, u_demo_all, r0_all, r1_all, rmix_all, q_all, z_all, ep_all, er_all = (
+    b_t_all, u_demo_all, r0_all, r1_all, rmix_all, q_all, z_all, ep_all, er_all, arm_all = (
+        [],
         [],
         [],
         [],
@@ -197,6 +198,7 @@ def main() -> None:
                 z_all.append(z_np)
                 ep_all.append(e_p)
                 er_all.append(e_r)
+                arm_all.append(ds._flat_arm_active[gt_b] > 0.5)
     B_t = np.concatenate(b_t_all, axis=0)
     U_d = np.concatenate(u_demo_all, axis=0)
     R0 = np.concatenate(r0_all, axis=0)
@@ -206,12 +208,24 @@ def main() -> None:
     Z = np.concatenate(z_all, axis=0)
     Ep = np.concatenate(ep_all, axis=0)
     Er = np.concatenate(er_all, axis=0)
+    arm_mask = np.concatenate(arm_all, axis=0)
     expected_n = sum(
         (max(0, int(n) - 1) for n, task in zip(ds.ep_lengths, ds.ep_tasks, strict=True) if task == args.task)
     )
     assert (
         len(Q) == expected_n and expected_n > 0
     ), f"Incomplete fit frames: got {len(Q)}, expected {expected_n}"
+    if int(ds.manifest.get("action_dim", 7)) == 12:
+        assert np.any(arm_mask), f"No arm-active frames in 12D task {args.task}"
+        B_t = B_t[arm_mask]
+        U_d = U_d[arm_mask]
+        R0 = R0[arm_mask]
+        R1 = R1[arm_mask]
+        Rmix = Rmix[arm_mask]
+        Q = Q[arm_mask]
+        Z = Z[arm_mask]
+        Ep = Ep[arm_mask]
+        Er = Er[arm_mask]
     for arr_name, arr in (
         ("B_t", B_t),
         ("U_d", U_d),

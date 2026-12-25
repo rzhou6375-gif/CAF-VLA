@@ -664,8 +664,9 @@ def test_schedule_and_pilot_priority():
     assert [pipeline.mg_steps(n) for n in (1, 22001, 100000)] == [6000, 8251, 16000]
     assert pipeline.parse_candidates_spec("all") == pipeline.PORTFOLIO_CANDIDATES
     assert pipeline.parse_candidates_spec("V5,Base") == ("V5", "Base")
-    assert pipeline.primary_candidate_for(("Base", "V5")) == "V5"
-    assert pipeline.primary_candidate_for(("Base", "Dynamic")) == "Base"
+    assert pipeline.primary_candidate_for(("Base", "V5")) == "Base"
+    assert pipeline.primary_candidate_for(("Base", "Dynamic")) == "Dynamic"
+    assert pipeline.primary_candidate_for(pipeline.PORTFOLIO_CANDIDATES) == "Dynamic"
     scores = {name: dict.fromkeys(pipeline.CORE6_FAST, 10) for name in pipeline.CANDIDATES}
     assert len(pipeline.CANDIDATES) == 6 and "EMA-Soup" not in pipeline.CANDIDATES
     scores["V5"] = dict.fromkeys(pipeline.CORE6_FAST, 40)
@@ -1401,9 +1402,10 @@ def test_robocasa_12d_realized_control_modes_and_trace(tmp_path):
     actions = np.stack(env.actions)
     nominal = actions.copy()
     nominal[:, :6] = 0.1
+    nominal[2, :6] = 0.0
     expected = adapt_action(nominal, "12d", np.full((3, 6), 0.5))
     np.testing.assert_allclose(expected, actions)
-    np.testing.assert_allclose(actions[:, :6], np.repeat([[0.6], [0.6], [0.1]], 6, axis=1))
+    np.testing.assert_allclose(actions[:, :6], np.repeat([[0.6], [0.6], [0.0]], 6, axis=1))
     np.testing.assert_allclose(actions[:, 6:11], np.tile([-1, 0.2, 0.3, 0.4, 0.5], (3, 1)))
     np.testing.assert_array_equal(actions[:, 11], [-1, 0, 1])
     trace = json.loads((tmp_path / result["failed_trace_file"]).read_text())["trajectory"]
@@ -4266,7 +4268,7 @@ def test_train_only_flag_contract_parity_and_no_evals(tmp_path, monkeypatch):
             art.parent.mkdir(parents=True, exist_ok=True)
             art.write_text("ok", encoding="utf-8")
 
-    outs = pipeline.benchmark_train(r, "V5", True, False, DummySync(), fake_run)
+    outs = pipeline.benchmark_train(r, "Dynamic", True, False, DummySync(), fake_run)
     assert outs
     assert "caf_vla.eval_parallel" not in ran
     assert "caf_vla.a2c2_adapter" in ran
@@ -4660,7 +4662,7 @@ def test_12d_base_drive_gating_all_5_methods():
         slow12, st_n, act_n, gp_n, act_n, b1=b1, motion_tracker=mt,
         robot_name="PandaOmron", robot_names=("PandaOmron",), device="cpu",
     )
-    np.testing.assert_allclose(mt_env.actions_seen[2][:6], np.clip(b1.predict_np(np.array([0.2, 0, 0, 0, 0, 0])), -1, 1), atol=1e-5)
+    np.testing.assert_allclose(mt_env.actions_seen[2][:6], np.zeros(6, dtype=np.float32), atol=1e-5)
 
     class FakeA2:
         def issue(self, *args):
@@ -4695,7 +4697,7 @@ def test_12d_base_drive_gating_all_5_methods():
     )
     assert rf_env.actions_seen[0][6] == pytest.approx(1.0)
     assert rf_env.actions_seen[1][6] == pytest.approx(1.0)
-    assert rf_env.actions_seen[2][0] == pytest.approx(0.4) and rf_env.actions_seen[2][6] == pytest.approx(-1.0)
+    assert rf_env.actions_seen[2][0] == pytest.approx(0.0) and rf_env.actions_seen[2][6] == pytest.approx(-1.0)
 
     sp_mod = sp.Spindle(torch.full((8,), 0.25), torch.zeros(18), torch.ones(18)).eval()
     spindle_env = Env12()
@@ -4891,8 +4893,13 @@ def test_train_only_prematerialized_packs_skip_raw_and_wandb_default(tmp_path):
     assert pipeline.fingerprint(a_def) == pipeline.fingerprint(a_cal)
 
     env = cluster.slot_env(["0"], 0, {})
-    assert env["WANDB_MODE"] == "offline"
+    assert env["SWANLAB_MODE"] == "offline"
+    assert env["SWANLAB_ON_ONLINE_ERROR"] == "offline"
+    assert "SWANLAB_DISABLED" not in env
     assert "WANDB_DISABLED" not in env
+    env_key = cluster.slot_env(["0"], 0, {"SWANLAB_API_KEY": "dummy_key_123"})
+    assert env_key["SWANLAB_MODE"] == "online"
+    assert cluster.redact("api_key=dummy_key_123") == "api_key=[redacted]"
 
     data = tmp_path / "DATA"
     (data / "VLAct_Qwen3_Pretrain" / "checkpoints").mkdir(parents=True)
@@ -4945,8 +4952,10 @@ def test_audit_regressions_eval_suite_wandb_provenance_and_12d_guards(tmp_path, 
     monkeypatch.setattr(cluster.subprocess, "Popen", _fake_popen)
     monkeypatch.setattr(cluster, "check_cli", lambda cmd: None)
     cmd_tr = cluster.Command("train", "caf_vla.train_stage2_fast", ())
-    cluster.run_streaming(cmd_tr, {"WANDB_DISABLED": "true"}, tmp_path / "run.log", threading.Event())
-    assert captured["env"]["WANDB_MODE"] == "offline"
+    cluster.run_streaming(cmd_tr, {"SWANLAB_DISABLED": "true", "WANDB_DISABLED": "true"}, tmp_path / "run.log", threading.Event())
+    assert captured["env"]["SWANLAB_MODE"] == "offline"
+    assert captured["env"]["SWANLAB_ON_ONLINE_ERROR"] == "offline"
+    assert "SWANLAB_DISABLED" not in captured["env"]
     assert "WANDB_DISABLED" not in captured["env"]
 
     p_train_only = {
@@ -5065,17 +5074,17 @@ def test_pilot_train_eval_deferred_and_wandb_summary(tmp_path, monkeypatch):
             logged.append(("finished", None))
 
     fake_run_obj = FakeRun()
-    fake_wb = SimpleNamespace(
+    fake_sl = SimpleNamespace(
         init=lambda **kw: fake_run_obj,
-        Table=lambda columns, data: {"columns": columns, "rows": data},
+        Text=lambda data, caption="": {"text": data, "caption": caption},
     )
-    monkeypatch.setitem(sys.modules, "wandb", fake_wb)
-    wb = cluster.OptionalWandbRun(project="caf_summary", name="u1", log_dir=tmp_path / "wb", config={"k": 1}, enabled=True)
+    monkeypatch.setitem(sys.modules, "swanlab", fake_sl)
+    wb = cluster.OptionalSwanLabRun(project="caf_summary", name="u1", log_dir=tmp_path / "sl", config={"k": 1}, enabled=True)
     wb.log_summary({"pooled_sr": 0.75, "bad": float("nan")})
     wb.log_table("tbl", ["a", "b"], [[1, 2]])
     wb.finish()
     assert fake_run_obj.summary == {"pooled_sr": 0.75}
-    assert any(isinstance(x[0], dict) and "tbl" in x[0] for x in logged)
+    assert any(isinstance(x[0], dict) and "tbl" in x[0] and "| a | b |" in x[0]["tbl"]["text"] for x in logged)
     assert logged[-1] == ("finished", None)
 
 
@@ -5087,13 +5096,13 @@ def test_p0_regressions_attempt_wandb_cleanup_portable_cc_and_eval_deferred_guar
     monkeypatch.setattr(pipeline, "detect_cluster", lambda: (0, 1))
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
-    monkeypatch.delenv("WANDB_DIR", raising=False)
+    monkeypatch.delenv("SWANLAB_LOG_DIR", raising=False)
     a_def = pipeline.parse_args(
         ["--eval-deferred", "--gpus", "1", "--local-only", "--work-dir", str(tmp_path), "--data-dir", str(tmp_path)]
     )
     monkeypatch.setattr(shutil, "disk_usage", lambda _: SimpleNamespace(total=4 << 30, free=4 << 30))
     _, q_ed = pipeline.init_context(a_def, tmp_path / "ed_shm", tmp_path)
-    assert q_ed.env["WANDB_DIR"] == str((tmp_path / "ed_shm") / "wandb")
+    assert q_ed.env["SWANLAB_LOG_DIR"] == str((tmp_path / "ed_shm") / "swanlog")
 
     with pytest.raises(SystemExit):
         pipeline.parse_args(["--eval-deferred", "--gpus", "1", "--track-c", "--local-only"])
@@ -5103,6 +5112,8 @@ def test_p0_regressions_attempt_wandb_cleanup_portable_cc_and_eval_deferred_guar
     (res_dir / "main" / "ok.json").write_text("{}", encoding="utf-8")
     (res_dir / "main" / "wandb" / "offline-run-1" / "files").mkdir(parents=True)
     (res_dir / "main" / "wandb" / "offline-run-1" / "files" / "wandb-metadata.json").write_text("{}", encoding="utf-8")
+    (res_dir / "main" / "swanlog" / "run-1" / "files").mkdir(parents=True)
+    (res_dir / "main" / "swanlog" / "run-1" / "files" / "swanlab-metadata.json").write_text("{}", encoding="utf-8")
     assert [p.name for p in pipeline.result_files(res_dir)] == ["ok.json"]
     assert [p.name for p in cluster.artifacts(res_dir, slow=False)] == ["ok.json"]
 
@@ -5115,9 +5126,9 @@ def test_p0_regressions_attempt_wandb_cleanup_portable_cc_and_eval_deferred_guar
         d.mkdir(parents=True, exist_ok=True)
         (d / "fast_final.pt").write_bytes(b"pt")
         (d / "STAGE2_COMPLETE.json").write_text("{}", encoding="utf-8")
-        wb_sub = d / "wandb" / "offline-run-1" / "files"
-        wb_sub.mkdir(parents=True, exist_ok=True)
-        (wb_sub / "wandb-metadata.json").write_text("{}", encoding="utf-8")
+        sl_sub = d / "swanlog" / "run-1" / "files"
+        sl_sub.mkdir(parents=True, exist_ok=True)
+        (sl_sub / "swanlab-metadata.json").write_text("{}", encoding="utf-8")
 
     monkeypatch.setattr(cluster, "run_streaming", fake_stream)
     lease_p = tmp_path / "attempt.lock"
@@ -5173,14 +5184,19 @@ def test_p0_regressions_attempt_wandb_cleanup_portable_cc_and_eval_deferred_guar
         init_seen.append(dict(kw))
         return frl
 
-    monkeypatch.setitem(sys.modules, "wandb", SimpleNamespace(init=fake_init))
-    wb2 = cluster.OptionalWandbRun(project="caf_eval", name="n1", log_dir=tmp_path / "wb2", enabled=True)
+    monkeypatch.setitem(sys.modules, "swanlab", SimpleNamespace(init=fake_init))
+    monkeypatch.delenv("SWANLAB_API_KEY", raising=False)
+    monkeypatch.delenv("SWANLAB_MODE", raising=False)
+    wb2 = cluster.OptionalWandbRun(project="caf_eval", name="n1", log_dir=tmp_path / "sl2", enabled=True)
     wb2.log({"ok": 1.5, "bad_nan": float("nan"), "bad_inf": float("inf")})
     wb2.finish()
-    assert init_seen and init_seen[0]["reinit"] == "finish_previous"
+    assert init_seen and init_seen[0]["name"] == "n1" and init_seen[0]["mode"] == "offline"
+    assert init_seen[0]["reinit"] is True and init_seen[0]["on_online_error"] == "offline"
+    assert init_seen[0]["log_dir"] == str(tmp_path / "sl2" / "swanlog")
     assert frl.logged == [{"ok": 1.5}]
 
-    assert "--max_steps" not in r_b.fast("V5", 42, r_b.out / "caf_42").args
+    mg_fast_args = r_b.fast("V5", 42, r_b.out / "caf_42").args
+    assert "--max_steps" in mg_fast_args and mg_fast_args[mg_fast_args.index("--max_steps") + 1] == "15000"
     r_rc_chk = pipeline.Recipe(root=root_b, raw=tmp_path / "raw_b", task="rc24", steps=75000, mode="12d", width=2, robot="PandaOmron")
     assert "--max_steps" in r_rc_chk.fast("V5", 42, r_rc_chk.out / "caf_42").args
 
@@ -5190,6 +5206,7 @@ def test_p0_regressions_attempt_wandb_cleanup_portable_cc_and_eval_deferred_guar
     assert egl_calls == []
 
     modes_seen = []
+    login_seen = []
 
     def fake_init_fb(**kw):
         modes_seen.append(kw.get("mode"))
@@ -5197,11 +5214,48 @@ def test_p0_regressions_attempt_wandb_cleanup_portable_cc_and_eval_deferred_guar
             raise RuntimeError("no auth")
         return frl
 
-    monkeypatch.setitem(sys.modules, "wandb", SimpleNamespace(init=fake_init_fb))
-    monkeypatch.setenv("WANDB_MODE", "online")
-    wb_fb = cluster.OptionalWandbRun(project="caf_eval", name="fb", log_dir=tmp_path / "wb_fb", enabled=True)
+    monkeypatch.setitem(
+        sys.modules,
+        "swanlab",
+        SimpleNamespace(init=fake_init_fb, login=lambda **kw: login_seen.append(dict(kw))),
+    )
+    monkeypatch.setenv("SWANLAB_API_KEY", "sl_test_secret_key")
+    monkeypatch.setenv("SWANLAB_MODE", "online")
+    assert cluster.redact("err SWANLAB_API_KEY=sl_test_secret_key") == "err SWANLAB_API_KEY=[redacted]"
+    wb_fb = cluster.OptionalWandbRun(project="caf_eval", name="fb", log_dir=tmp_path / "sl_fb", enabled=True)
     wb_fb.finish()
     assert modes_seen == ["online", "offline"]
+    assert login_seen == [{"api_key": "sl_test_secret_key", "save": False}]
+
+    import ast
+    from caf_vla import eval_parallel as _ep_mod
+
+    ep_tree = ast.parse(Path(_ep_mod.__file__).read_text(encoding="utf-8"))
+    main_fn = next(n for n in ep_tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
+    local_hashlib_imports = [
+        n for n in ast.walk(main_fn)
+        if isinstance(n, ast.Import) and any(a.name == "hashlib" for a in n.names)
+    ]
+    assert hasattr(_ep_mod, "hashlib") and not local_hashlib_imports
+
+    d_raw_skip = tmp_path / "skip_raw_k"
+    (d_raw_skip / "VLAct_Qwen3_Pretrain" / "checkpoints").mkdir(parents=True)
+    (d_raw_skip / download_assets.VLACT).write_bytes(b"vl")
+    (d_raw_skip / download_assets.RESNET).write_bytes(b"rn")
+    (d_raw_skip / download_assets.QWEN).mkdir(parents=True)
+    unpacked_calls = []
+    monkeypatch.setattr(download_assets, "VLACT_SHA256", download_assets.sha256_file(d_raw_skip / download_assets.VLACT))
+    monkeypatch.setattr(download_assets, "RESNET_SHA256", download_assets.sha256_file(d_raw_skip / download_assets.RESNET))
+    monkeypatch.setattr(download_assets, "verify_model", lambda *a, **k: None)
+    monkeypatch.setattr(download_assets, "unpack_kitchen", lambda r_dir, k_dir: unpacked_calls.append((r_dir, k_dir)))
+    download_assets.download_assets(
+        data_dir=d_raw_skip,
+        offline=True,
+        skip_rua=True,
+        skip_raw=True,
+        kitchen=tmp_path / "k_target",
+    )
+    assert len(unpacked_calls) == 1 and unpacked_calls[0][1] == tmp_path / "k_target"
 
 
 def test_zero_egl_assemble_packs_unpack_kitchen_and_eval_seed(tmp_path, monkeypatch):
@@ -5260,15 +5314,15 @@ def test_zero_egl_assemble_packs_unpack_kitchen_and_eval_seed(tmp_path, monkeypa
 
     def _fake_wb_run(command, env, log, stop):
         d = Path(command.args[command.args.index("--output_dir") + 1])
-        (d / "wandb" / "run-123" / "files").mkdir(parents=True, exist_ok=True)
-        (d / "wandb" / "run-123" / "files" / "meta.json").write_text("{}", encoding="utf-8")
+        (d / "swanlog" / "run-123" / "files").mkdir(parents=True, exist_ok=True)
+        (d / "swanlog" / "run-123" / "files" / "meta.json").write_text("{}", encoding="utf-8")
         (d / "fast_final.pt").write_bytes(b"ok")
         cluster.write_json(d / "STAGE2_COMPLETE.json", {"ok": True})
 
     monkeypatch.setattr(cluster, "run_streaming", _fake_wb_run)
     monkeypatch.setattr(cluster, "check_cli", lambda c: None)
     q_clean.run("f_clean", {"k": lambda run: run(cmd_f)}, outputs=lambda _: [out_dir / "fast_final.pt"])
-    assert (out_dir / "fast_final.pt").is_file() and not (out_dir / "wandb").exists()
+    assert (out_dir / "fast_final.pt").is_file() and not (out_dir / "swanlog").exists()
 
     def _make_shard_zst(zst_path, task, val_u8, n_eps=3, ep_len=60):
         stage = tmp_path / f"mk_{task}"
@@ -5366,3 +5420,26 @@ def test_zero_egl_assemble_packs_unpack_kitchen_and_eval_seed(tmp_path, monkeypa
     assert a4.gpus == 4 and a4.eval_deferred is True
     with pytest.raises(SystemExit):
         pipeline.parse_args(["--gpus", "4", "--local-only"])
+
+    from caf_vla.data_pack import MimicGenStage1Dataset, read_manifest
+    from caf_vla.geometry import compute_split_sha256
+
+    ds12 = MimicGenStage1Dataset(str(assembled), target_type="motion", split="fit", action_horizon=16)
+    with h5py.File(assembled / "fit_256.hdf5", "r") as hf12:
+        k0 = man_a["fit_episode_keys"][0]
+        ba_tail = hf12["episodes"][k0]["base_action"][164:180]
+    sample12 = ds12[164]
+    bd_mask = ba_tail[:, 4] > 0.0
+    assert int(bd_mask.sum()) == 5
+    zero_norm = ds12.dm_norm.normalize(np.zeros((1, 6), dtype=np.float32))[0]
+    np.testing.assert_allclose(sample12["action"][bd_mask, :6], np.broadcast_to(zero_norm, (5, 6)), atol=1e-5)
+    assert "hardware_egl_verified" in man_a
+    bad_man_dir = tmp_path / "bad_egl_none"
+    bad_man_dir.mkdir()
+    bad_m = dict(man_a)
+    bad_m.pop("manifest_sha256", None)
+    bad_m["hardware_egl_verified"] = None
+    bad_m["manifest_sha256"] = compute_split_sha256(bad_m)
+    cluster.write_json(bad_man_dir / "manifest.json", bad_m)
+    with pytest.raises(ValueError, match="software EGL"):
+        read_manifest(bad_man_dir)

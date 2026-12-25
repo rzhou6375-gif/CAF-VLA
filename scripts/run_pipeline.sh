@@ -5,30 +5,43 @@ cd "$REPO_DIR"
 export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 PYTHONHASHSEED=0
 export NVIDIA_TF32_OVERRIDE=0 CUBLAS_WORKSPACE_CONFIG=:4096:8
 export HF_XET_HIGH_PERFORMANCE=1 TOKENIZERS_PARALLELISM=false
-for _wb_env_f in "$REPO_DIR/.env.wandb" "$REPO_DIR/../.env.wandb"; do
-    if [[ -f "$_wb_env_f" && -z "${WANDB_API_KEY:-}" ]]; then
-        while IFS= read -r _wb_ln || [[ -n "$_wb_ln" ]]; do
-            _wb_ln="${_wb_ln%$'\r'}"
-            _wb_ln="${_wb_ln#"${_wb_ln%%[![:space:]]*}"}"
-            [[ -z "$_wb_ln" || "$_wb_ln" == \#* ]] && continue
-            [[ "$_wb_ln" == export\ * ]] && _wb_ln="${_wb_ln#export }"
-            [[ "$_wb_ln" != *=* ]] && continue
-            _wb_k="${_wb_ln%%=*}"
-            _wb_k="${_wb_k%"${_wb_k##*[![:space:]]}"}"
-            _wb_v="${_wb_ln#*=}"
-            _wb_v="${_wb_v#\"}" ; _wb_v="${_wb_v%\"}"
-            _wb_v="${_wb_v#\'}" ; _wb_v="${_wb_v%\'}"
-            if [[ "$_wb_k" =~ ^WANDB_[A-Za-z0-9_]+$ && -z "${!_wb_k:-}" ]]; then
-                export "$_wb_k=$_wb_v"
+for _sl_env_f in "$REPO_DIR/.env.swanlab" "$REPO_DIR/../.env.swanlab"; do
+    if [[ -f "$_sl_env_f" ]]; then
+        while IFS= read -r _sl_ln || [[ -n "$_sl_ln" ]]; do
+            _sl_ln="${_sl_ln%$'\r'}"
+            _sl_ln="${_sl_ln#"${_sl_ln%%[![:space:]]*}"}"
+            [[ -z "$_sl_ln" || "$_sl_ln" == \#* ]] && continue
+            if [[ "$_sl_ln" == export[[:space:]]* ]]; then
+                _sl_ln="${_sl_ln#export}"
+                _sl_ln="${_sl_ln#"${_sl_ln%%[![:space:]]*}"}"
             fi
-        done < "$_wb_env_f"
+            [[ "$_sl_ln" != *=* ]] && continue
+            _sl_k="${_sl_ln%%=*}"
+            _sl_k="${_sl_k%"${_sl_k##*[![:space:]]}"}"
+            _sl_v="${_sl_ln#*=}"
+            _sl_v="${_sl_v#"${_sl_v%%[![:space:]]*}"}"
+            if [[ "${_sl_v:0:1}" == '"' ]]; then
+                _sl_v="${_sl_v#\"}"
+                _sl_v="${_sl_v%%\"*}"
+            elif [[ "${_sl_v:0:1}" == "'" ]]; then
+                _sl_v="${_sl_v#\'}"
+                _sl_v="${_sl_v%%\'*}"
+            else
+                _sl_v="${_sl_v%%[[:space:]]#*}"
+                _sl_v="${_sl_v%"${_sl_v##*[![:space:]]}"}"
+            fi
+            if [[ "$_sl_k" =~ ^SWANLAB_[A-Za-z0-9_]+$ && -z "${!_sl_k:-}" ]]; then
+                export "$_sl_k=$_sl_v"
+            fi
+        done < "$_sl_env_f"
     fi
 done
-_DEFAULT_WANDB_MODE="offline"
-if [[ -n "${WANDB_API_KEY:-}" ]]; then
-    _DEFAULT_WANDB_MODE="online"
+_DEFAULT_SWANLAB_MODE="offline"
+if [[ -n "${SWANLAB_API_KEY:-}" ]]; then
+    _DEFAULT_SWANLAB_MODE="online"
 fi
-export WANDB_MODE="${WANDB_MODE:-${_DEFAULT_WANDB_MODE}}"
+export SWANLAB_MODE="${SWANLAB_MODE:-${_DEFAULT_SWANLAB_MODE}}"
+export SWANLAB_ON_ONLINE_ERROR="${SWANLAB_ON_ONLINE_ERROR:-offline}"
 export CAF_NAS_PREFIXES="${CAF_NAS_PREFIXES:-/mnt/bn/}"
 export CAF_REQUIRE_NASTK="${CAF_REQUIRE_NASTK:-1}"
 export CAF_STAGE_CKPT="${CAF_STAGE_CKPT:-auto}"

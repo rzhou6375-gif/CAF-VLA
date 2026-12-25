@@ -353,6 +353,8 @@ def fit_pack_statistics(directory, manifest):
         diag["arm_active_frac"] = float(np.mean(arm_active[mask]))
         diagnostics[robot] = diag
         grip[robot] = UnclippedQuantileNormalizer.fit(states[mask, 9:11]).to_dict()
+    cmd_fit = commands[arm_active] if is_12d else commands
+    dm_fit = dm[arm_active] if is_12d else dm
     stats = {
         "schema_version": 63,
         "manifest_sha256": manifest["manifest_sha256"],
@@ -365,13 +367,13 @@ def fit_pack_statistics(directory, manifest):
         "b1_diagnostics": diagnostics,
         "offline_em_b2": em[robots[0]].to_dict(),
         "offline_em_b2_by_robot": {r: m.to_dict() for r, m in em.items()},
-        "u6_norm": UnclippedQuantileNormalizer.fit(commands).to_dict(),
-        "dm6_norm": UnclippedQuantileNormalizer.fit(dm).to_dict(),
+        "u6_norm": UnclippedQuantileNormalizer.fit(cmd_fit).to_dict(),
+        "dm6_norm": UnclippedQuantileNormalizer.fit(dm_fit).to_dict(),
         "eef_pos_norm": UnclippedQuantileNormalizer.fit(states[:, :3]).to_dict(),
         "grip_norm_by_robot": grip,
         "output_max": manifest["output_max"],
-        "u6_zscore": ZScoreNormalizer.fit(commands).to_dict(),
-        "dm6_zscore": ZScoreNormalizer.fit(dm).to_dict(),
+        "u6_zscore": ZScoreNormalizer.fit(cmd_fit).to_dict(),
+        "dm6_zscore": ZScoreNormalizer.fit(dm_fit).to_dict(),
         "state11_zscore": ZScoreNormalizer.fit(states).to_dict(),
         "grip2_zscore": ZScoreNormalizer.fit(states[:, 9:11]).to_dict(),
     }

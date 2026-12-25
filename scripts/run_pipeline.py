@@ -120,7 +120,10 @@ def _norm_portfolio(portfolio):
 
 def primary_candidate_for(portfolio):
     portfolio = _norm_portfolio(portfolio)
-    return "V5" if "V5" in portfolio else portfolio[0]
+    for name in PREFERENCE:
+        if name in portfolio:
+            return name
+    return portfolio[0]
 
 
 def select_champion(scores):
@@ -381,6 +384,8 @@ class Recipe:
             extra.extend(["--max_steps", 2])
         elif self.rc:
             extra.extend(["--max_steps", rc_steps])
+        else:
+            extra.extend(["--max_steps", 15000])
         extra.append("--preload_ram")
         if self.smoke:
             extra.append("--smoke")
@@ -1151,7 +1156,7 @@ def pilot_task(r, sync, run):
 def result_files(folder):
     for path in folder.rglob("*"):
         if path.is_file() and path.suffix in (".pt", ".json", ".jsonl") and not any(
-            part.startswith(".") or part.endswith(".failures") or part in ("server_logs", "wandb")
+            part.startswith(".") or part.endswith(".failures") or part in ("server_logs", "wandb", "swanlog")
             for part in path.relative_to(folder).parts
         ):
             yield path
@@ -1522,12 +1527,11 @@ def summarize(root, tasks, portfolio, include_csdw, *, require_companions=False)
                 "by_eval_seed": {str(s): float(rows[f"cand_{cname}_s{s}"]["macro"]) for s in SEEDS},
             }
         primary_macros = [rows[f"cand_{primary_cand}_s{s}"]["macro"] for s in SEEDS]
-        best_cand = max(portfolio, key=lambda c: cand_summary[c]["mean"])
         suite_doc = {
             "final": rows,
             "candidates": cand_summary,
             "primary_candidate": primary_cand,
-            "best_candidate_by_macro": best_cand,
+            "selection_protocol": "prespecified_primary_no_blind50_selection",
             "caf_mean": float(np.mean(primary_macros)),
             "caf_std": float(np.std(primary_macros, ddof=1)),
             "seed_scope": "single_train_seed42_3eval_seeds",
@@ -1585,7 +1589,7 @@ def init_context(args, root, data):
     if not os.environ.get("CAF_RUA_SERVER_PYTHON") and interpreter.is_file() and os.access(interpreter, os.X_OK):
         os.environ["CAF_RUA_SERVER_PYTHON"] = str(interpreter)
     env = os.environ.copy()
-    env.setdefault("WANDB_DIR", str(root / "wandb"))
+    env.setdefault("SWANLAB_LOG_DIR", str(root / "swanlog"))
     if bool(getattr(args, "train_only", False)):
         env["CAF_SKIP_EGL_ENV"] = "1"
     env.update(
@@ -1914,7 +1918,10 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
         manifest = read_json(r.pack / "manifest.json")
         _validate_pack_12d_stats(r.pack, manifest)
         if (
-            manifest.get("hardware_egl_verified") is False
+            (
+                manifest.get("hardware_egl_verified") is False
+                or ("hardware_egl_verified" in manifest and manifest.get("hardware_egl_verified") is not True)
+            )
             and os.environ.get("CAF_ALLOW_SOFTWARE_EGL", "0") != "1"
         ):
             raise ValueError(f"Pack {t} was rendered with software EGL and cannot be used for formal training/eval")
