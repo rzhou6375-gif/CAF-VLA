@@ -912,17 +912,29 @@ def main() -> None:
     }
     attempted_steps = successful_steps = skipped_steps = 0
     if args.resume_from_state_dir:
-        res_p = stage_ckpt_for_load(args.resume_from_state_dir)
-        rmeta = json.loads((res_p / "resume_meta.json").read_text(encoding="utf-8"))
-        for key, value in resume_identity.items():
-            if key not in rmeta or type(rmeta[key]) is not type(value) or rmeta[key] != value:
-                raise RuntimeError(f"Resume identity mismatch: {key}")
-        successful_steps = int(rmeta["successful_steps"])
-        attempted_steps = int(rmeta["attempted_steps"])
-        skipped_steps = int(rmeta["skipped_steps"])
-        if not (0 < successful_steps <= stop_at_step and attempted_steps == successful_steps + skipped_steps):
-            raise ValueError("Invalid resume progress")
-        accelerator.load_state(str(res_p))
+        from caf_vla.ckpt_io import prune_unpinned_cache, unpin_ckpt_for_pid
+
+        with host_save_lock() if accelerator.is_main_process else nullcontext():
+            accelerator.wait_for_everyone()
+            res_p = stage_ckpt_for_load(args.resume_from_state_dir)
+            try:
+                rmeta = json.loads((res_p / "resume_meta.json").read_text(encoding="utf-8"))
+                for key, value in resume_identity.items():
+                    if key not in rmeta or type(rmeta[key]) is not type(value) or rmeta[key] != value:
+                        raise RuntimeError(f"Resume identity mismatch: {key}")
+                successful_steps = int(rmeta["successful_steps"])
+                attempted_steps = int(rmeta["attempted_steps"])
+                skipped_steps = int(rmeta["skipped_steps"])
+                if not (0 < successful_steps <= stop_at_step and attempted_steps == successful_steps + skipped_steps):
+                    raise ValueError("Invalid resume progress")
+                accelerator.load_state(str(res_p))
+                accelerator.wait_for_everyone()
+            finally:
+                unpin_ckpt_for_pid(res_p)
+            accelerator.wait_for_everyone()
+            if accelerator.is_main_process:
+                prune_unpinned_cache()
+            accelerator.wait_for_everyone()
     num_workers = 0 if args.smoke else int(cfg.datasets.vla_data.get("num_workers", 2))
     if not 0 <= num_workers <= 2:
         raise ValueError("Use zero to two loader workers")

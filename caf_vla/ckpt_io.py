@@ -688,3 +688,48 @@ def stage_ckpt_for_load(path: Union[str, Path], *, force: bool = False) -> Path:
         raise
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise CkptStageError(f"Checkpoint staging failed for {path}: {type(exc).__name__}") from exc
+
+
+def unpin_ckpt_for_pid(path: Union[str, Path]) -> bool:
+    try:
+        p_real = Path(os.path.realpath(str(Path(path).expanduser())))
+        cache_root = _local_cache_root()
+        entries = cache_root / "entries"
+        if not (p_real.is_relative_to(entries) and p_real != entries):
+            return False
+        entry = p_real.relative_to(entries).parts[0]
+        if not re.fullmatch(r".+_[0-9a-f]{20}", entry):
+            return False
+        key = entry.rsplit("_", 1)[-1]
+        pin = cache_root / "meta" / f"{key}.pid.{os.getpid()}"
+        if pin.exists():
+            pin.unlink(missing_ok=True)
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def prune_unpinned_cache() -> Tuple[int, int]:
+    cache_root = _local_cache_root()
+    entries_root = cache_root / "entries"
+    meta_root = cache_root / "meta"
+    locks_root = cache_root / ".locks"
+    if not entries_root.is_dir():
+        return (0, 0)
+    removed = 0
+    freed = 0
+    for d in sorted(entries_root.iterdir()):
+        if d.is_symlink() or not d.is_dir() or not re.fullmatch(r".+_[0-9a-f]{20}", d.name):
+            continue
+        key = d.name.rsplit("_", 1)[-1]
+        with _key_lock(locks_root / f"{key}.lock", nonblocking=True) as got_lock:
+            if not got_lock or _has_live_pin(meta_root, key):
+                continue
+            sz = _dir_size_bytes(d)
+            (meta_root / f"{key}.ready.json").unlink(missing_ok=True)
+            (meta_root / f"{key}.last_used").unlink(missing_ok=True)
+            shutil.rmtree(d, ignore_errors=True)
+            removed += 1
+            freed += sz
+    return (removed, freed)

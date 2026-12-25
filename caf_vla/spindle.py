@@ -334,6 +334,11 @@ def main():
             seeds = []
             calib_mode = "offline_pack"
         else:
+            if not args.smoke:
+                from caf_vla.build_pack import _verify_hardware_renderer
+
+                _verify_hardware_renderer(active_context=False)
+            verified_gl = False
             episodes, seeds = [], []
             previous = None
             wrapper = None
@@ -392,6 +397,11 @@ def main():
                             robot_names=tuple(sb["robot_names"]),
                             calibration_rows=rows,
                         )
+                        if (not verified_gl) and (not args.smoke) and hasattr(env, "sim"):
+                            from caf_vla.build_pack import _verify_hardware_renderer
+
+                            _verify_hardware_renderer(active_context=True)
+                            verified_gl = True
                     finally:
                         env.close()
                     episodes.append(rows)

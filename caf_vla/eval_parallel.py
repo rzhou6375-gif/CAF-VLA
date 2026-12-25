@@ -1334,6 +1334,10 @@ def _parallel_eval_worker(job: dict) -> List[dict]:
     torch.set_num_threads(2)
     gpu_id = int(job["gpu_id"])
     _set_egl_device(gpu_id)
+    if not job.get("smoke", False):
+        from caf_vla.build_pack import _verify_hardware_renderer
+
+        _verify_hardware_renderer(active_context=False)
     enforce_strict_fp32_no_tf32()
     from caf_vla.cache_builder import compute_file_sha256, load_slow_wrapper_from_ckpt
 
@@ -1695,6 +1699,7 @@ def _parallel_eval_worker(job: dict) -> List[dict]:
     )
     wid = int(job.get("worker_id", 0))
     total_assigned = len(job["episodes"])
+    worker_gl_renderer: Optional[str] = None
     for task_name, ep_seeds in by_task.items():
         assert (
             task_name in horizon_map
@@ -1882,6 +1887,12 @@ def _parallel_eval_worker(job: dict) -> List[dict]:
                 res["actual_action_param_dtype"] = worker_actual_act_dtype
                 res["actual_allow_tf32"] = worker_actual_allow_tf32
                 res["actual_float32_matmul_precision"] = worker_actual_matmul_prec
+                if worker_gl_renderer is None and (not job.get("smoke", False)) and hasattr(env, "sim"):
+                    from caf_vla.build_pack import _verify_hardware_renderer
+
+                    _, worker_gl_renderer = _verify_hardware_renderer(active_context=True)
+                if worker_gl_renderer is not None:
+                    res["actual_gl_renderer"] = worker_gl_renderer
                 results.append(res)
                 if wid == 0 and (len(results) % 10 == 0 or len(results) == total_assigned):
                     sr_so_far = float(np.mean([r["success"] for r in results])) * 100.0
@@ -2511,8 +2522,10 @@ def main() -> None:
         _mimicgen_ver = getattr(_mg_ver, "__version__", None)
     except Exception:
         _mimicgen_ver = None
+    resolved_gl_renderers = sorted({str(r["actual_gl_renderer"]) for r in records if r.get("actual_gl_renderer")})
     report = {
         "policy_kind": args.policy_kind,
+        "gl_renderer": resolved_gl_renderers[0] if len(resolved_gl_renderers) == 1 else (resolved_gl_renderers or None),
         "use_csdw_weights": args.expect_csdw,
         "smoke_run": resolved_smoke,
         "exec_horizon": args.exec_horizon,

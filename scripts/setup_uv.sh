@@ -2,7 +2,7 @@
 set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_DIR"
-export UV_PYTHON_INSTALL_DIR="${REPO_DIR}/.uv_python"
+export UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR:-${REPO_DIR}/.uv_python}"
 export UV_CACHE_DIR="${REPO_DIR}/.uv_cache"
 export REQUIRE_GPU_PREFLIGHT="${REQUIRE_GPU_PREFLIGHT:-0}"
 export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
@@ -78,7 +78,8 @@ for name in "${envs[@]}"; do
     if [[ ! -x "$py" ]]; then
         uv venv --python "$version" --python-preference only-managed --link-mode=copy --seed "$dir"
     fi
-    [[ "$(readlink -f "$py")" == "$UV_PYTHON_INSTALL_DIR/"* ]] || { echo "Unmanaged Python in $dir" >&2; exit 1; }
+    UV_PY_ROOT_REAL="$(readlink -f "$UV_PYTHON_INSTALL_DIR" 2>/dev/null || echo "$UV_PYTHON_INSTALL_DIR")"
+    [[ "$(readlink -f "$py")" == "$UV_PY_ROOT_REAL/"* ]] || { echo "Unmanaged Python in $dir" >&2; exit 1; }
     install_args=(--python "$py" --link-mode=copy)
     project="$REPO_DIR"
     if [[ "$CAF_TORCH_CUDA" != cu129 ]]; then
@@ -158,3 +159,6 @@ temporary.write_text(json.dumps(stamp, sort_keys=True) + "\n", encoding="utf-8")
 temporary.replace(target)
 PY
 done
+if [[ "${UV_CACHE_DIR}" == "${REPO_DIR}/.uv_cache" && -d "${UV_CACHE_DIR}" ]]; then
+    rm -rf "${UV_CACHE_DIR}"
+fi

@@ -200,6 +200,10 @@ def unpack_kitchen(raw, assets):
         archive = raw / "robocasa_v02_kitchen_assets" / (name + ".zip")
         dest = assets / "objects" if name in ("objaverse", "aigen_objs") else assets
         ready = dest / name / ".caf_ready"
+        if not archive.is_file():
+            if ready.is_file() and (dest / name).is_dir() and any(p != ready for p in (dest / name).iterdir()):
+                continue
+            raise FileNotFoundError(f"Missing kitchen archive {archive} and unpacked assets at {dest / name}")
         archive_sha = sha256_file(archive)
         if ready.is_file() and ready.read_text(encoding="utf-8") == archive_sha:
             with ZipFile(archive) as source:

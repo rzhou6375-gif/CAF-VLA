@@ -195,8 +195,17 @@ def _egl_icd_json_is_usable(json_path, search_dirs):
     return _egl_library_is_usable(lib_path, search_dirs)
 
 
+def _nvidia_egl_caps_allowed(src):
+    caps = str(src.get("NVIDIA_DRIVER_CAPABILITIES") or "").strip().lower()
+    if not caps:
+        return True
+    tokens = {t.strip() for t in caps.split(",") if t.strip()}
+    return bool(tokens & {"all", "graphics"})
+
+
 def resolve_egl_vendor_info(env=None):
     src = os.environ if env is None else env
+    allow_nv = _nvidia_egl_caps_allowed(src)
     search_dirs = [
         "/usr/lib64-nvidia",
         "/usr/lib/x86_64-linux-gnu",
@@ -213,33 +222,35 @@ def resolve_egl_vendor_info(env=None):
         parts = [p for p in preset.split(os.pathsep) if p]
         if parts and all(_egl_icd_json_is_usable(Path(p), search_dirs) for p in parts):
             is_mesa = all("mesa" in Path(p).name.lower() for p in parts)
-            return preset, ("mesa" if is_mesa else "nvidia")
+            if is_mesa or allow_nv:
+                return preset, ("mesa" if is_mesa else "nvidia")
     vendor_dirs = (
         "/usr/share/glvnd/egl_vendor.d",
         "/etc/glvnd/egl_vendor.d",
         "/usr/local/share/glvnd/egl_vendor.d",
     )
-    for d in vendor_dirs:
-        p = Path(d) / "10_nvidia.json"
-        if _egl_icd_json_is_usable(p, search_dirs):
-            return str(p), "nvidia"
-    for d in vendor_dirs:
-        dp = Path(d)
-        if dp.is_dir():
-            for cand in sorted(dp.glob("*nvidia*.json")):
-                if _egl_icd_json_is_usable(cand, search_dirs):
-                    return str(cand), "nvidia"
-    for d in search_dirs:
-        for ln in ("libEGL_nvidia.so.0", "libEGL_nvidia.so"):
-            p = Path(d) / ln
-            if _egl_library_is_usable(str(p), search_dirs):
-                synth = Path(tempfile.gettempdir()) / f"caf_10_nvidia_egl_{os.getuid() if hasattr(os, 'getuid') else 0}.json"
-                payload = json.dumps({"file_format_version": "1.0.0", "ICD": {"library_path": str(p)}}) + "\n"
-                if not synth.is_file() or synth.read_text(encoding="utf-8", errors="ignore") != payload:
-                    tmp = synth.with_suffix(f".{os.getpid()}.tmp")
-                    tmp.write_text(payload, encoding="utf-8")
-                    os.replace(tmp, synth)
-                return str(synth), "nvidia"
+    if allow_nv:
+        for d in vendor_dirs:
+            p = Path(d) / "10_nvidia.json"
+            if _egl_icd_json_is_usable(p, search_dirs):
+                return str(p), "nvidia"
+        for d in vendor_dirs:
+            dp = Path(d)
+            if dp.is_dir():
+                for cand in sorted(dp.glob("*nvidia*.json")):
+                    if _egl_icd_json_is_usable(cand, search_dirs):
+                        return str(cand), "nvidia"
+        for d in search_dirs:
+            for ln in ("libEGL_nvidia.so.0", "libEGL_nvidia.so"):
+                p = Path(d) / ln
+                if _egl_library_is_usable(str(p), search_dirs):
+                    synth = Path(tempfile.gettempdir()) / f"caf_10_nvidia_egl_{os.getuid() if hasattr(os, 'getuid') else 0}.json"
+                    payload = json.dumps({"file_format_version": "1.0.0", "ICD": {"library_path": str(p)}}) + "\n"
+                    if not synth.is_file() or synth.read_text(encoding="utf-8", errors="ignore") != payload:
+                        tmp = synth.with_suffix(f".{os.getpid()}.tmp")
+                        tmp.write_text(payload, encoding="utf-8")
+                        os.replace(tmp, synth)
+                    return str(synth), "nvidia"
     for d in vendor_dirs:
         p = Path(d) / "50_mesa.json"
         if _egl_icd_json_is_usable(p, search_dirs):
@@ -332,6 +343,9 @@ def configure_egl_env(egl_device_id, env=None, *, install_hook=False):
             install_robosuite_mesa_hook()
     else:
         target["MUJOCO_EGL_DEVICE_ID"] = str(egl_device_id)
+        if egl_backend == "nvidia":
+            target.pop("EGL_PLATFORM", None)
+            target.pop("LIBGL_ALWAYS_SOFTWARE", None)
     return use_mesa
 
 

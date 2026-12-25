@@ -795,7 +795,10 @@ def test_episode_summary_and_companion_flow(tmp_path, monkeypatch):
                     "exec_horizon": int(opts[opts.index("--exec_horizon") + 1]),
                     "policy_kind": pk_val,
                     "use_csdw_weights": "--expect_csdw" in opts,
-                    "interventions": {"force_anchor_wrist": "--force_anchor_wrist" in opts},
+                    "interventions": {
+                        "force_anchor_wrist": "--force_anchor_wrist" in opts,
+                        "force_anchor_proprio": "--force_anchor_proprio" in opts,
+                    },
                     "resolved_fast_cfg": rf_cfg,
                     "pool": pool,
                     "allow_tf32": False,
@@ -841,6 +844,7 @@ def test_episode_summary_and_companion_flow(tmp_path, monkeypatch):
     assert len([c for c in calls if "--pool" in c.args and "mg12_confirm50" in c.args]) == 0
     assert (r.out / "main" / "space_style.space_calib.json").is_file()
     assert (r.out / "main" / "caf_stale.json").is_file()
+    assert (r.out / "main" / "caf_stale_full.json").is_file()
     assert (r.out / "main" / "cmd_fresh.json").is_file()
     assert (r.out / "main" / "cand_V5_s42.json").is_file()
     assert (r.out / "main" / "cand_V5_s43.json").is_file()
@@ -852,8 +856,9 @@ def test_episode_summary_and_companion_flow(tmp_path, monkeypatch):
     assert summary["final"]["no_wrist"]["paired_95_caf42_minus_method"] == [0.0, 0.0]
     assert summary["final"]["no_wrist"]["paired_95_fixed_models_seedmean_minus_method"] == [0.0, 0.0]
     assert summary["seed_scope"] == "single_train_seed42_3eval_seeds"
-    assert summary["stale_ablation_scope"] == "anchor_wrist_only_live_proprio"
+    assert summary["stale_ablation_scope"] == "both_anchor_wrist_and_full_stale_c10"
     assert summary["final"]["caf_stale"]["macro"] == 0.5
+    assert summary["final"]["caf_stale_full"]["macro"] == 0.5
     assert summary["final"]["cmd_fresh"]["macro"] == 0.5
     assert "companion" not in summary
     assert not list((tmp_path / "features").rglob("*.h5"))
@@ -2303,6 +2308,7 @@ def test_summarize_ignores_orphaned_hidden_attempt_files(tmp_path):
         "spindle",
         "a2c2",
         "caf_stale",
+        "caf_stale_full",
         "no_wrist",
         "ungated",
         "cand_Dynamic_s42",
@@ -2312,7 +2318,7 @@ def test_summarize_ignores_orphaned_hidden_attempt_files(tmp_path):
         ev_seed = int(name.rsplit("_s", 1)[1]) if name.startswith("cand_") else 42
         kind = (
             "caf_vla"
-            if name.startswith("cand_") or name in ("caf_stale", "no_wrist", "ungated")
+            if name.startswith("cand_") or name in ("caf_stale", "caf_stale_full", "no_wrist", "ungated")
             else "vla_cmd" if name == "csdw" else name
         )
         cluster.write_json(
@@ -2326,7 +2332,10 @@ def test_summarize_ignores_orphaned_hidden_attempt_files(tmp_path):
                 "smoke_run": False,
                 "num_inference_timesteps": 4,
                 "use_csdw_weights": name == "csdw",
-                "interventions": {"force_anchor_wrist": name == "caf_stale"},
+                "interventions": {
+                    "force_anchor_wrist": name in ("caf_stale", "caf_stale_full"),
+                    "force_anchor_proprio": name == "caf_stale_full",
+                },
                 "resolved_fast_cfg": (
                     {
                         "use_wrist_vis": name != "no_wrist",
@@ -2903,7 +2912,10 @@ def test_rc24_parallel_kitchen_waves_fan_out_multi_gpu_and_gate_prune(tmp_path, 
                     exec_horizon=int(val("--exec_horizon")),
                     policy_kind=pk_rc,
                     use_csdw_weights="--expect_csdw" in opts,
-                    interventions={"force_anchor_wrist": "--force_anchor_wrist" in opts},
+                    interventions={
+                        "force_anchor_wrist": "--force_anchor_wrist" in opts,
+                        "force_anchor_proprio": "--force_anchor_proprio" in opts,
+                    },
                     resolved_fast_cfg=rf_rc,
                     pool=pool,
                     allow_tf32=False,
@@ -2992,7 +3004,7 @@ def test_rc24_parallel_kitchen_waves_fan_out_multi_gpu_and_gate_prune(tmp_path, 
     args = pipeline.parse_args(["--gpus", "8", "--rc-mode", "rc24", "--local-only", "--candidates", "Base"])
     assert args.rc_include_csdw is True and args.rc_fast_steps == 75000
     pipeline.run_experiment(args, {"rc24": r_rc}, queue, sync, tmp_path)
-    assert len(seen_eval_gpus) == 14
+    assert len(seen_eval_gpus) == 15
     assert all(g == "0,1,2,3,4,5,6,7" for g in seen_eval_gpus)
     assert set(seen_eval_outs) == {
         "main/vla_motion.json",
@@ -3007,6 +3019,7 @@ def test_rc24_parallel_kitchen_waves_fan_out_multi_gpu_and_gate_prune(tmp_path, 
         "main/cand_Base_s43.json",
         "main/cand_Base_s44.json",
         "main/caf_stale.json",
+        "main/caf_stale_full.json",
         "main/no_wrist.json",
         "main/ungated.json",
     }
@@ -3027,6 +3040,7 @@ def test_rc24_parallel_kitchen_waves_fan_out_multi_gpu_and_gate_prune(tmp_path, 
         "cand_Base_s43",
         "cand_Base_s44",
         "caf_stale",
+        "caf_stale_full",
         "no_wrist",
         "ungated",
     }
@@ -3063,6 +3077,7 @@ def test_companion_strict_validation_catches_missing_dev_and_ckpt_mismatch(tmp_p
         ("a2c2", "a2c2", 42),
         ("csdw", "vla_cmd", 42),
         ("caf_stale", "caf_vla", 42),
+        ("caf_stale_full", "caf_vla", 42),
         ("no_wrist", "caf_vla", 42),
         ("ungated", "caf_vla", 42),
         ("cand_Base_s42", "caf_vla", 42),
@@ -3076,7 +3091,10 @@ def test_companion_strict_validation_catches_missing_dev_and_ckpt_mismatch(tmp_p
                 episodes=[dict(task=r.task, ep_seed=first + i, success=i < 25) for i in range(50)],
                 model_seed=42, eval_seed=ev_seed, exec_horizon=8, policy_kind=kind,
                 use_csdw_weights=(name == "csdw"),
-                interventions={"force_anchor_wrist": name == "caf_stale"},
+                interventions={
+                    "force_anchor_wrist": name in ("caf_stale", "caf_stale_full"),
+                    "force_anchor_proprio": name == "caf_stale_full",
+                },
                 resolved_fast_cfg=(
                     {
                         "use_wrist_vis": name != "no_wrist",
@@ -3099,13 +3117,181 @@ def test_companion_strict_validation_catches_missing_dev_and_ckpt_mismatch(tmp_p
     with pytest.raises(ValueError, match="Fast checkpoint SHA mismatch"):
         pipeline.summarize(root, [r.task], "Base", False)
     real_sha = cluster.sha256_file(cand_pt)
-    for fn in ("cand_Base_s42.json", "cand_Base_s43.json", "cand_Base_s44.json", "caf_stale.json"):
+    for fn in ("cand_Base_s42.json", "cand_Base_s43.json", "cand_Base_s44.json", "caf_stale.json", "caf_stale_full.json"):
         p_j = main_dir / fn
         doc = cluster.read_json(p_j)
         doc["fast_ckpt_sha256"] = real_sha
         cluster.write_json(p_j, doc)
     pipeline.summarize(root, [r.task], "Base", False)
     assert (root / "summary.json").is_file()
+
+
+def test_dynamic_spec_blind50_isolation_egl_caps_unpin_and_kitchen_preunpacked(tmp_path, monkeypatch):
+    monkeypatch.setattr(pipeline, "require_space", lambda *_: None)
+    dyn_args = pipeline.CANDIDATES["Dynamic"]
+    assert "--paired_gain_init" in dyn_args and dyn_args[dyn_args.index("--paired_gain_init") + 1] == "0.35"
+    assert "--paired_gain_lr_mult" in dyn_args and dyn_args[dyn_args.index("--paired_gain_lr_mult") + 1] == "5.0"
+
+    a_dev = pipeline.parse_args(
+        ["--gpus", "8", "--local-only", "--eval-non-primary-pool", "dev50", "--work-dir", str(tmp_path), "--data-dir", str(tmp_path)]
+    )
+    a_bl = pipeline.parse_args(
+        ["--gpus", "8", "--local-only", "--eval-non-primary-pool", "blind50", "--work-dir", str(tmp_path), "--data-dir", str(tmp_path)]
+    )
+    assert pipeline.fingerprint(a_dev) == pipeline.fingerprint(a_bl)
+
+    assert cluster._nvidia_egl_caps_allowed({"NVIDIA_DRIVER_CAPABILITIES": "compute,utility"}) is False
+    assert cluster._nvidia_egl_caps_allowed({"NVIDIA_DRIVER_CAPABILITIES": "compute,utility,graphics"}) is True
+    assert cluster._nvidia_egl_caps_allowed({"NVIDIA_DRIVER_CAPABILITIES": "all"}) is True
+    assert cluster._nvidia_egl_caps_allowed({}) is True
+    nv_json = tmp_path / "10_nvidia.json"
+    nv_json.write_text(json.dumps({"ICD": {"library_path": str(nv_json)}}), encoding="utf-8")
+    monkeypatch.setattr(cluster, "_egl_icd_json_is_usable", lambda p, dirs: p == nv_json)
+    _, bk = cluster.resolve_egl_vendor_info(
+        {"__EGL_VENDOR_LIBRARY_FILENAMES": str(nv_json), "NVIDIA_DRIVER_CAPABILITIES": "compute,utility"}
+    )
+    assert bk != "nvidia"
+
+    from caf_vla import build_pack, ckpt_io
+
+    monkeypatch.setenv("LIBGL_ALWAYS_SOFTWARE", "1")
+    monkeypatch.delenv("CAF_ALLOW_SOFTWARE_EGL", raising=False)
+    with pytest.raises(RuntimeError, match="forbids software"):
+        build_pack._verify_hardware_renderer(active_context=False)
+    monkeypatch.delenv("LIBGL_ALWAYS_SOFTWARE", raising=False)
+
+    cache_root = tmp_path / "ckpt_cache"
+    monkeypatch.setenv("CAF_LOCAL_CKPT_DIR", str(cache_root))
+    entry_dir = cache_root / "entries" / ("resume_" + "a" * 20)
+    entry_dir.mkdir(parents=True)
+    (entry_dir / "w.bin").write_bytes(b"12345")
+    meta = cache_root / "meta"
+    ckpt_io._pin_entry_for_pid(meta, "a" * 20)
+    assert ckpt_io._has_live_pin(meta, "a" * 20) is True
+    assert ckpt_io.unpin_ckpt_for_pid(entry_dir) is True
+    assert ckpt_io._has_live_pin(meta, "a" * 20) is False
+    n_pruned, b_pruned = ckpt_io.prune_unpinned_cache()
+    assert n_pruned == 1 and b_pruned == 5 and not entry_dir.exists()
+
+    assets_pre = tmp_path / "pre_assets"
+    for nm in ("textures", "fixtures", "generative_textures", "objaverse", "aigen_objs"):
+        sub = (assets_pre / "objects" / nm) if nm in ("objaverse", "aigen_objs") else (assets_pre / nm)
+        sub.mkdir(parents=True)
+        (sub / "item.xml").write_text("<x/>", encoding="utf-8")
+        (sub / ".caf_ready").write_text("0" * 64, encoding="utf-8")
+    download_assets.unpack_kitchen(tmp_path / "missing_raw", assets_pre)
+    assets_marker_only = tmp_path / "marker_only_assets"
+    for nm in ("textures", "fixtures", "generative_textures", "objaverse", "aigen_objs"):
+        sub = (assets_marker_only / "objects" / nm) if nm in ("objaverse", "aigen_objs") else (assets_marker_only / nm)
+        sub.mkdir(parents=True)
+        (sub / ".caf_ready").write_text("0" * 64, encoding="utf-8")
+    with pytest.raises(FileNotFoundError):
+        download_assets.unpack_kitchen(tmp_path / "missing_raw", assets_marker_only)
+
+    iso_root = tmp_path / "iso_dev50"
+    r_iso = pipeline.Recipe(iso_root, tmp_path / "raw", "Stack_D1", 6000, "7d", 2, "Panda")
+    for kind_s in ("motion", "cmd", "csdw"):
+        ck = r_iso.ckpt(kind_s, 42)
+        ck.parent.mkdir(parents=True, exist_ok=True)
+        ck.write_bytes(b"slow")
+    (r_iso.spindle / "Panda.pt").parent.mkdir(parents=True, exist_ok=True)
+    (r_iso.spindle / "Panda.pt").write_bytes(b"sp")
+    iso_calls = []
+
+    def sim_iso(cmd):
+        iso_calls.append(cmd)
+        opts = list(cmd.args)
+        if "--out_json" in opts:
+            out_p = Path(opts[opts.index("--out_json") + 1])
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            if "--pool" not in opts:
+                cluster.write_json(out_p, {"diagnostic": True})
+                return
+            pool = opts[opts.index("--pool") + 1]
+            first = evaluation.SEED_POOLS[pool][0]
+            pk = opts[opts.index("--policy_kind") + 1]
+            rf = (
+                {
+                    "use_wrist_vis": out_p.stem != "no_wrist",
+                    "mode": "ungated" if out_p.stem == "ungated" else "dual_gated_e2e",
+                    "visual_readout_mode": "regime_split_gated",
+                    "free_bound_std": None if out_p.stem == "ungated" else [1.0] * 6,
+                    "use_motion_shortfall": False,
+                }
+                if pk in ("caf_vla", "cmd_fresh")
+                else None
+            )
+            cluster.write_json(
+                out_p,
+                {
+                    "episodes": [dict(ep_seed=first + i, task=r_iso.task, success=i < 30) for i in range(50)],
+                    "model_seed": 42,
+                    "eval_seed": int(opts[opts.index("--eval_seed") + 1]),
+                    "exec_horizon": 8,
+                    "policy_kind": pk,
+                    "use_csdw_weights": "--expect_csdw" in opts,
+                    "interventions": {
+                        "force_anchor_wrist": "--force_anchor_wrist" in opts,
+                        "force_anchor_proprio": "--force_anchor_proprio" in opts,
+                    },
+                    "resolved_fast_cfg": rf,
+                    "pool": pool,
+                    "allow_tf32": False,
+                    "smoke_run": False,
+                    "num_inference_timesteps": 4,
+                    "pooled_sr": 0.6,
+                    "per_task": {r_iso.task: {}},
+                    **({"fast_ckpt_sha256": cluster.sha256_file(Path(opts[opts.index("--fast_ckpt") + 1]))} if "--fast_ckpt" in opts else {}),
+                },
+            )
+            if pk == "space_style":
+                cluster.write_json(out_p.with_suffix(".space_calib.json"), {"calib": True})
+        elif "--out_h5" in opts:
+            p_h = Path(opts[opts.index("--out_h5") + 1])
+            p_h.parent.mkdir(parents=True, exist_ok=True)
+            p_h.write_bytes(b"f")
+            cluster.write_json(p_h.with_suffix(".json" if p_h.suffix == ".npy" else ".c1.json"), {"ok": True})
+        else:
+            d_o = Path(opts[opts.index("--output_dir") + 1])
+            d_o.mkdir(parents=True, exist_ok=True)
+            if cmd.module == "caf_vla.a2c2_adapter":
+                (d_o / "final.pt").write_bytes(b"a2")
+            else:
+                (d_o / "fast_final.pt").write_bytes(b"ff")
+                cluster.write_json(d_o / "STAGE2_COMPLETE.json", {"final_ckpt": "fast_final.pt"})
+
+    sync_iso = cluster.HuggingFaceResultsSync(iso_root, "iso", enabled=False)
+    pipeline.benchmark(r_iso, ("Base", "Dynamic"), False, False, sync_iso, sim_iso, eval_non_primary_pool="dev50")
+    assert (r_iso.out / "main" / "cand_Dynamic_s42.json").is_file()
+    assert not (r_iso.out / "main" / "cand_Base_s42.json").exists()
+    assert (r_iso.out / "dev_cand" / "cand_Base_s42.json").is_file()
+    assert (r_iso.out / "dev_cand" / "cand_Dynamic_s42.json").is_file()
+    assert (r_iso.out / "main" / "caf_stale_full.json").is_file()
+    pipeline.summarize(iso_root, [r_iso.task], ("Base", "Dynamic"), False, eval_non_primary_pool="dev50")
+    s_doc = cluster.read_json(iso_root / "summary.json")["mg12"]
+    assert s_doc["selection_protocol"] == "prespecified_primary_blind50_non_primary_dev50"
+    assert set(s_doc["candidates"]) == {"Dynamic"}
+    assert set(s_doc["dev_candidates"]) == {"Base", "Dynamic"}
+    assert "caf_stale_full" in s_doc["final"]
+    d_dev = pipeline._mg12_inputs_digest(iso_root, r_iso, ("Base", "Dynamic"), eval_non_primary_pool="dev50")
+    d_bl = pipeline._mg12_inputs_digest(iso_root, r_iso, ("Base", "Dynamic"), eval_non_primary_pool="blind50")
+    assert d_dev != d_bl
+    s_dig_dev_before = pipeline.summary_digest(iso_root, [r_iso.task], ("Base", "Dynamic"), eval_non_primary_pool="dev50")
+    pipeline.benchmark(r_iso, ("Base", "Dynamic"), False, False, sync_iso, sim_iso, eval_non_primary_pool="blind50")
+    pipeline.summarize(iso_root, [r_iso.task], ("Base", "Dynamic"), False, eval_non_primary_pool="blind50")
+    s_doc_bl = cluster.read_json(iso_root / "summary.json")["mg12"]
+    assert set(s_doc_bl["candidates"]) == {"Base", "Dynamic"}
+    assert s_doc_bl["dev_candidates"] == {}
+    assert pipeline.summary_digest(iso_root, [r_iso.task], ("Base", "Dynamic"), eval_non_primary_pool="dev50") == s_dig_dev_before
+    pipeline.summarize(iso_root, [r_iso.task], ("Base", "Dynamic"), False, eval_non_primary_pool="dev50")
+    s_doc_back = cluster.read_json(iso_root / "summary.json")["mg12"]
+    assert set(s_doc_back["candidates"]) == {"Dynamic"}
+    assert set(s_doc_back["dev_candidates"]) == {"Base", "Dynamic"}
+    rogue_p = r_iso.out / "main" / "rogue_method.json"
+    cluster.write_json(rogue_p, {"rogue": True})
+    with pytest.raises(ValueError, match="method roster"):
+        pipeline.summarize(iso_root, [r_iso.task], ("Base", "Dynamic"), False, eval_non_primary_pool="dev50")
+    rogue_p.unlink()
 
 
 def test_stale_old_job_done_does_not_abort_new_helper_job(tmp_path, monkeypatch):
@@ -4066,6 +4252,9 @@ def test_egl_mesa_fallback_and_nvidia_priority(tmp_path, monkeypatch):
 
     monkeypatch.setenv("__EGL_VENDOR_LIBRARY_FILENAMES", str(mesa_json))
     monkeypatch.setenv("LIBGL_ALWAYS_SOFTWARE", "1")
+    monkeypatch.delenv("EGL_PLATFORM", raising=False)
+    monkeypatch.delenv("LP_NUM_THREADS", raising=False)
+    monkeypatch.setenv("PYTHONPATH", os.environ.get("PYTHONPATH", ""))
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "5,6")
     evaluation._set_egl_device(1)
     assert os.environ["MUJOCO_EGL_DEVICE_ID"] == "0"

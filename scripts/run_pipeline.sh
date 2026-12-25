@@ -95,6 +95,8 @@ else
                     export EGL_PLATFORM="surfaceless"
                     export LIBGL_ALWAYS_SOFTWARE="1"
                     export LP_NUM_THREADS="${LP_NUM_THREADS:-4}"
+                elif [[ "$_egl_backend" == "nvidia" ]]; then
+                    unset EGL_PLATFORM LIBGL_ALWAYS_SOFTWARE
                 fi
             fi
         fi
