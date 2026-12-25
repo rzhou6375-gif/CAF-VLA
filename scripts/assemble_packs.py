@@ -1,0 +1,325 @@
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+import h5py
+import numpy as np
+
+from caf_vla.build_pack import bind_fit_trajectories, fit_pack_statistics, score_pack
+from caf_vla.robocasa_adapter import tasks_for_mode
+
+
+_NPY_HEADER_TOTAL = 128
+
+
+def _sha256(path):
+    h = hashlib.sha256()
+    with Path(path).open("rb") as fh:
+        while chunk := fh.read(8 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _verify_archive_sidecar(archive_path):
+    sidecar = archive_path.with_name(archive_path.name.removesuffix(".tar.zst") + ".sha256.json")
+    if sidecar.is_file():
+        meta = json.loads(sidecar.read_text(encoding="utf-8"))
+        exp = str(meta.get("archive_sha256") or "")
+        if exp and _sha256(archive_path) != exp:
+            raise ValueError(f"Archive SHA-256 mismatch for {archive_path.name}")
+
+
+def _extract_tar_zst(archive_path, dest_dir):
+    dest_dir = Path(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    if shutil.which("zstd") and shutil.which("tar"):
+        p1 = subprocess.Popen(["zstd", "-dc", str(archive_path)], stdout=subprocess.PIPE)
+        p2 = subprocess.Popen(["tar", "-xf", "-", "-C", str(dest_dir)], stdin=p1.stdout)
+        assert p1.stdout is not None
+        p1.stdout.close()
+        rc2 = p2.wait()
+        rc1 = p1.wait()
+        if rc1 != 0 or rc2 != 0:
+            raise RuntimeError(f"Failed extracting {archive_path} (zstd={rc1}, tar={rc2})")
+        return
+    import zstandard as zstd
+
+    with Path(archive_path).open("rb") as fh:
+        dctx = zstd.ZstdDecompressor()
+        with dctx.stream_reader(fh) as reader:
+            with tarfile.open(fileobj=reader, mode="r|*") as tf:
+                for member in tf:
+                    rel = Path(member.name)
+                    if rel.is_absolute() or ".." in rel.parts:
+                        raise ValueError(f"Unsafe tar entry: {member.name}")
+                    tf.extract(member, dest_dir)
+
+
+def _find_extracted_pack_root(stage_dir):
+    stage_dir = Path(stage_dir)
+    if (stage_dir / "manifest.json").is_file():
+        return stage_dir
+    for child in sorted(stage_dir.iterdir()):
+        if child.is_dir() and (child / "manifest.json").is_file():
+            return child
+    raise FileNotFoundError(f"No manifest.json found after extracting into {stage_dir}")
+
+
+def _make_npy_v1_header(shape):
+    header_dict = f"{{'descr': '|u1', 'fortran_order': False, 'shape': {tuple(int(x) for x in shape)!r}, }}"
+    prefix_len = 10
+    body = header_dict.encode("latin1")
+    pad_len = _NPY_HEADER_TOTAL - prefix_len - len(body) - 1
+    if pad_len < 0:
+        raise ValueError(f"Header exceeds fixed {_NPY_HEADER_TOTAL} bytes for shape {shape}")
+    header_bytes = body + (b" " * pad_len) + b"\n"
+    full = b"\x93NUMPY\x01\x00" + struct.pack("<H", len(header_bytes)) + header_bytes
+    if len(full) != _NPY_HEADER_TOTAL:
+        raise RuntimeError(f"Unexpected header length {len(full)}")
+    return full
+
+
+def _read_npy_payload_offset_and_shape(npy_path):
+    with Path(npy_path).open("rb") as fh:
+        version = np.lib.format.read_magic(fh)
+        if version == (1, 0):
+            shape, fortran, dtype = np.lib.format.read_array_header_1_0(fh)
+        elif version == (2, 0):
+            shape, fortran, dtype = np.lib.format.read_array_header_2_0(fh)
+        else:
+            shape, fortran, dtype = np.lib.format._read_array_header(fh, version)
+        offset = fh.tell()
+    if fortran or dtype != np.dtype(np.uint8):
+        raise ValueError(f"Unexpected shard rgb.npy layout: fortran={fortran}, dtype={dtype}")
+    return offset, tuple(int(x) for x in shape)
+
+
+def _mark_readonly_posix(path):
+    if os.name != "nt" and Path(path).is_file():
+        os.chmod(path, 0o444)
+
+
+def _resolve_archive_root(archive_root):
+    root = Path(archive_root)
+    if (root / "mg12").is_dir() or (root / "rc24_shards").is_dir():
+        return root
+    sub = root / "v63_hw_egl_256"
+    if (sub / "mg12").is_dir() or (sub / "rc24_shards").is_dir():
+        return sub
+    return root
+
+
+def unpack_mg12_archive(archive_path, out_root, *, verify_sha=True):
+    archive_path = Path(archive_path)
+    task = archive_path.name.removesuffix(".tar.zst")
+    dst = Path(out_root) / task
+    if (
+        (dst / "manifest.json").is_file()
+        and (dst / "fit_stats_singletask.json").is_file()
+        and (dst / "rgb.npy").is_file()
+        and (dst / "csdw_weights_gamma0p37.npz").is_file()
+    ):
+        return dst
+    if verify_sha:
+        _verify_archive_sidecar(archive_path)
+    Path(out_root).mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=Path(out_root), prefix=f".unpack-{task}-") as td:
+        _extract_tar_zst(archive_path, td)
+        src = _find_extracted_pack_root(td)
+        for ro_fn in ("rgb.npy", "episode_offsets.npy"):
+            _mark_readonly_posix(src / ro_fn)
+        if not (src / "csdw_weights_gamma0p37.npz").is_file():
+            score_pack(src)
+        if dst.exists():
+            shutil.rmtree(dst)
+        os.rename(src, dst)
+    return dst
+
+
+def assemble_rc_from_shards(shards_dir, out_root, *, rc_mode="rc24", action_dim=12, verify_sha=True):
+    shards_dir = Path(shards_dir)
+    dst = Path(out_root) / rc_mode
+    if (
+        (dst / "manifest.json").is_file()
+        and (dst / "fit_stats_singletask.json").is_file()
+        and (dst / "rgb.npy").is_file()
+        and (dst / "csdw_weights_gamma0p37.npz").is_file()
+    ):
+        man = json.loads((dst / "manifest.json").read_text(encoding="utf-8"))
+        if int(man.get("action_dim", 0)) == int(action_dim):
+            return dst
+    tasks = list(tasks_for_mode(rc_mode))
+    archives = []
+    for task in tasks:
+        ap = shards_dir / f"{task}.tar.zst"
+        if not ap.is_file():
+            raise FileNotFoundError(f"Missing RC shard archive: {ap}")
+        if verify_sha:
+            _verify_archive_sidecar(ap)
+        archives.append((task, ap))
+    Path(out_root).mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=Path(out_root), prefix=f".assemble-{rc_mode}-") as td:
+        td_p = Path(td)
+        out_dir = td_p / rc_mode
+        out_dir.mkdir()
+        first = None
+        fit_keys = []
+        fit_tasks = []
+        fit_lengths = []
+        fit_langs = []
+        valid_by_task = {}
+        robot_by_task = {}
+        env_args_by_task = {}
+        gl_renderers = set()
+        hw_verified = True
+        cursor = 0
+        rgb_path = out_dir / "rgb.npy"
+        with (
+            rgb_path.open("wb") as rgb_out,
+            h5py.File(out_dir / "fit_256.hdf5", "w") as h5_fit,
+            h5py.File(out_dir / "holdout_256.hdf5", "w") as h5_ho,
+        ):
+            rgb_out.write(b"\x00" * _NPY_HEADER_TOTAL)
+            ep_grp = h5_fit.create_group("episodes")
+            h5_ho.create_group("episodes")
+            for task, ap in archives:
+                s_stage = td_p / f"shard_{task}"
+                _extract_tar_zst(ap, s_stage)
+                try:
+                    s_root = _find_extracted_pack_root(s_stage)
+                    sm = json.loads((s_root / "manifest.json").read_text(encoding="utf-8"))
+                    if sm.get("tasks") != [task]:
+                        raise ValueError(f"Shard manifest task mismatch for {task}: {sm.get('tasks')!r}")
+                    if not isinstance(sm.get("env_args_by_task"), dict) or task not in sm["env_args_by_task"]:
+                        raise ValueError(f"Shard manifest missing env_args_by_task[{task!r}]")
+                    if first is None:
+                        first = sm
+                    fit_keys.extend(sm["fit_episode_keys"])
+                    fit_tasks.extend(sm["fit_episode_tasks"])
+                    fit_lengths.extend(sm["fit_episode_lengths"])
+                    fit_langs.extend(sm["fit_episode_langs"])
+                    valid_by_task.update(sm["num_valid_transitions_by_task"])
+                    robot_by_task.update(sm.get("robot_by_task") or {task: "PandaOmron"})
+                    env_args_by_task[task] = sm["env_args_by_task"][task]
+                    if sm.get("hardware_egl_verified") is not True:
+                        hw_verified = False
+                    gl_renderers.update(sm.get("gl_renderers") or [])
+                    s_rgb_p = s_root / "rgb.npy"
+                    hdr_off, s_shape = _read_npy_payload_offset_and_shape(s_rgb_p)
+                    if len(s_shape) != 5 or s_shape[1:] != (3, 256, 256, 3):
+                        raise ValueError(f"Unexpected shard rgb.npy shape for {task}: {s_shape}")
+                    expected_bytes = int(np.prod(s_shape, dtype=np.int64))
+                    with s_rgb_p.open("rb") as s_in:
+                        s_in.seek(hdr_off)
+                        rem = expected_bytes
+                        while rem > 0:
+                            buf = s_in.read(min(16 << 20, rem))
+                            if not buf:
+                                raise RuntimeError(f"Truncated shard rgb.npy for {task}")
+                            rgb_out.write(buf)
+                            rem -= len(buf)
+                    cursor += int(s_shape[0])
+                    with h5py.File(s_root / "fit_256.hdf5", "r") as h5_in:
+                        for k_ep in sm["fit_episode_keys"]:
+                            g_in = h5_in["episodes"][k_ep]
+                            g_out = ep_grp.create_group(k_ep)
+                            for ds_name in g_in:
+                                if ds_name == "z_star":
+                                    continue
+                                g_out.create_dataset(ds_name, data=g_in[ds_name][:])
+                finally:
+                    shutil.rmtree(s_stage, ignore_errors=True)
+            offsets = np.cumsum([0] + [int(length) - 1 for length in fit_lengths])
+            if cursor != int(offsets[-1]):
+                raise RuntimeError(f"Assembled RGB frame count mismatch: {cursor} != {int(offsets[-1])}")
+            rgb_out.seek(0)
+            rgb_out.write(_make_npy_v1_header((cursor, 3, 256, 256, 3)))
+            rgb_out.flush()
+        np.save(out_dir / "episode_offsets.npy", offsets)
+        check_arr = np.load(rgb_path, mmap_mode="r")
+        if tuple(check_arr.shape) != (cursor, 3, 256, 256, 3) or check_arr.dtype != np.uint8:
+            raise RuntimeError(f"Invalid assembled rgb.npy: shape={check_arr.shape}, dtype={check_arr.dtype}")
+        del check_arr
+        assert first is not None
+        manifest = {
+            "schema_version": first.get("schema_version", "caf_rgb_1"),
+            "tasks": list(tasks),
+            "image_size": 256,
+            "num_views": 3,
+            "action_dim": int(action_dim),
+            "action_horizon": int(first.get("action_horizon", 16)),
+            "n_fit_per_task": int(first.get("n_fit_per_task", 50)),
+            "n_holdout_per_task": 0,
+            "fit_episode_keys": fit_keys,
+            "fit_episode_tasks": fit_tasks,
+            "fit_episode_lengths": fit_lengths,
+            "fit_episode_langs": fit_langs,
+            "holdout_episode_keys": [],
+            "holdout_episode_tasks": [],
+            "holdout_episode_lengths": [],
+            "holdout_episode_langs": [],
+            "num_valid_transitions_by_task": valid_by_task,
+            "robot_by_task": robot_by_task,
+            "robot_names": sorted(set(robot_by_task.values())),
+            "output_max": first["output_max"],
+            "env_args_by_task": env_args_by_task,
+            "hardware_egl_verified": bool(hw_verified),
+            "gl_renderers": sorted(gl_renderers),
+        }
+        for filename in ("rgb.npy", "episode_offsets.npy"):
+            _mark_readonly_posix(out_dir / filename)
+        bind_fit_trajectories(out_dir, manifest)
+        fit_pack_statistics(out_dir, manifest)
+        score_pack(out_dir)
+        if dst.exists():
+            shutil.rmtree(dst)
+        os.rename(out_dir, dst)
+    return dst
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--archive-root", type=Path, required=True)
+    parser.add_argument("--out-root", type=Path, required=True)
+    parser.add_argument("--rc-mode", choices=("rc24", "rc10"), default="rc24")
+    parser.add_argument("--rc-action-mode", choices=("7d", "12d"), default="12d")
+    parser.add_argument("--mg-only", action="store_true")
+    parser.add_argument("--skip-sha", action="store_true")
+    args = parser.parse_args(argv)
+    archive_root = _resolve_archive_root(args.archive_root)
+    mg_dir = archive_root / "mg12"
+    rc_dir = archive_root / "rc24_shards"
+    did_work = False
+    if mg_dir.is_dir():
+        for ap in sorted(mg_dir.glob("*.tar.zst")):
+            unpack_mg12_archive(ap, args.out_root, verify_sha=not args.skip_sha)
+            did_work = True
+    if (not args.mg_only) and rc_dir.is_dir():
+        assemble_rc_from_shards(
+            rc_dir,
+            args.out_root,
+            rc_mode=args.rc_mode,
+            action_dim=int(args.rc_action_mode[:-1]),
+            verify_sha=not args.skip_sha,
+        )
+        did_work = True
+    if not did_work:
+        raise FileNotFoundError(f"No mg12/*.tar.zst or rc24_shards/ found under {archive_root}")
+
+
+if __name__ == "__main__":
+    main()

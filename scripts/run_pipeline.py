@@ -92,8 +92,35 @@ CANDIDATES = {
     "Drop": ("--p_live_delta_drop", "0.15"),
     "V5": ("--use_motion_shortfall", "--shortfall_mode", "motion_delta"),
 }
+PORTFOLIO_CANDIDATES = ("Base", "Dynamic", "Role", "V6", "Drop", "V5")
 PREFERENCE = ("Dynamic", "Role", "V6", "Drop", "Base", "V5")
 SEEDS = (42, 43, 44)
+
+
+def parse_candidates_spec(spec, single_candidate=None):
+    raw = (spec or "").strip()
+    if (not raw or raw.lower() == "all") and single_candidate:
+        raw = str(single_candidate).strip()
+    if not raw or raw.lower() == "all":
+        return PORTFOLIO_CANDIDATES
+    items = tuple(dict.fromkeys(x.strip() for x in raw.split(",") if x.strip()))
+    if not items or any(name not in CANDIDATES for name in items):
+        raise ValueError(f"Unsupported candidate list: {spec!r}")
+    return items
+
+
+def _norm_portfolio(portfolio):
+    if isinstance(portfolio, str):
+        return parse_candidates_spec(portfolio)
+    items = tuple(portfolio)
+    if not items or any(name not in CANDIDATES for name in items):
+        raise ValueError(f"Unsupported candidate list: {portfolio!r}")
+    return items
+
+
+def primary_candidate_for(portfolio):
+    portfolio = _norm_portfolio(portfolio)
+    return "V5" if "V5" in portfolio else portfolio[0]
 
 
 def select_champion(scores):
@@ -122,8 +149,7 @@ def mg_steps(frames):
 def slow_schedule(tasks, include_csdw):
     for task in tasks:
         rc = task not in MG12
-        for seed in SEEDS if rc or task in CORE6_FAST else (42,):
-            yield task, "motion", seed
+        yield task, "motion", 42
         yield task, "cmd", 42
         if not rc or include_csdw:
             yield task, "csdw", 42
@@ -279,7 +305,7 @@ class Recipe:
         )
 
     def shared_seed(self, seed):
-        return seed if self.rc or self.task in CORE6_FAST else 42
+        return 42
 
     def cache_dir(self, kind, seed):
         return self.root / "features" / self.task / f"{kind}_{seed}"
@@ -433,6 +459,7 @@ class Recipe:
         force_anchor_wrist=False,
         space_offline_b1_init=False,
         spindle_expected_mode=None,
+        eval_seed=None,
     ):
         if self.smoke and split != "smoke":
             raise PermissionError("Smoke runs require an isolated evaluation pool")
@@ -441,7 +468,9 @@ class Recipe:
         if split == "locked_blind50" and weights and "peak_" in Path(weights).name:
             raise ValueError("Companion checkpoints are excluded from Blind")
         slow = slow or ("cmd" if kind in ("vla_cmd", "a2c2", "spindle", "cmd_fresh", "cmd_stale") else "motion")
-        slow_seed = self.shared_seed(seed) if slow == "motion" else 42
+        model_seed = 42
+        slow_seed = 42
+        eff_eval_seed = int(seed if eval_seed is None else eval_seed)
         pool = ("rc24_" if self.rc else "mg12_") + split
         extra = ["--unlock_test_pool"] if split == "locked_blind50" else []
         if self.smoke:
@@ -481,9 +510,11 @@ class Recipe:
             "--slow_ckpt",
             self.ckpt(slow, slow_seed),
             "--model_seed",
-            seed,
+            model_seed,
             "--slow_seed",
             slow_seed,
+            "--eval_seed",
+            eff_eval_seed,
             "--gpus",
             str(gpus),
             "--workers_per_gpu",
@@ -597,18 +628,16 @@ def _resolve_selected_winner(root, winner=None):
     return None
 
 
-def _kitchen_weight_paths(r_rc, include_csdw, track=False, winner=None):
-    eff_winner = _resolve_selected_winner(r_rc.root, winner)
+def _kitchen_weight_paths(r_rc, include_csdw, track=False, portfolio=PORTFOLIO_CANDIDATES):
+    portfolio = _norm_portfolio(portfolio)
     paths = [
         r_rc.spindle / (r_rc.robot + ".pt"),
         r_rc.out / "a2c2" / "final.pt",
         r_rc.out / "cmd_fresh" / "fast_final.pt",
-        *(r_rc.out / f"caf_{s}" / "fast_final.pt" for s in SEEDS),
+        *(r_rc.out / "cand" / name / "fast_final.pt" for name in portfolio),
         r_rc.out / "no_wrist" / "fast_final.pt",
         r_rc.out / "ungated" / "fast_final.pt",
     ]
-    if eff_winner == "V5":
-        paths.append(r_rc.out / "no_shortfall" / "fast_final.pt")
     if track:
         paths.append(r_rc.out / "zero_ctx" / "fast_final.pt")
     for _, skind, sseed in slow_schedule((r_rc.task,), include_csdw):
@@ -616,14 +645,18 @@ def _kitchen_weight_paths(r_rc, include_csdw, track=False, winner=None):
     return paths
 
 
-def _kitchen_full_digest(root, r_rc, include_csdw, track=False, winner=None):
-    eff_winner = _resolve_selected_winner(r_rc.root, winner)
-    entries = [("winner", str(eff_winner))]
-    for p in sorted(_kitchen_weight_paths(r_rc, include_csdw, track=track, winner=eff_winner)):
+def _kitchen_full_digest(root, r_rc, include_csdw, track=False, portfolio=PORTFOLIO_CANDIDATES):
+    portfolio = _norm_portfolio(portfolio)
+    entries = [("portfolio", ",".join(portfolio))]
+    for p in sorted(_kitchen_weight_paths(r_rc, include_csdw, track=track, portfolio=portfolio)):
         entries.append((p.relative_to(root).as_posix(), _weight_sha_or_archived(p)))
     json_paths = []
-    for part in ("main", "a2c2", "cmd_fresh", "caf_42", "no_wrist", "ungated", "no_shortfall"):
+    for part in ("main", "a2c2", "cmd_fresh", "no_wrist", "ungated"):
         d = r_rc.out / part
+        if d.is_dir():
+            json_paths.extend(p for p in d.glob("*.json") if not p.name.startswith("."))
+    for name in portfolio:
+        d = r_rc.out / "cand" / name
         if d.is_dir():
             json_paths.extend(p for p in d.glob("*.json") if not p.name.startswith("."))
     for p in sorted(json_paths):
@@ -926,8 +959,27 @@ def _merge_and_check_provenance(old_prov, new_prov):
         raise ValueError("Asset provenance differs. Choose a new run tag.")
     old_packs = old_prov.get("packs_manifest_sha256")
     new_packs = new_prov.get("packs_manifest_sha256")
-    if old_packs is not None and new_packs is not None and old_packs != new_packs:
-        raise ValueError("Asset provenance differs. Choose a new run tag.")
+    if old_packs is not None and new_packs is not None:
+        if set(old_packs) != set(new_packs):
+            raise ValueError("Asset provenance differs. Choose a new run tag.")
+        merged_packs = {}
+        for pk_t in sorted(old_packs):
+            o_raw = old_packs[pk_t]
+            n_raw = new_packs[pk_t]
+            if isinstance(o_raw, dict) and isinstance(n_raw, dict):
+                for req_k in ("manifest", "fit_stats"):
+                    if o_raw.get(req_k) != n_raw.get(req_k):
+                        raise ValueError("Asset provenance differs. Choose a new run tag.")
+                if "csdw" in o_raw and "csdw" in n_raw and o_raw["csdw"] != n_raw["csdw"]:
+                    raise ValueError("Asset provenance differs. Choose a new run tag.")
+                m_ent = dict(o_raw)
+                m_ent.update(n_raw)
+                merged_packs[pk_t] = m_ent
+            elif o_raw != n_raw:
+                raise ValueError("Asset provenance differs. Choose a new run tag.")
+            else:
+                merged_packs[pk_t] = n_raw
+        new_prov = {**new_prov, "packs_manifest_sha256": merged_packs}
     merged = dict(new_prov)
     if (not new_raw) and old_raw:
         merged["raw_manifest_sha256"] = old_raw
@@ -1115,24 +1167,19 @@ def pilot_digest(root):
                                 for task in CORE6_FAST for candidate in CANDIDATES))
 
 
-def summary_digest(root, tasks):
-    paths = [root / "champion.json"]
+def summary_digest(root, tasks, portfolio=PORTFOLIO_CANDIDATES):
+    portfolio = _norm_portfolio(portfolio)
+    paths = []
     for task in tasks:
         folder = root / "results" / task
-        for part in ("main", "a2c2", "caf_42"):
+        for part in ("main", "a2c2", "cmd_fresh", "no_wrist", "ungated"):
             paths.extend(p for p in (folder / part).glob("*.json") if not p.name.startswith("."))
-        for method, kind in (("a2c2", "a2c2"), ("caf_42", "caf_vla")):
-            comp_p = folder / method / "companion.json"
-            if comp_p.is_file():
-                try:
-                    idx = int(read_json(comp_p).get("peak_index", -1))
-                    if 0 <= idx <= 9:
-                        cand_w = _companion_paths(kind, folder / method)[idx]
-                        if cand_w.is_file():
-                            paths.append(cand_w)
-                except (OSError, ValueError, TypeError):
-                    pass
+        for name in portfolio:
+            cd = folder / "cand" / name
+            if cd.is_dir():
+                paths.extend(p for p in cd.glob("*.json") if not p.name.startswith("."))
     entries = [(p.relative_to(root).as_posix(), sha256_file(p)) for p in sorted(set(paths))]
+    entries.append(("portfolio", ",".join(portfolio)))
     return hashlib.sha256(json.dumps(entries, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -1152,10 +1199,12 @@ def lock_winner(root):
     write_json(lock, doc)
 
 
-def benchmark_train(r, selected, include_csdw, track, sync, run):
+def benchmark_train(r, portfolio, include_csdw, track, sync, run):
+    portfolio = _norm_portfolio(portfolio)
     require_space(r.root, 420 if r.rc else 100)
     run = CompletedCommands(r, run)
-    cmd_fresh_train = r.fast(selected, 42, r.out / "cmd_fresh", kind="cmd")
+    primary_cand = primary_candidate_for(portfolio)
+    cmd_fresh_train = r.fast(primary_cand, 42, r.out / "cmd_fresh", kind="cmd")
     if not (run.ready(r.a2c2()) and run.ready(cmd_fresh_train)):
         for cmd in r.caches("cmd", 42, wrist=not run.ready(cmd_fresh_train)):
             run(cmd)
@@ -1165,48 +1214,46 @@ def benchmark_train(r, selected, include_csdw, track, sync, run):
     sync.archive(r.out / "cmd_fresh")
     cleanup_features(r, "cmd", 42)
     outs = [*command_artifacts(r.a2c2(), r.robot), *command_artifacts(cmd_fresh_train, r.robot)]
-    for seed in SEEDS:
-        slow_seed = r.shared_seed(seed)
-        folder = r.out / f"caf_{seed}"
-        train = r.fast(selected, seed, folder, peak=False)
-        extra = []
-        if seed == 42 and not r.rc and selected == "V5" and r.task not in CORE6_FAST:
-            extra.append(r.fast("Base", 42, r.out / "no_shortfall"))
-        if seed == 42 and r.rc and track:
-            extra.append(r.fast(selected, seed, r.out / "zero_ctx", zero=True))
-        if not all(run.ready(cmd) for cmd in (train, *extra)):
-            for cmd in r.caches("motion", slow_seed):
-                run(cmd)
-        run(train)
-        for cmd in extra:
+    motion_cmds = [r.fast(name, 42, r.out / "cand" / name, peak=False) for name in portfolio]
+    motion_cmds.append(r.fast(primary_cand, 42, r.out / "no_wrist", no_wrist=True))
+    motion_cmds.append(r.fast(primary_cand, 42, r.out / "ungated", ungated=True))
+    if r.rc and track:
+        motion_cmds.append(r.fast(primary_cand, 42, r.out / "zero_ctx", zero=True))
+    if not all(run.ready(cmd) for cmd in motion_cmds):
+        for cmd in r.caches("motion", 42):
             run(cmd)
-        outs.extend(command_artifacts(train, r.robot))
-        for cmd in extra:
-            outs.extend(command_artifacts(cmd, r.robot))
-        sync.archive(folder)
-        if seed == SEEDS[-1] or r.shared_seed(SEEDS[-1]) != 42:
-            cleanup_features(r, "motion", slow_seed)
+    for cmd in motion_cmds:
+        run(cmd)
+        outs.extend(command_artifacts(cmd, r.robot))
+    sync.archive(r.out / "cand")
+    sync.archive(r.out / "no_wrist")
+    sync.archive(r.out / "ungated")
+    if r.rc and track:
+        sync.archive(r.out / "zero_ctx")
+    cleanup_features(r, "motion", 42)
     return outs
 
 
-def benchmark(r, selected, include_csdw, track, sync, run, *, eval_deferred=False):
+def benchmark(r, portfolio, include_csdw, track, sync, run, *, eval_deferred=False):
+    portfolio = _norm_portfolio(portfolio)
     require_space(r.root, 20 if eval_deferred else (420 if r.rc else 100))
     run = CompletedCommands(r, run)
+    primary_cand = primary_candidate_for(portfolio)
     final = r.out / "main"
     final.mkdir(parents=True, exist_ok=True)
     for kind in ("vla_motion", "vla_motion_track", "space_style", "vla_cmd", "spindle"):
         fast = r.spindle / (r.robot + ".pt") if kind == "spindle" else None
         sp_mode = "online_split_a" if kind == "spindle" else None
-        run(r.evaluate(kind, final / f"{kind}.json", weights=fast, spindle_expected_mode=sp_mode))
+        run(r.evaluate(kind, final / f"{kind}.json", weights=fast, spindle_expected_mode=sp_mode, eval_seed=42))
     if not r.rc or include_csdw:
-        run(r.evaluate("vla_cmd", final / "csdw.json", slow="csdw"))
-    cmd_fresh_train = r.fast(selected, 42, r.out / "cmd_fresh", kind="cmd")
+        run(r.evaluate("vla_cmd", final / "csdw.json", slow="csdw", eval_seed=42))
+    cmd_fresh_train = r.fast(primary_cand, 42, r.out / "cmd_fresh", kind="cmd")
     if not (run.ready(r.a2c2()) and run.ready(cmd_fresh_train)):
         for cmd in r.caches("cmd", 42, wrist=not run.ready(cmd_fresh_train)):
             run(cmd)
     run(r.a2c2())
     run(cmd_fresh_train)
-    run(r.evaluate("a2c2", final / "a2c2.json", weights=r.out / "a2c2" / "final.pt"))
+    run(r.evaluate("a2c2", final / "a2c2.json", weights=r.out / "a2c2" / "final.pt", eval_seed=42))
     run(
         r.evaluate(
             "cmd_fresh",
@@ -1215,47 +1262,38 @@ def benchmark(r, selected, include_csdw, track, sync, run, *, eval_deferred=Fals
             slow="cmd",
             weights=r.out / "cmd_fresh" / "fast_final.pt",
             exec_horizon=8,
+            eval_seed=42,
         )
     )
     sync.archive(r.out / "a2c2")
     sync.archive(r.out / "cmd_fresh")
     cleanup_features(r, "cmd", 42)
-    for seed in SEEDS:
-        slow_seed = r.shared_seed(seed)
-        folder = r.out / f"caf_{seed}"
-        train = r.fast(selected, seed, folder, peak=False)
-        extra = []
-        if seed == 42 and not r.rc and selected == "V5" and r.task not in CORE6_FAST:
-            extra.append(r.fast("Base", 42, r.out / "no_shortfall"))
-        if seed == 42 and r.rc and track:
-            extra.append(r.fast(selected, seed, r.out / "zero_ctx", zero=True))
-        if not all(run.ready(cmd) for cmd in (train, *extra)):
-            for cmd in r.caches("motion", slow_seed):
-                run(cmd)
-        run(train)
-        for cmd in extra:
+    motion_cmds = [r.fast(name, 42, r.out / "cand" / name, peak=False) for name in portfolio]
+    motion_cmds.append(r.fast(primary_cand, 42, r.out / "no_wrist", no_wrist=True))
+    motion_cmds.append(r.fast(primary_cand, 42, r.out / "ungated", ungated=True))
+    if r.rc and track:
+        motion_cmds.append(r.fast(primary_cand, 42, r.out / "zero_ctx", zero=True))
+    if not all(run.ready(cmd) for cmd in motion_cmds):
+        for cmd in r.caches("motion", 42):
             run(cmd)
-        fast = folder / "fast_final.pt"
-        if seed == 42:
-            if r.task in CORE6_FAST:
-                run(r.evaluate("caf_vla", folder / "winner_confirm.json", "confirm50", weights=fast))
-            run(r.evaluate("caf_vla", final / "caf_stale.json", seed=42, weights=fast, force_anchor_wrist=True))
-            if not r.rc:
-                run(r.gt(fast))
-                if selected == "V5":
-                    ablation = r.out / "pilot" / "Base" if r.task in CORE6_FAST else r.out / "no_shortfall"
-                    run(
-                        r.evaluate("caf_vla", final / "no_shortfall.json", weights=ablation / "fast_final.pt")
-                    )
-        run(r.evaluate("caf_vla", final / f"caf_{seed}.json", seed=seed, weights=fast))
-        sync.archive(folder)
-        if seed == SEEDS[-1] or r.shared_seed(SEEDS[-1]) != 42:
-            cleanup_features(r, "motion", slow_seed)
+    for cmd in motion_cmds:
+        run(cmd)
+    for name in portfolio:
+        fast_w = r.out / "cand" / name / "fast_final.pt"
+        for eval_seed in SEEDS:
+            run(r.evaluate("caf_vla", final / f"cand_{name}_s{eval_seed}.json", seed=42, weights=fast_w, eval_seed=eval_seed))
+    primary_fast = r.out / "cand" / primary_cand / "fast_final.pt"
+    run(r.evaluate("caf_vla", final / "caf_stale.json", seed=42, weights=primary_fast, force_anchor_wrist=True, eval_seed=42))
+    run(r.evaluate("caf_vla", final / "no_wrist.json", seed=42, weights=r.out / "no_wrist" / "fast_final.pt", eval_seed=42))
+    run(r.evaluate("caf_vla", final / "ungated.json", seed=42, weights=r.out / "ungated" / "fast_final.pt", eval_seed=42))
+    if not r.rc:
+        run(r.gt(primary_fast))
+    cleanup_features(r, "motion", 42)
     sync.archive(r.out)
     return list(result_files(r.out))
 
 
-def validate_trials(row, tasks, pool, kind, seed, name=None, winner=None):
+def validate_trials(row, tasks, pool, kind, seed, name=None, winner=None, eval_seed=None):
     from caf_vla.eval_parallel import LOCKED_TEST_POOLS, SEED_POOLS
 
     first, last = SEED_POOLS[pool]
@@ -1267,9 +1305,12 @@ def validate_trials(row, tasks, pool, kind, seed, name=None, winner=None):
     if pool in LOCKED_TEST_POOLS and (type(steps) is not int or steps != 4):
         raise ValueError("Locked protocol requires four Euler steps")
     expected_horizon = 8
+    exp_eval_seed = seed if eval_seed is None else int(eval_seed)
+    actual_eval_seed = row.get("eval_seed", row.get("model_seed"))
     if (
         row["pool"] != pool
         or row["model_seed"] != seed
+        or actual_eval_seed != exp_eval_seed
         or row["exec_horizon"] != expected_horizon
         or row["allow_tf32"] is not False
         or row["policy_kind"] != kind
@@ -1306,7 +1347,8 @@ def validate_trials(row, tasks, pool, kind, seed, name=None, winner=None):
                 raise ValueError("cmd_fresh must use residual_target_mode=cmd_pred")
             if tcfg_cf.get("feedback_mode") not in (None, "fresh"):
                 raise ValueError("cmd_fresh must use feedback_mode=fresh")
-    if kind == "caf_vla" and name in ("no_wrist", "ungated", "no_shortfall", "caf_stale", "caf_42", "caf_43", "caf_44"):
+    is_cand_report = isinstance(name, str) and name.startswith("cand_")
+    if kind == "caf_vla" and (is_cand_report or name in ("no_wrist", "ungated", "no_shortfall", "caf_stale", "caf_42", "caf_43", "caf_44")):
         cfg = row.get("resolved_fast_cfg")
         if not isinstance(cfg, dict):
             raise ValueError(f"Missing resolved_fast_cfg for {name}")
@@ -1340,7 +1382,10 @@ def validate_trials(row, tasks, pool, kind, seed, name=None, winner=None):
                 or cfg.get("free_bound_std") is None
             ):
                 raise ValueError(f"{name} report does not match primary dual_gated_e2e config")
-            if winner == "V5" and cfg.get("use_motion_shortfall") is not True:
+            cand_tag = winner
+            if is_cand_report:
+                cand_tag = name.removeprefix("cand_").rsplit("_s", 1)[0]
+            if cand_tag == "V5" and cfg.get("use_motion_shortfall") is not True:
                 raise ValueError(f"{name} report missing V5 motion shortfall flag")
     required = {(task, value) for task in tasks for value in range(first, last + 1)}
     seen = {(ep["task"], ep["ep_seed"]) for ep in row["episodes"]}
@@ -1352,10 +1397,12 @@ def validate_trials(row, tasks, pool, kind, seed, name=None, winner=None):
         raise ValueError("Incomplete or mismatched episode roster")
 
 
-def summarize(root, tasks, winner, include_csdw, *, require_companions=False):
+def summarize(root, tasks, portfolio, include_csdw, *, require_companions=False):
     import numpy as np
     from caf_vla.robocasa_adapter import tasks_for_mode
 
+    portfolio = _norm_portfolio(portfolio)
+    primary_cand = primary_candidate_for(portfolio)
     tables = {}
     for task in tasks:
         mg = task in MG12
@@ -1371,14 +1418,14 @@ def summarize(root, tasks, winner, include_csdw, *, require_companions=False):
             "a2c2",
             "caf_stale",
             "cmd_fresh",
+            "no_wrist",
+            "ungated",
         }
-        expected.update(f"caf_{seed}" for seed in SEEDS)
+        for cname in portfolio:
+            for s in SEEDS:
+                expected.add(f"cand_{cname}_s{s}")
         if mg or include_csdw:
             expected.add("csdw")
-        if winner == "V5":
-            expected.add("no_shortfall")
-        if not mg:
-            expected.update(("no_wrist", "ungated"))
         files = {
             p.stem: p
             for p in (root / "results" / task / "main").glob("*.json")
@@ -1388,31 +1435,30 @@ def summarize(root, tasks, winner, include_csdw, *, require_companions=False):
             raise ValueError(f"Incomplete or unexpected method roster for {task}")
         for name, path in sorted(files.items()):
             row = read_json(path)
-            seed = int(name[4:]) if name.startswith("caf_") and name[4:].isdigit() else 42
-            kind = (
-                "caf_vla"
-                if name.startswith("caf_") or name in ("no_shortfall", "caf_stale", "no_wrist", "ungated")
-                else "vla_cmd" if name == "csdw" else name
-            )
-            validate_trials(row, names, pool, kind, seed, name, winner=winner)
-            expected_ckpt = None
-            task_root = root / "results" / task
-            if name == "a2c2":
-                expected_ckpt = task_root / "a2c2" / "final.pt"
-            elif name == "cmd_fresh":
-                expected_ckpt = task_root / "cmd_fresh" / "fast_final.pt"
-            elif name in ("caf_42", "caf_43", "caf_44"):
-                expected_ckpt = task_root / name / "fast_final.pt"
-            elif name == "caf_stale":
-                expected_ckpt = task_root / "caf_42" / "fast_final.pt"
-            elif name in ("no_wrist", "ungated"):
-                expected_ckpt = task_root / name / "fast_final.pt"
-            elif name == "no_shortfall":
-                expected_ckpt = (
-                    task_root / "pilot" / "Base" / "fast_final.pt"
-                    if (mg and task in CORE6_FAST)
-                    else task_root / "no_shortfall" / "fast_final.pt"
+            if name.startswith("cand_"):
+                cname, s_str = name.removeprefix("cand_").rsplit("_s", 1)
+                ev_seed = int(s_str)
+                kind = "caf_vla"
+                expected_ckpt = root / "results" / task / "cand" / cname / "fast_final.pt"
+            else:
+                ev_seed = 42
+                kind = (
+                    "caf_vla"
+                    if name in ("caf_stale", "no_wrist", "ungated")
+                    else "vla_cmd" if name == "csdw" else name
                 )
+                task_root = root / "results" / task
+                if name == "a2c2":
+                    expected_ckpt = task_root / "a2c2" / "final.pt"
+                elif name == "cmd_fresh":
+                    expected_ckpt = task_root / "cmd_fresh" / "fast_final.pt"
+                elif name == "caf_stale":
+                    expected_ckpt = task_root / "cand" / primary_cand / "fast_final.pt"
+                elif name in ("no_wrist", "ungated"):
+                    expected_ckpt = task_root / name / "fast_final.pt"
+                else:
+                    expected_ckpt = None
+            validate_trials(row, names, pool, kind, 42, name, winner=primary_cand, eval_seed=ev_seed)
             if expected_ckpt is not None and expected_ckpt.is_file():
                 row_sha = str(row.get("fast_ckpt_sha256") or "")
                 if not re.fullmatch("[a-f0-9]{64}", row_sha) or row_sha != sha256_file(expected_ckpt):
@@ -1420,71 +1466,10 @@ def summarize(root, tasks, winner, include_csdw, *, require_companions=False):
             method = tables.setdefault(suite, {}).setdefault(name, {})
             for episode in row["episodes"]:
                 method.setdefault(episode["task"], {})[episode["ep_seed"]] = int(episode["success"])
-    companions = {}
-    suite_tasks = {}
-    suite_has_companion_artifacts = set()
-    for task in tasks:
-        mg = task in MG12
-        suite = "mg12" if mg else task
-        suite_tasks.setdefault(suite, []).append(task)
-        names = (task,) if mg else tasks_for_mode(task)
-        prefix = "mg12_" if mg else "rc24_"
-        for method, kind in (("a2c2", "a2c2"), ("caf_42", "caf_vla")):
-            folder = root / "results" / task / method
-            comp_p = folder / "companion.json"
-            has_any_dev = any((folder / f"dev_{j}.json").is_file() for j in range(10)) or (folder / "confirm.json").is_file()
-            if comp_p.is_file() or has_any_dev:
-                suite_has_companion_artifacts.add(suite)
-            if not comp_p.is_file():
-                continue
-            comp = read_json(comp_p)
-            dev_files = [folder / f"dev_{j}.json" for j in range(10)]
-            conf_file = folder / "confirm.json"
-            if not all(p.is_file() for p in dev_files) or not conf_file.is_file():
-                raise ValueError(f"Missing dev or confirm reports for companion validation in {task}/{method}")
-            dev_scores = []
-            dev_shas = []
-            for p in dev_files:
-                sc, dev_row = _validate_and_score_trial(p, names, prefix + "dev50", kind, 42)
-                dev_scores.append(sc)
-                dev_shas.append(dev_row.get("fast_ckpt_sha256"))
-            best = max(range(10), key=dev_scores.__getitem__)
-            peak_confirm, conf_row = _validate_and_score_trial(conf_file, names, prefix + "confirm50", kind, 42)
-            conf_sha = str(conf_row.get("fast_ckpt_sha256") or "")
-            dev_best_sha = str(dev_shas[best] or "")
-            if not re.fullmatch("[a-f0-9]{64}", conf_sha) or conf_sha != dev_best_sha:
-                raise ValueError(f"Confirm checkpoint SHA mismatch for {task}/{method}")
-            if comp.get("peak_ckpt_sha256") != conf_sha:
-                raise ValueError(f"Companion checkpoint SHA mismatch for {task}/{method}")
-            best_ckpt = _companion_paths(kind, folder)[best]
-            if not best_ckpt.is_file() or sha256_file(best_ckpt) != conf_sha:
-                raise ValueError(f"Companion disk weight SHA mismatch for {task}/{method}")
-            last3 = sum(dev_scores[-3:]) / 3
-            if (
-                comp.get("peak_index") != best
-                or abs(float(comp.get("peak_confirm", -1.0)) - peak_confirm) > 1e-9
-                or abs(float(comp.get("last_three_dev_avg", -1.0)) - last3) > 1e-9
-                or len(comp.get("dev", [])) != 10
-                or any(abs(float(a) - b) > 1e-9 for a, b in zip(comp["dev"], dev_scores))
-            ):
-                raise ValueError(f"Companion report mismatch for {task}/{method}")
-            companions.setdefault(suite, {}).setdefault(method, {})[task] = {
-                "peak_index": best,
-                "peak_confirm": peak_confirm,
-                "last_three_dev_avg": last3,
-            }
-    required_suites = set(suite_tasks) if require_companions else suite_has_companion_artifacts
-    for suite in required_suites:
-        methods_map = companions.get(suite, {})
-        expected_suite_tasks = set(suite_tasks.get(suite, ()))
-        if set(methods_map) != {"a2c2", "caf_42"}:
-            raise ValueError(f"Incomplete companion methods for {suite}")
-        for method, per_t in methods_map.items():
-            if set(per_t) != expected_suite_tasks:
-                raise ValueError(f"Incomplete companion roster for {suite}/{method}")
     summary = {}
     for suite, methods in tables.items():
-        ref = methods["caf_42"]
+        ref_key = f"cand_{primary_cand}_s42"
+        ref = methods[ref_key]
         rows = {}
         for method, trials in methods.items():
             if set(trials) != set(ref) or any(
@@ -1496,7 +1481,12 @@ def summarize(root, tasks, winner, include_csdw, *, require_companions=False):
             mean3_diffs = np.array(
                 [
                     [
-                        (methods["caf_42"][t][k] + methods["caf_43"][t][k] + methods["caf_44"][t][k]) / 3.0
+                        (
+                            methods[f"cand_{primary_cand}_s42"][t][k]
+                            + methods[f"cand_{primary_cand}_s43"][t][k]
+                            + methods[f"cand_{primary_cand}_s44"][t][k]
+                        )
+                        / 3.0
                         - trial[k]
                         for k in sorted(trial)
                     ]
@@ -1523,28 +1513,26 @@ def summarize(root, tasks, winner, include_csdw, *, require_companions=False):
                 "paired_95_caf42_minus_method": p95,
                 "paired_95_fixed_models_seedmean_minus_method": p95_m,
             }
-        macro = [rows[f"caf_{s}"]["macro"] for s in SEEDS]
+        cand_summary = {}
+        for cname in portfolio:
+            c_macros = [rows[f"cand_{cname}_s{s}"]["macro"] for s in SEEDS]
+            cand_summary[cname] = {
+                "mean": float(np.mean(c_macros)),
+                "std": float(np.std(c_macros, ddof=1)),
+                "by_eval_seed": {str(s): float(rows[f"cand_{cname}_s{s}"]["macro"]) for s in SEEDS},
+            }
+        primary_macros = [rows[f"cand_{primary_cand}_s{s}"]["macro"] for s in SEEDS]
+        best_cand = max(portfolio, key=lambda c: cand_summary[c]["mean"])
         suite_doc = {
             "final": rows,
-            "caf_mean": float(np.mean(macro)),
-            "caf_std": float(np.std(macro, ddof=1)),
-            "seed_scope": (
-                "mixed_core6_3slow_other6_shared_s42"
-                if suite == "mg12"
-                else "independent_3slow_3fast"
-            ),
+            "candidates": cand_summary,
+            "primary_candidate": primary_cand,
+            "best_candidate_by_macro": best_cand,
+            "caf_mean": float(np.mean(primary_macros)),
+            "caf_std": float(np.std(primary_macros, ddof=1)),
+            "seed_scope": "single_train_seed42_3eval_seeds",
             "stale_ablation_scope": "anchor_wrist_only_live_proprio",
         }
-        suite_comp = companions.get(suite)
-        if suite_comp:
-            suite_doc["companion"] = {
-                m: {
-                    "by_task": per_t,
-                    "macro_peak_confirm": float(np.mean([v["peak_confirm"] for v in per_t.values()])),
-                    "macro_last_three_dev_avg": float(np.mean([v["last_three_dev_avg"] for v in per_t.values()])),
-                }
-                for m, per_t in sorted(suite_comp.items())
-            }
         summary[suite] = suite_doc
     write_json(root / "summary.json", summary)
 
@@ -1653,11 +1641,8 @@ def consumer_markers(recipe, queue, track, kind, seed, *, include_offline_calib=
             stages.append(("spindle_offline", recipe.robot))
     if include_offline_calib and seed == 42 and kind in ("cmd", "motion"):
         stages.append(("calib_ablation", task))
-    if kind == "motion" and seed == 42:
-        if recipe.rc and track:
-            stages.append(("track", task))
-        if task in CORE6_FAST:
-            stages.append(("pilot", task))
+    if kind == "motion" and seed == 42 and recipe.rc and track:
+        stages.append(("track", task))
     return sorted(queue.control / stage / (key + ".done") for stage, key in stages)
 
 
@@ -1686,18 +1671,23 @@ def _spindle_inputs_digest(root, grp, *, include_pack_stats=False):
     return hashlib.sha256(json.dumps(entries, separators=(",", ":")).encode()).hexdigest()
 
 
-def _mg12_inputs_digest(root, r_mg):
-    paths = [root / "champion.json", r_mg.spindle / (r_mg.robot + ".pt")]
+def _mg12_inputs_digest(root, r_mg, portfolio=PORTFOLIO_CANDIDATES):
+    portfolio = _norm_portfolio(portfolio)
+    paths = [r_mg.spindle / (r_mg.robot + ".pt")]
     for _, skind, sseed in slow_schedule((r_mg.task,), False):
         paths.append(r_mg.ckpt(skind, sseed))
-    entries = [(p.relative_to(root).as_posix(), _weight_sha_or_archived(p)) for p in sorted(set(paths))]
+    entries = [
+        ("portfolio", ",".join(portfolio)),
+        *((p.relative_to(root).as_posix(), _weight_sha_or_archived(p)) for p in sorted(set(paths))),
+    ]
     return hashlib.sha256(json.dumps(entries, separators=(",", ":")).encode()).hexdigest()
 
 
-def _mg12_train_inputs_digest(root, r_mg, winner):
+def _mg12_train_inputs_digest(root, r_mg, portfolio=PORTFOLIO_CANDIDATES):
+    portfolio = _norm_portfolio(portfolio)
     paths = [r_mg.ckpt(skind, sseed) for _, skind, sseed in slow_schedule((r_mg.task,), False)]
     entries = [
-        ("winner", str(winner)),
+        ("portfolio", ",".join(portfolio)),
         *((p.relative_to(root).as_posix(), _weight_sha_or_archived(p)) for p in sorted(set(paths))),
     ]
     return hashlib.sha256(json.dumps(entries, separators=(",", ":")).encode()).hexdigest()
@@ -1714,6 +1704,7 @@ def consumers_finished(
     recipes=None,
     *,
     include_offline_calib=False,
+    portfolio=PORTFOLIO_CANDIDATES,
 ):
     if not queue.contract_sha:
         return False
@@ -1728,7 +1719,9 @@ def consumers_finished(
                 return False
             if "inputs_sha" in rec or (queue.control / "kitchen_eval").is_dir():
                 try:
-                    inputs_sha = _kitchen_full_digest(queue.root, recipe, include_csdw, track=track)
+                    inputs_sha = _kitchen_full_digest(
+                        queue.root, recipe, include_csdw, track=track, portfolio=portfolio
+                    )
                 except (OSError, ValueError, KeyError):
                     return False
         elif done.parent.name == "track" and recipe.rc and track and data is not None:
@@ -1768,7 +1761,7 @@ def consumers_finished(
                     grp = [r for r in recipes.values() if r.robot == recipe.robot]
                     if not verify_job_outputs(sp_done, queue.contract_sha, _spindle_inputs_digest(queue.root, grp)):
                         return False
-                inputs_sha = _mg12_inputs_digest(queue.root, recipe)
+                inputs_sha = _mg12_inputs_digest(queue.root, recipe, portfolio=portfolio)
             except (OSError, ValueError, KeyError):
                 return False
         if not verify_job_outputs(done, queue.contract_sha, inputs_sha):
@@ -1779,6 +1772,7 @@ def consumers_finished(
 def prune_finished(args, recipes, queue, sync, task=None, data=None):
     if not args.prune_archived_slow or args.smoke:
         return
+    portfolio = parse_candidates_spec(getattr(args, "candidates", "all"), getattr(args, "champion", None))
     for name, kind, seed in slow_schedule([task] if task else recipes, args.rc_include_csdw):
         r = recipes[name]
         if not consumers_finished(
@@ -1791,6 +1785,7 @@ def prune_finished(args, recipes, queue, sync, task=None, data=None):
             data=data,
             recipes=recipes,
             include_offline_calib=bool(getattr(args, "include_offline_calib_ablation", False)),
+            portfolio=portfolio,
         ):
             continue
         path = r.ckpt(kind, seed)
@@ -1818,6 +1813,7 @@ def prune_finished(args, recipes, queue, sync, task=None, data=None):
                         data=data,
                         recipes=recipes,
                         include_offline_calib=inc_off,
+                        portfolio=portfolio,
                     )
 
             try:
@@ -1865,7 +1861,8 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
     audit = root / "base_replay.json"
     if rc in tasks:
         if not args.train_only:
-            queue.run("replay", {"rc24": lambda run: run(replay_audit(raw, audit))}, outputs=lambda _: [audit])
+            if not (args.eval_deferred and audit.is_file()):
+                queue.run("replay", {"rc24": lambda run: run(replay_audit(raw, audit))}, outputs=lambda _: [audit])
             result = read_json(audit)
             if result["total"]["episodes"] != 1200:
                 raise ValueError("Incomplete paired base replay")
@@ -1873,9 +1870,10 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
                 sync.send(audit)
         recipes[rc] = dataclasses.replace(recipes[rc], mode=args.rc_action_mode)
     if args.train_only or args.eval_deferred:
-        missing_packs = []
-        for t_pk, r_pk in recipes.items():
-            for req in (
+        req_files = (
+            ("manifest.json", "fit_stats_singletask.json")
+            if args.eval_deferred
+            else (
                 "manifest.json",
                 "rgb.npy",
                 "episode_offsets.npy",
@@ -1883,7 +1881,11 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
                 "holdout_256.hdf5",
                 "fit_stats_singletask.json",
                 "csdw_weights_gamma0p37.npz",
-            ):
+            )
+        )
+        missing_packs = []
+        for t_pk, r_pk in recipes.items():
+            for req in req_files:
                 if not (r_pk.pack / req).is_file():
                     missing_packs.append(f"{t_pk}/{req}")
         if missing_packs:
@@ -1900,6 +1902,11 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
                 raise ValueError(f"Pack {t_pk} schema mismatch")
             if (not r_pk.rc or r_pk.smoke) and man_pk["tasks"] != [r_pk.task]:
                 raise ValueError(f"Pack {t_pk} wrong task")
+            if r_pk.rc and not r_pk.smoke:
+                from caf_vla.robocasa_adapter import tasks_for_mode
+
+                if list(man_pk["tasks"]) != list(tasks_for_mode(r_pk.task)):
+                    raise ValueError(f"Pack {t_pk} wrong kitchen task roster")
     else:
         queue.run("packs", {t: partial(prepare_pack, r) for t, r in recipes.items()})
     heads = {}
@@ -1913,16 +1920,18 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
             raise ValueError(f"Pack {t} was rendered with software EGL and cannot be used for formal training/eval")
         steps = r.steps if r.rc or r.smoke else mg_steps(manifest["num_valid_transitions_by_task"][t])
         recipes[t] = dataclasses.replace(r, steps=steps, robot=manifest["robot_names"][0])
-        for seed in (42,) if r.smoke else SEEDS:
-            path = r.init_path(seed)
-            heads[path.stem] = lambda run, c=action_head(r.config, seed, path): run(c)
+        path = r.init_path(42)
+        heads[path.stem] = lambda run, c=action_head(r.config, 42, path): run(c)
     if recipes_ready is not None:
         recipes_ready.set()
-    queue.run("heads", heads, outputs=lambda key: [root / "init" / (key + ".pt")])
+    if not args.eval_deferred:
+        queue.run("heads", heads, outputs=lambda key: [root / "init" / (key + ".pt")])
     if args.smoke:
         queue.run("smoke", {t: partial(smoke_task, r, sync) for t, r in recipes.items()})
         write_json(root / "summary.json", dict(smoke_run=True, tasks=list(recipes), pool="smoke"))
         return
+    portfolio = parse_candidates_spec(getattr(args, "candidates", "all"), getattr(args, "champion", None))
+    primary_cand = primary_candidate_for(portfolio)
     prune = partial(prune_finished, args, recipes, queue, sync, data=data)
     jobs = sorted(slow_schedule(tasks, args.rc_include_csdw), key=lambda j: -recipes[j[0]].steps)
     if args.eval_deferred:
@@ -1931,7 +1940,24 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
             for t, k, s in jobs
             if not (
                 (recipes[t].slow_dir(k, s) / "TRAINING_COMPLETE.json").is_file()
-                and recipes[t].ckpt(k, s).is_file()
+                and (
+                    recipes[t].ckpt(k, s).is_file()
+                    or (
+                        recipes[t].ckpt(k, s).with_suffix(".archived.json").is_file()
+                        and consumers_finished(
+                            recipes[t],
+                            queue,
+                            args.track_c,
+                            k,
+                            s,
+                            args.rc_include_csdw,
+                            data=data,
+                            recipes=recipes,
+                            include_offline_calib=bool(getattr(args, "include_offline_calib_ablation", False)),
+                            portfolio=portfolio,
+                        )
+                    )
+                )
             )
         ]
         if missing_slow:
@@ -1957,6 +1983,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
                         data=data,
                         recipes=recipes,
                         include_offline_calib=bool(getattr(args, "include_offline_calib_ablation", False)),
+                        portfolio=portfolio,
                     )
                 )
             }
@@ -1972,29 +1999,11 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
                     width,
                     after=(lambda _: sync.request_sweep(queue, prune)) if sync.primary else None,
                 )
-    winner = None
+    groups = collections.defaultdict(list)
+    for recipe in recipes.values():
+        groups[recipe.robot].append(recipe)
     if args.train_only:
-        pilot_recipes = {t: recipes[t] for t in CORE6_FAST if t in recipes}
-        if pilot_recipes:
-            queue.run(
-                "pilot_train",
-                {t: partial(pilot_train, r_p, sync) for t, r_p in pilot_recipes.items()},
-                inputs_digest={
-                    t: (
-                        lambda r_p=r_p: hashlib.sha256(
-                            json.dumps(
-                                [(r_p.ckpt("motion", 42).relative_to(root).as_posix(), _weight_sha_or_archived(r_p.ckpt("motion", 42)))],
-                                separators=(",", ":"),
-                            ).encode()
-                        ).hexdigest()
-                    )
-                    for t, r_p in pilot_recipes.items()
-                },
-            )
         if args.include_offline_calib_ablation:
-            groups = collections.defaultdict(list)
-            for recipe in recipes.values():
-                groups[recipe.robot].append(recipe)
             queue.run(
                 "spindle_offline",
                 {
@@ -2007,54 +2016,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
                     for robot, group in groups.items()
                 },
             )
-        if args.champion:
-            winner = args.champion
-        elif (root / "champion.json").is_file():
-            winner = read_json(root / "champion.json")["candidate"]
-        if winner is None:
-            if sync.primary:
-                manifest_p = root / "train_only_manifest.json"
-                tr_doc = {
-                    "mode": "train_only",
-                    "phase": "slow_and_pilot" if pilot_recipes else "slow_only",
-                    "pilot_trained": bool(pilot_recipes),
-                    "spindle_offline_trained": bool(args.include_offline_calib_ablation),
-                    "winner": None,
-                    "rc_action_mode": args.rc_action_mode,
-                    "mg_tasks": sorted(t for t, r in recipes.items() if not r.rc),
-                    "rc_mode": rc if rc in tasks else None,
-                    "rc_include_csdw": bool(args.rc_include_csdw),
-                }
-                write_json(manifest_p, tr_doc)
-                sync.send(manifest_p)
-                try:
-                    from scripts.cluster import OptionalWandbRun
-
-                    wb = OptionalWandbRun(
-                        project="caf_summary",
-                        name=f"{root.name}_train_only",
-                        log_dir=root,
-                        config=tr_doc,
-                        enabled=True,
-                    )
-                    try:
-                        wb.log_summary(
-                            {
-                                "train_only_complete": 1,
-                                "n_slow_jobs": len(jobs),
-                                "pilot_trained": int(bool(pilot_recipes)),
-                                "spindle_offline_trained": int(bool(args.include_offline_calib_ablation)),
-                            }
-                        )
-                    finally:
-                        wb.finish()
-                except Exception:
-                    pass
-            return jobs
     else:
-        groups = collections.defaultdict(list)
-        for recipe in recipes.values():
-            groups[recipe.robot].append(recipe)
         queue.run(
             "spindle",
             {robot: (lambda run, cmd=calibration(group): run(cmd)) for robot, group in groups.items()},
@@ -2074,23 +2036,15 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
                     for robot, group in groups.items()
                 },
             )
-        if not (queue.control / "selection/winner.done").exists():
-            require_space(root, 20 if args.eval_deferred else 230)
-        queue.run("pilot", {t: partial(pilot_task, recipes[t], sync) for t in CORE6_FAST})
-        queue.run("selection", {"winner": lambda run: lock_winner(root)}, outputs=lambda _: [root / "champion.json"],
-                  inputs_digest=lambda: pilot_digest(root))
-        winner = read_json(root / "champion.json")["candidate"]
-        if sync.primary:
-            sync.send(root / "champion.json")
     if not (queue.control / "summary/main.done").exists():
-        require_space(root, 20 if args.eval_deferred else 620)
+        require_space(root, 20 if args.eval_deferred else 420)
     mg_recipes = {t: r for t, r in recipes.items() if not r.rc}
     if args.train_only:
         queue.run(
             "benchmark_train",
-            {t: partial(benchmark_train, r, winner, args.rc_include_csdw, args.track_c, sync) for t, r in mg_recipes.items()},
+            {t: partial(benchmark_train, r, portfolio, args.rc_include_csdw, args.track_c, sync) for t, r in mg_recipes.items()},
             after=prune,
-            inputs_digest={t: (lambda r_mg=r: _mg12_train_inputs_digest(root, r_mg, winner)) for t, r in mg_recipes.items()},
+            inputs_digest={t: (lambda r_mg=r: _mg12_train_inputs_digest(root, r_mg, portfolio)) for t, r in mg_recipes.items()},
         )
     else:
         queue.run(
@@ -2099,7 +2053,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
                 t: partial(
                     benchmark,
                     r,
-                    winner,
+                    portfolio,
                     args.rc_include_csdw,
                     args.track_c,
                     sync,
@@ -2108,7 +2062,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
                 for t, r in mg_recipes.items()
             },
             after=prune,
-            inputs_digest={t: (lambda r_mg=r: _mg12_inputs_digest(root, r_mg)) for t, r in mg_recipes.items()},
+            inputs_digest={t: (lambda r_mg=r: _mg12_inputs_digest(root, r_mg, portfolio)) for t, r in mg_recipes.items()},
         )
     if rc in tasks:
         r_rc = recipes[rc]
@@ -2118,7 +2072,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
         final_dir.mkdir(parents=True, exist_ok=True)
 
         def _kitchen_digest():
-            return _kitchen_full_digest(root, r_rc, args.rc_include_csdw, track=args.track_c, winner=winner)
+            return _kitchen_full_digest(root, r_rc, args.rc_include_csdw, track=args.track_c, portfolio=portfolio)
 
         def _paths_digest(paths, extra=()):
             def _calc():
@@ -2146,7 +2100,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
             except (OSError, ValueError, KeyError):
                 kitchen_already_done = False
         if not kitchen_already_done:
-            cmd_fresh_cmd = r_rc.fast(winner, 42, r_rc.out / "cmd_fresh", kind="cmd")
+            cmd_fresh_cmd = r_rc.fast(primary_cand, 42, r_rc.out / "cmd_fresh", kind="cmd")
             a2c2_cmd = r_rc.a2c2()
             cmd_train_jobs = {
                 "a2c2": lambda run, c=a2c2_cmd: (CompletedCommands(r_rc, run)(c), list(command_artifacts(c, r_rc.robot)))[1],
@@ -2157,10 +2111,10 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
             }
             cmd_in_digests = {
                 "a2c2": _paths_digest([r_rc.ckpt("cmd", 42)]),
-                "cmd_fresh": _paths_digest([r_rc.ckpt("cmd", 42)], extra=[("winner", str(winner))]),
+                "cmd_fresh": _paths_digest([r_rc.ckpt("cmd", 42)], extra=[("candidate", str(primary_cand))]),
             }
             if not _stage_jobs_verified("kitchen_cmd_train", cmd_train_jobs, cmd_in_digests):
-                require_space(root, 360)
+                require_space(root, 20 if args.eval_deferred else 360)
 
                 def _build_cmd_cache(run):
                     cc = CompletedCommands(r_rc, run)
@@ -2180,15 +2134,11 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
                     with queue.rank_lease.fence() if queue.rank_lease else contextlib.nullcontext():
                         cleanup_features(r_rc, "cmd", 42)
 
-            m42_cmds = {
-                "caf_42": r_rc.fast(winner, 42, r_rc.out / "caf_42", peak=False),
-                "no_wrist": r_rc.fast(winner, 42, r_rc.out / "no_wrist", no_wrist=True),
-                "ungated": r_rc.fast(winner, 42, r_rc.out / "ungated", ungated=True),
-            }
-            if winner == "V5":
-                m42_cmds["no_shortfall"] = r_rc.fast("Base", 42, r_rc.out / "no_shortfall")
+            m42_cmds = {f"cand_{cname}": r_rc.fast(cname, 42, r_rc.out / "cand" / cname, peak=False) for cname in portfolio}
+            m42_cmds["no_wrist"] = r_rc.fast(primary_cand, 42, r_rc.out / "no_wrist", no_wrist=True)
+            m42_cmds["ungated"] = r_rc.fast(primary_cand, 42, r_rc.out / "ungated", ungated=True)
             if args.track_c:
-                m42_cmds["zero_ctx"] = r_rc.fast(winner, 42, r_rc.out / "zero_ctx", zero=True)
+                m42_cmds["zero_ctx"] = r_rc.fast(primary_cand, 42, r_rc.out / "zero_ctx", zero=True)
             m42_jobs = {
                 k: (lambda run, c=cmd_k: (CompletedCommands(r_rc, run)(c), list(command_artifacts(c, r_rc.robot)))[1])
                 for k, cmd_k in m42_cmds.items()
@@ -2196,12 +2146,12 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
             m42_in_digests = {
                 k: _paths_digest(
                     [r_rc.ckpt("motion", 42)],
-                    extra=[("winner", "Base" if k == "no_shortfall" else str(winner))],
+                    extra=[("candidate", k.removeprefix("cand_") if k.startswith("cand_") else str(primary_cand))],
                 )
                 for k in m42_jobs
             }
             if not _stage_jobs_verified("kitchen_motion_42_train", m42_jobs, m42_in_digests):
-                require_space(root, 240)
+                require_space(root, 20 if args.eval_deferred else 240)
 
                 def _build_m42_cache(run):
                     cc = CompletedCommands(r_rc, run)
@@ -2221,46 +2171,18 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
                 if sync.primary:
                     with queue.rank_lease.fence() if queue.rank_lease else contextlib.nullcontext():
                         cleanup_features(r_rc, "motion", 42)
-
-            m4344_cmds = {f"caf_{s}": r_rc.fast(winner, s, r_rc.out / f"caf_{s}", peak=False) for s in SEEDS[1:]}
-            m4344_jobs = {
-                k: (lambda run, c=cmd_k: (CompletedCommands(r_rc, run)(c), list(command_artifacts(c, r_rc.robot)))[1])
-                for k, cmd_k in m4344_cmds.items()
-            }
-            m4344_in_digests = {
-                f"caf_{s}": _paths_digest([r_rc.ckpt("motion", s)], extra=[("winner", str(winner))])
-                for s in SEEDS[1:]
-            }
-            if not _stage_jobs_verified("kitchen_motion_43_44_train", m4344_jobs, m4344_in_digests):
-                require_space(root, 400)
-                m4344_cache_jobs = {}
-                for s in SEEDS[1:]:
-                    def _build_ms_cache(run, sd=s, c_tr=m4344_cmds[f"caf_{s}"]):
-                        cc = CompletedCommands(r_rc, run)
-                        if not cc.ready(c_tr):
-                            outs = []
-                            for c in r_rc.caches("motion", sd, wrist=True):
-                                cc(c)
-                                outs.extend(command_artifacts(c, r_rc.robot))
-                            return outs
-                        return list(command_artifacts(c_tr, r_rc.robot))
-
-                    m4344_cache_jobs[f"motion_{s}"] = _build_ms_cache
-                queue.run("kitchen_motion_43_44_cache", m4344_cache_jobs, 1, refresh=True)
-                queue.run("kitchen_motion_43_44_train", m4344_jobs, 1, inputs_digest=m4344_in_digests)
-                if sync.primary:
-                    with queue.rank_lease.fence() if queue.rank_lease else contextlib.nullcontext():
-                        for s in SEEDS[1:]:
-                            cleanup_features(r_rc, "motion", s)
             if args.train_only:
                 if sync.primary:
                     manifest_p = root / "train_only_manifest.json"
                     tr_doc = {
                         "mode": "train_only",
-                        "phase": "full_train",
-                        "pilot_trained": any(t in recipes for t in CORE6_FAST),
+                        "phase": "full_portfolio_train",
+                        "pilot_trained": False,
                         "spindle_offline_trained": bool(args.include_offline_calib_ablation),
-                        "winner": winner,
+                        "candidates": list(portfolio),
+                        "primary_candidate": primary_cand,
+                        "train_seeds": [42],
+                        "eval_seeds": list(SEEDS),
                         "rc_action_mode": args.rc_action_mode,
                         "mg_tasks": sorted(mg_recipes),
                         "rc_mode": rc,
@@ -2283,7 +2205,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
                                 {
                                     "train_only_complete": 1,
                                     "n_slow_jobs": len(jobs),
-                                    "pilot_trained": int(bool(tr_doc["pilot_trained"])),
+                                    "n_candidates": len(portfolio),
                                     "spindle_offline_trained": int(bool(args.include_offline_calib_ablation)),
                                     "full_train": 1,
                                 }
@@ -2314,6 +2236,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
                         weights=fast_w,
                         gpus=eval_gpus,
                         spindle_expected_mode=("online_split_a" if kind == "spindle" else None),
+                        eval_seed=42,
                     )
                 )
                 w_list = [r_rc.ckpt(slow_k, 42)] + ([fast_w] if fast_w is not None else [])
@@ -2328,42 +2251,46 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
                     weights=cf_fast,
                     gpus=eval_gpus,
                     exec_horizon=8,
+                    eval_seed=42,
                 )
             )
             eval_digests["main_cmd_fresh"] = _paths_digest([r_rc.ckpt("cmd", 42), cf_fast])
             if args.rc_include_csdw:
                 eval_jobs["main_csdw"] = _make_rc_eval(
-                    r_rc.evaluate("vla_cmd", final_dir / "csdw.json", slow="csdw", gpus=eval_gpus)
+                    r_rc.evaluate("vla_cmd", final_dir / "csdw.json", slow="csdw", gpus=eval_gpus, eval_seed=42)
                 )
                 eval_digests["main_csdw"] = _paths_digest([r_rc.ckpt("csdw", 42)])
             eval_jobs["main_a2c2"] = _make_rc_eval(
-                r_rc.evaluate("a2c2", final_dir / "a2c2.json", weights=r_rc.out / "a2c2" / "final.pt", gpus=eval_gpus)
+                r_rc.evaluate("a2c2", final_dir / "a2c2.json", weights=r_rc.out / "a2c2" / "final.pt", gpus=eval_gpus, eval_seed=42)
             )
             eval_digests["main_a2c2"] = _paths_digest([r_rc.ckpt("cmd", 42), r_rc.out / "a2c2" / "final.pt"])
-            for seed in SEEDS:
-                caf_fast = r_rc.out / f"caf_{seed}" / "fast_final.pt"
-                eval_jobs[f"main_caf_{seed}"] = _make_rc_eval(
-                    r_rc.evaluate(
-                        "caf_vla",
-                        final_dir / f"caf_{seed}.json",
-                        seed=seed,
-                        weights=caf_fast,
-                        gpus=eval_gpus,
+            for cname in portfolio:
+                cand_fast = r_rc.out / "cand" / cname / "fast_final.pt"
+                for eval_seed in SEEDS:
+                    eval_jobs[f"main_cand_{cname}_s{eval_seed}"] = _make_rc_eval(
+                        r_rc.evaluate(
+                            "caf_vla",
+                            final_dir / f"cand_{cname}_s{eval_seed}.json",
+                            seed=42,
+                            weights=cand_fast,
+                            gpus=eval_gpus,
+                            eval_seed=eval_seed,
+                        )
                     )
-                )
-                eval_digests[f"main_caf_{seed}"] = _paths_digest([r_rc.ckpt("motion", r_rc.shared_seed(seed)), caf_fast])
-            caf42_fast = r_rc.out / "caf_42" / "fast_final.pt"
+                    eval_digests[f"main_cand_{cname}_s{eval_seed}"] = _paths_digest([r_rc.ckpt("motion", 42), cand_fast])
+            primary_fast = r_rc.out / "cand" / primary_cand / "fast_final.pt"
             eval_jobs["main_caf_stale"] = _make_rc_eval(
                 r_rc.evaluate(
                     "caf_vla",
                     final_dir / "caf_stale.json",
                     seed=42,
-                    weights=caf42_fast,
+                    weights=primary_fast,
                     gpus=eval_gpus,
                     force_anchor_wrist=True,
+                    eval_seed=42,
                 )
             )
-            eval_digests["main_caf_stale"] = _paths_digest([r_rc.ckpt("motion", 42), caf42_fast])
+            eval_digests["main_caf_stale"] = _paths_digest([r_rc.ckpt("motion", 42), primary_fast])
             for abl_name in ("no_wrist", "ungated"):
                 abl_fast = r_rc.out / abl_name / "fast_final.pt"
                 eval_jobs[f"main_{abl_name}"] = _make_rc_eval(
@@ -2373,21 +2300,10 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
                         seed=42,
                         weights=abl_fast,
                         gpus=eval_gpus,
+                        eval_seed=42,
                     )
                 )
                 eval_digests[f"main_{abl_name}"] = _paths_digest([r_rc.ckpt("motion", 42), abl_fast])
-            if winner == "V5":
-                ns_fast = r_rc.out / "no_shortfall" / "fast_final.pt"
-                eval_jobs["main_no_shortfall"] = _make_rc_eval(
-                    r_rc.evaluate(
-                        "caf_vla",
-                        final_dir / "no_shortfall.json",
-                        seed=42,
-                        weights=ns_fast,
-                        gpus=eval_gpus,
-                    )
-                )
-                eval_digests["main_no_shortfall"] = _paths_digest([r_rc.ckpt("motion", 42), ns_fast])
             queue.run("kitchen_eval", eval_jobs, eval_width, inputs_digest=eval_digests)
 
             def _finalize_kitchen(run):
@@ -2396,7 +2312,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
 
             queue.run("kitchen", {rc: _finalize_kitchen}, 1, after=prune, inputs_digest=_kitchen_digest)
     if (not args.train_only) and args.include_offline_calib_ablation:
-        def _run_calib_ablation_for_recipe(r_cal, run):
+        def _run_calib_ablation_for_recipe(r_cal, run, *, gpus="0"):
             runner = CompletedCommands(r_cal, run)
             cal_dir = r_cal.out / "calib_ablation"
             cal_dir.mkdir(parents=True, exist_ok=True)
@@ -2405,29 +2321,52 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
                 "spindle",
                 cal_dir / "spindle_offline.json",
                 weights=sp_off,
+                gpus=gpus,
                 spindle_expected_mode="offline_pack",
+                eval_seed=42,
             )
-            c_sp_b1 = r_cal.evaluate("space_style", cal_dir / "space_offline_b1.json", space_offline_b1_init=True)
+            c_sp_b1 = r_cal.evaluate(
+                "space_style",
+                cal_dir / "space_offline_b1.json",
+                gpus=gpus,
+                space_offline_b1_init=True,
+                eval_seed=42,
+            )
             runner(c_sp)
             runner(c_sp_b1)
             sync.archive(cal_dir, defer=True)
             return [*command_artifacts(c_sp, r_cal.robot), *command_artifacts(c_sp_b1, r_cal.robot)]
 
-        queue.run(
-            "calib_ablation",
-            {t: partial(_run_calib_ablation_for_recipe, r) for t, r in recipes.items()},
-            after=prune,
-            inputs_digest={t: (lambda r_cal=r: _calib_ablation_inputs_digest(root, r_cal)) for t, r in recipes.items()},
-        )
+        mg_cal = {t: r for t, r in recipes.items() if not r.rc}
+        if mg_cal:
+            queue.run(
+                "calib_ablation",
+                {t: partial(_run_calib_ablation_for_recipe, r, gpus="0") for t, r in mg_cal.items()},
+                after=prune,
+                inputs_digest={t: (lambda r_cal=r: _calib_ablation_inputs_digest(root, r_cal)) for t, r in mg_cal.items()},
+            )
+        if rc in recipes:
+            rc_cal_w = min(len(queue.ids), 8)
+            rc_cal_g = ",".join(str(i) for i in range(rc_cal_w))
+            queue.run(
+                "calib_ablation",
+                {rc: partial(_run_calib_ablation_for_recipe, recipes[rc], gpus=rc_cal_g)},
+                rc_cal_w,
+                after=prune,
+                inputs_digest={rc: (lambda r_cal=recipes[rc]: _calib_ablation_inputs_digest(root, r_cal))},
+            )
     if args.train_only:
         if sync.primary:
             manifest_p = root / "train_only_manifest.json"
             tr_doc = {
                 "mode": "train_only",
-                "phase": "full_train",
-                "pilot_trained": any(t in recipes for t in CORE6_FAST),
+                "phase": "full_portfolio_train",
+                "pilot_trained": False,
                 "spindle_offline_trained": bool(args.include_offline_calib_ablation),
-                "winner": winner,
+                "candidates": list(portfolio),
+                "primary_candidate": primary_cand,
+                "train_seeds": [42],
+                "eval_seeds": list(SEEDS),
                 "rc_action_mode": args.rc_action_mode,
                 "mg_tasks": sorted(mg_recipes),
                 "rc_mode": None,
@@ -2450,7 +2389,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
                         {
                             "train_only_complete": 1,
                             "n_slow_jobs": len(jobs),
-                            "pilot_trained": int(bool(tr_doc["pilot_trained"])),
+                            "n_candidates": len(portfolio),
                             "spindle_offline_trained": int(bool(args.include_offline_calib_ablation)),
                             "full_train": 1,
                         }
@@ -2460,12 +2399,16 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
             except Exception:
                 pass
         return jobs
-    queue.run("summary", {"main": lambda run: summarize(root, recipes, winner, args.rc_include_csdw)},
-              outputs=lambda _: [root / "summary.json"], inputs_digest=lambda: summary_digest(root, recipes))
+    queue.run(
+        "summary",
+        {"main": lambda run: summarize(root, recipes, portfolio, args.rc_include_csdw)},
+        outputs=lambda _: [root / "summary.json"],
+        inputs_digest=lambda: summary_digest(root, recipes, portfolio),
+    )
     if sync.primary:
         sync.send(root / "summary.json")
         if (root / "summary.json").is_file():
-            _log_summary_wandb(root, read_json(root / "summary.json"), winner, args.rc_include_csdw)
+            _log_summary_wandb(root, read_json(root / "summary.json"), ",".join(portfolio), args.rc_include_csdw)
     if args.track_c:
         from caf_vla.rua_adapter import server_python
 
@@ -2512,7 +2455,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("--gpus", type=int, choices=(0, 1, 8, 16, 32))
+    parser.add_argument("--gpus", type=int, choices=(0, 1, 2, 4, 6, 8, 16, 32))
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--rc-steps", type=int, default=75000)
     parser.add_argument("--rc-fast-steps", type=int, default=75000)
@@ -2533,8 +2476,13 @@ def parse_args(argv=None):
     parser.add_argument("--train-only", action="store_true")
     parser.add_argument("--eval-deferred", action="store_true")
     parser.add_argument("--champion", choices=PREFERENCE, default=None)
+    parser.add_argument("--candidates", default="all")
     parser.add_argument("--plan", action="store_true")
     args = parser.parse_args(argv)
+    try:
+        args.candidates = ",".join(parse_candidates_spec(args.candidates, args.champion))
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.eval_deferred and (args.train_only or args.smoke):
         parser.error("--eval-deferred cannot be combined with --train-only or --smoke")
     if args.gpus is None:
@@ -2558,11 +2506,11 @@ def parse_args(argv=None):
         args.rc_steps < 1
         or args.rc_fast_steps < 1
         or (args.smoke and args.gpus != 1)
-        or ((args.gpus == 1) and (not args.smoke) and (not args.eval_deferred))
+        or ((args.gpus not in (8, 16, 32)) and (not args.smoke) and (not args.eval_deferred))
     ):
-        parser.error("Use one GPU only for smoke or --eval-deferred runs and a positive kitchen budget")
-    if args.eval_deferred and args.track_c and args.gpus < 4:
-        parser.error("Track C requires at least 4 GPUs")
+        parser.error("Use 1/2/4/6 GPUs only for smoke (1 GPU) or --eval-deferred runs and a positive kitchen budget")
+    if args.eval_deferred and args.track_c and (args.gpus < 4 or args.gpus % 4 != 0):
+        parser.error("Track C requires a positive multiple of 4 GPUs")
     if args.smoke and (args.track_c or args.mg_only or args.rc_include_csdw is True or args.prune_archived_slow or args.train_only):
         parser.error("Smoke runs use only the isolated two-task protocol")
     if args.rc_include_csdw is None:
@@ -2598,6 +2546,7 @@ def fingerprint(args):
         "gpus",
         "data_dir",
         "local_only",
+        "candidates",
     )
     resolved_repo = _resolve_results_repo(args.results_hf_repo) if not args.local_only else ""
     upload_enabled = (not args.local_only) and bool(resolved_repo)
@@ -2652,7 +2601,9 @@ def _primary_claim_is_dead(control, active):
     return False
 
 
-def _wait_for_stale_rank_lock(control, lock, *, primary, rank, contract_sha, max_wait=660.0, poll=5.0):
+def _wait_for_stale_rank_lock(
+    control, lock, *, primary, rank, contract_sha, launch_mode=None, max_wait=660.0, poll=5.0
+):
     if not lock.is_file():
         return None
     wait_start = time.monotonic()
@@ -2678,7 +2629,13 @@ def _wait_for_stale_rank_lock(control, lock, *, primary, rank, contract_sha, max
                 different_job = bool(my_job) and bool(active_job) and active_job != my_job
                 same_job = bool(my_job) and bool(active_job) and active_job == my_job
                 primary_alive = not _primary_claim_is_dead(control, active)
-                if cur_uid and active.get("contract_sha") == contract_sha and not different_job and (same_job or primary_alive):
+                if (
+                    cur_uid
+                    and active.get("contract_sha") == contract_sha
+                    and (launch_mode is None or active.get("launch_mode") == launch_mode)
+                    and not different_job
+                    and (same_job or primary_alive)
+                ):
                     cs = control / f"cancel_{cur_uid}.json"
                     if cs.is_file() and cs.stat().st_mtime >= (st.st_mtime - 5.0):
                         if same_job or cs.stat().st_mtime >= (wait_wall_start - 2.0):
@@ -2913,27 +2870,33 @@ def main(argv=None):
         templates = [recipes[MG12[0]], rc]
     n = sum(preflight_cli(r, data) for r in templates)
     packs_prematerialized = bool(
-        args.train_only
+        (args.train_only or args.eval_deferred)
         and all(
             all(
                 (r_pk.pack / req).is_file()
                 for req in (
-                    "manifest.json",
-                    "rgb.npy",
-                    "episode_offsets.npy",
-                    "fit_256.hdf5",
-                    "holdout_256.hdf5",
-                    "fit_stats_singletask.json",
-                    "csdw_weights_gamma0p37.npz",
+                    ("manifest.json", "fit_stats_singletask.json")
+                    if args.eval_deferred
+                    else (
+                        "manifest.json",
+                        "rgb.npy",
+                        "episode_offsets.npy",
+                        "fit_256.hdf5",
+                        "holdout_256.hdf5",
+                        "fit_stats_singletask.json",
+                        "csdw_weights_gamma0p37.npz",
+                    )
                 )
             )
             for r_pk in recipes.values()
         )
     )
     assets = ["--data-dir", data]
-    if (not args.mg_only) and (not packs_prematerialized):
+    if (not args.mg_only) and (not args.train_only):
         assets.extend(["--kitchen", ROOT / "third_party/robocasa/robocasa/models/assets"])
-    if packs_prematerialized:
+    if packs_prematerialized and (
+        args.train_only or (args.eval_deferred and (args.mg_only or (root / "base_replay.json").is_file() or args.offline_assets))
+    ):
         assets.append("--skip-raw")
     if args.offline_assets:
         assets.append("--offline")
@@ -2946,8 +2909,9 @@ def main(argv=None):
         if args.smoke:
             print(f"Smoke on GPU 1, tasks {list(recipes)}, two updates with resume, smoke pool only")
         else:
+            plan_cands = list(parse_candidates_spec(args.candidates, args.champion))
             print(f"GPUs {args.gpus}, MG12 width 2, kitchen width {rc.width}, kitchen steps {rc.steps}, "
-                  f"candidates {list(CANDIDATES)}")
+                  f"candidates {plan_cands}")
         return
     rank, queue = init_context(args, root, data)
     primary = rank == 0
@@ -2978,6 +2942,7 @@ def main(argv=None):
             "rc_include_csdw",
             "mg_only",
             "track_c",
+            "candidates",
         ):
             if saved_c.get(ck) != contract.get(ck):
                 raise ValueError(f"Deferred eval contract differs on {ck}. Choose a new run tag.")
@@ -2987,7 +2952,10 @@ def main(argv=None):
     control = queue.control
     finished = threading.Event()
     lock = control / ("primary.claim" if primary else f"helper_{rank}.claim")
-    if _wait_for_stale_rank_lock(control, lock, primary=primary, rank=rank, contract_sha=base_contract_sha) == "done":
+    cur_launch_mode = "train_only" if args.train_only else ("eval_deferred" if args.eval_deferred else "full")
+    if _wait_for_stale_rank_lock(
+        control, lock, primary=primary, rank=rank, contract_sha=base_contract_sha, launch_mode=cur_launch_mode
+    ) == "done":
         return
     with claim(lock, on_lost=queue.stop.set) as acquired:
         if not acquired:
@@ -3000,7 +2968,8 @@ def main(argv=None):
             if contract_path.exists() and read_json(contract_path) != contract:
                 raise ValueError("Run contract differs. Choose a new run tag.")
             if not contract_path.exists() and not args.smoke:
-                require_space(root, 1900 if args.gpus == 32 else 1450)
+                init_reserve = 20 if args.eval_deferred else (700 if packs_prematerialized else (1900 if args.gpus == 32 else 1450))
+                require_space(root, init_reserve)
             write_json(contract_path, contract)
             queue.run_uuid = uuid.uuid4().hex
             cur_job = _current_job_id()
@@ -3009,8 +2978,8 @@ def main(argv=None):
                 dict(
                     run_uuid=queue.run_uuid,
                     contract_sha=queue.contract_sha,
-                    launch_mode="train_only" if args.train_only else "full",
-                    selected_candidate=args.champion,
+                    launch_mode=cur_launch_mode,
+                    selected_candidate=args.candidates,
                     include_offline_calib=bool(args.include_offline_calib_ablation),
                     job_id=cur_job,
                     primary_inode=acquired.inode,
@@ -3079,13 +3048,13 @@ def main(argv=None):
                 total_nodes,
                 rank_lease=acquired,
                 assets_provenance_sha=prov_sha,
-                launch_mode="train_only" if args.train_only else "full",
-                selected_candidate=args.champion,
+                launch_mode=cur_launch_mode,
+                selected_candidate=args.candidates,
                 include_offline_calib=bool(args.include_offline_calib_ablation),
             )
             raw = resolve_raw_dir(data)
             recipes = {t: dataclasses.replace(r, raw=raw) for t, r in recipes.items()}
-            if not primary and not args.mg_only and (not packs_prematerialized):
+            if not primary and not args.mg_only and (not args.train_only):
                 unpack_kitchen(raw, ROOT / "third_party/robocasa/robocasa/models/assets")
             if read_json(contract_path) != contract:
                 raise ValueError("Cluster launch contract differs")
@@ -3269,23 +3238,12 @@ def main(argv=None):
                         tc_p = recipes[t_s].slow_dir(k_s, s_s) / "TRAINING_COMPLETE.json"
                         if not tc_p.is_file() or read_json(tc_p).get("final_ckpt_sha256") != ck_sha:
                             raise ArtifactMismatch(f"Slow TRAINING_COMPLETE mismatch before final delivery: {t_s}/{k_s}_{s_s}")
+                    portfolio_fin = parse_candidates_spec(args.candidates, args.champion)
+                    primary_fin = primary_candidate_for(portfolio_fin)
                     if args.train_only:
                         manifest_tr_p = root / "train_only_manifest.json"
                         if not manifest_tr_p.is_file():
                             raise ArtifactMismatch("train_only_manifest.json missing before train-only finish")
-                        tr_doc = read_json(manifest_tr_p)
-                        for t_pt in CORE6_FAST:
-                            if t_pt in recipes:
-                                r_pt = recipes[t_pt]
-                                pt_m = control / "pilot_train" / f"{t_pt}.done"
-                                pt_in = hashlib.sha256(
-                                    json.dumps(
-                                        [(r_pt.ckpt("motion", 42).relative_to(root).as_posix(), _weight_sha_or_archived(r_pt.ckpt("motion", 42)))],
-                                        separators=(",", ":"),
-                                    ).encode()
-                                ).hexdigest()
-                                if not pt_m.is_file() or not verify_job_outputs(pt_m, queue.contract_sha, pt_in):
-                                    raise ArtifactMismatch(f"Pilot train artifact missing before train-only finish: {t_pt}")
                         if args.include_offline_calib_ablation:
                             g_tr = collections.defaultdict(list)
                             for r_fin in recipes.values():
@@ -3296,9 +3254,7 @@ def main(argv=None):
                                     spo_m, queue.contract_sha, _spindle_inputs_digest(root, grp, include_pack_stats=True)
                                 ):
                                     raise ArtifactMismatch(f"Offline spindle artifact missing before train-only finish: {rob}")
-                        if tr_doc.get("phase") in ("slow_only", "slow_and_pilot"):
-                            return
-                        tr_winner = tr_doc.get("winner") or args.champion
+
                         def _fin_digest(paths, extra=()):
                             entries = [
                                 *extra,
@@ -3313,7 +3269,7 @@ def main(argv=None):
                                         "kitchen_cmd_train",
                                         {
                                             "a2c2": _fin_digest([r_fin.ckpt("cmd", 42)]),
-                                            "cmd_fresh": _fin_digest([r_fin.ckpt("cmd", 42)], extra=[("winner", str(tr_winner))]),
+                                            "cmd_fresh": _fin_digest([r_fin.ckpt("cmd", 42)], extra=[("candidate", str(primary_fin))]),
                                         },
                                     ),
                                     (
@@ -3321,22 +3277,14 @@ def main(argv=None):
                                         {
                                             kp_k: _fin_digest(
                                                 [r_fin.ckpt("motion", 42)],
-                                                extra=[("winner", "Base" if kp_k == "no_shortfall" else str(tr_winner))],
+                                                extra=[("candidate", kp_k.removeprefix("cand_") if kp_k.startswith("cand_") else str(primary_fin))],
                                             )
                                             for kp_k in (
-                                                "caf_42",
+                                                *(f"cand_{cname}" for cname in portfolio_fin),
                                                 "no_wrist",
                                                 "ungated",
-                                                *(("no_shortfall",) if tr_winner == "V5" else ()),
                                                 *(("zero_ctx",) if args.track_c else ()),
                                             )
-                                        },
-                                    ),
-                                    (
-                                        "kitchen_motion_43_44_train",
-                                        {
-                                            f"caf_{s}": _fin_digest([r_fin.ckpt("motion", s)], extra=[("winner", str(tr_winner))])
-                                            for s in SEEDS[1:]
                                         },
                                     ),
                                 ):
@@ -3349,7 +3297,7 @@ def main(argv=None):
                             else:
                                 bt_m = control / "benchmark_train" / f"{t_fin}.done"
                                 if not bt_m.is_file() or not verify_job_outputs(
-                                    bt_m, queue.contract_sha, _mg12_train_inputs_digest(root, r_fin, tr_winner)
+                                    bt_m, queue.contract_sha, _mg12_train_inputs_digest(root, r_fin, portfolio_fin)
                                 ):
                                     raise ArtifactMismatch(f"Benchmark train artifact missing before train-only finish: {t_fin}")
                         return
@@ -3366,18 +3314,11 @@ def main(argv=None):
                                 spo_m, queue.contract_sha, _spindle_inputs_digest(root, grp, include_pack_stats=True)
                             ):
                                 raise ArtifactMismatch(f"Offline spindle artifact missing or mismatched before final delivery: {rob}")
-                    for t_p in CORE6_FAST:
-                        p_m = control / "pilot" / f"{t_p}.done"
-                        if not p_m.is_file() or not verify_job_outputs(p_m, queue.contract_sha):
-                            raise ArtifactMismatch(f"Pilot artifact missing or mismatched before final delivery: {t_p}")
-                    sel_m = control / "selection" / "winner.done"
-                    if not sel_m.is_file() or not verify_job_outputs(sel_m, queue.contract_sha, pilot_digest(root)):
-                        raise ArtifactMismatch("Selection artifact missing or mismatched before final delivery")
                     for t_fin, r_fin in recipes.items():
                         if r_fin.rc:
                             k_m = control / "kitchen" / f"{t_fin}.done"
                             if not k_m.is_file() or not verify_job_outputs(
-                                k_m, queue.contract_sha, _kitchen_full_digest(root, r_fin, args.rc_include_csdw, track=args.track_c)
+                                k_m, queue.contract_sha, _kitchen_full_digest(root, r_fin, args.rc_include_csdw, track=args.track_c, portfolio=portfolio_fin)
                             ):
                                 raise ArtifactMismatch(f"Kitchen artifact missing or mismatched before final delivery: {t_fin}")
                             if args.track_c:
@@ -3388,7 +3329,7 @@ def main(argv=None):
                                     raise ArtifactMismatch(f"Track C artifact missing or mismatched before final delivery: {t_fin}")
                         else:
                             b_m = control / "benchmark" / f"{t_fin}.done"
-                            if not b_m.is_file() or not verify_job_outputs(b_m, queue.contract_sha, _mg12_inputs_digest(root, r_fin)):
+                            if not b_m.is_file() or not verify_job_outputs(b_m, queue.contract_sha, _mg12_inputs_digest(root, r_fin, portfolio_fin)):
                                 raise ArtifactMismatch(f"Benchmark artifact missing or mismatched before final delivery: {t_fin}")
                     if args.include_offline_calib_ablation:
                         for t_fin, r_fin in recipes.items():
@@ -3398,7 +3339,7 @@ def main(argv=None):
                             ):
                                 raise ArtifactMismatch(f"Offline calibration ablation artifact missing or mismatched before final delivery: {t_fin}")
                     sum_m = control / "summary" / "main.done"
-                    if not sum_m.is_file() or not verify_job_outputs(sum_m, queue.contract_sha, summary_digest(root, recipes)):
+                    if not sum_m.is_file() or not verify_job_outputs(sum_m, queue.contract_sha, summary_digest(root, recipes, portfolio_fin)):
                         raise ArtifactMismatch("Summary artifact missing or mismatched before final delivery")
 
                 committed_complete = False

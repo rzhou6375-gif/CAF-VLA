@@ -172,6 +172,16 @@ def build_anchor_cache_and_run_c1_audit(
     robot_by_task = resolve_robot_by_task(manifest)
     stats = json.loads(resolve_stats_path(pdir, fit_stats_file).read_text(encoding="utf-8"))
     sb = resolve_stats_bundle(stats, expected_manifest_sha256=manifest["manifest_sha256"])
+    if int(manifest.get("action_dim", 7)) == 12:
+        b1_diag = stats.get("b1_diagnostics") or {}
+        req_robs = set(manifest.get("robot_names") or sb.get("robot_names") or ())
+        if (
+            int(sb.get("schema_version", 0)) < 63
+            or (not b1_diag)
+            or (not req_robs.issubset(set(b1_diag.keys())))
+            or (not all(isinstance(d, dict) and d.get("b1_arm_active_only") is True for d in b1_diag.values()))
+        ):
+            raise ValueError("12D cache requires schema_version>=63 with b1_arm_active_only=True")
     state_encoder = sb["state_encoder"]
     act_norm = sb["u_norm"] if target_type == "cmd" else sb["dm_norm"]
     normalizer_sha = str(sb["normalizer_sha256"])

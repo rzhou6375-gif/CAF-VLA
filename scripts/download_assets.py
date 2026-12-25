@@ -185,6 +185,16 @@ def _file_crc32(path):
     return crc & 0xFFFFFFFF
 
 
+def _is_macos_archive_junk(filename):
+    rel = Path(filename)
+    return bool(rel.parts) and (
+        rel.parts[0] == "__MACOSX"
+        or any(part == "__MACOSX" for part in rel.parts)
+        or rel.name == ".DS_Store"
+        or rel.name.startswith("._")
+    )
+
+
 def unpack_kitchen(raw, assets):
     for name in ("textures", "fixtures", "generative_textures", "objaverse", "aigen_objs"):
         archive = raw / "robocasa_v02_kitchen_assets" / (name + ".zip")
@@ -198,12 +208,14 @@ def unpack_kitchen(raw, assets):
                     and (dest / item.filename).stat().st_size == item.file_size
                     and _file_crc32(dest / item.filename) == (item.CRC & 0xFFFFFFFF)
                     for item in source.infolist()
-                    if not item.is_dir()
+                    if (not item.is_dir()) and (not _is_macos_archive_junk(item.filename))
                 )
             if intact:
                 continue
         with ZipFile(archive) as source:
             for item in source.infolist():
+                if _is_macos_archive_junk(item.filename):
+                    continue
                 rel = Path(item.filename)
                 if (
                     not rel.parts
@@ -674,24 +686,25 @@ def _model_ready_local(folder, repo, revision):
 def download_assets(data_dir, include_sam3=False, skip_rua=False, offline=False, kitchen=None, skip_raw=False):
     data = Path(data_dir)
     data.mkdir(parents=True, exist_ok=True)
-    parent_data = Path(__file__).resolve().parents[2] / "DATA"
-    for shared_name in (QWEN, "VLAct_Qwen3_Pretrain", RUA, RESNET):
-        dst_link = data / shared_name
-        src_shared = parent_data / shared_name
-        if dst_link.is_symlink():
-            if not dst_link.exists():
-                dst_link.unlink(missing_ok=True)
-            elif src_shared.exists():
-                try:
-                    if dst_link.resolve() != src_shared.resolve():
-                        dst_link.unlink(missing_ok=True)
-                except OSError:
+    parent_data = Path(__file__).resolve().parents[1] / "DATA"
+    if parent_data.is_dir() and parent_data.resolve() != data.resolve():
+        for shared_name in (QWEN, "VLAct_Qwen3_Pretrain", RUA, RESNET, "CAF-VLA", "sam3"):
+            dst_link = data / shared_name
+            src_shared = parent_data / shared_name
+            if dst_link.is_symlink():
+                if not dst_link.exists():
                     dst_link.unlink(missing_ok=True)
-        if (not dst_link.exists()) and src_shared.exists():
-            try:
-                dst_link.symlink_to(src_shared.resolve(), target_is_directory=src_shared.is_dir())
-            except OSError:
-                pass
+                elif src_shared.exists():
+                    try:
+                        if dst_link.resolve() != src_shared.resolve():
+                            dst_link.unlink(missing_ok=True)
+                    except OSError:
+                        dst_link.unlink(missing_ok=True)
+            if (not dst_link.exists()) and src_shared.exists():
+                try:
+                    dst_link.symlink_to(src_shared.resolve(), target_is_directory=src_shared.is_dir())
+                except OSError:
+                    pass
     dataset = dataset_root(data)
     pre_mount_man = dataset / "raw_datasets/manifest_sha256.json"
     pre_mount_sha = sha256_file(pre_mount_man) if pre_mount_man.is_file() else ""

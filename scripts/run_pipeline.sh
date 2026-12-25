@@ -5,7 +5,30 @@ cd "$REPO_DIR"
 export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 PYTHONHASHSEED=0
 export NVIDIA_TF32_OVERRIDE=0 CUBLAS_WORKSPACE_CONFIG=:4096:8
 export HF_XET_HIGH_PERFORMANCE=1 TOKENIZERS_PARALLELISM=false
-export WANDB_MODE="${WANDB_MODE:-online}"
+for _wb_env_f in "$REPO_DIR/.env.wandb" "$REPO_DIR/../.env.wandb"; do
+    if [[ -f "$_wb_env_f" && -z "${WANDB_API_KEY:-}" ]]; then
+        while IFS= read -r _wb_ln || [[ -n "$_wb_ln" ]]; do
+            _wb_ln="${_wb_ln%$'\r'}"
+            _wb_ln="${_wb_ln#"${_wb_ln%%[![:space:]]*}"}"
+            [[ -z "$_wb_ln" || "$_wb_ln" == \#* ]] && continue
+            [[ "$_wb_ln" == export\ * ]] && _wb_ln="${_wb_ln#export }"
+            [[ "$_wb_ln" != *=* ]] && continue
+            _wb_k="${_wb_ln%%=*}"
+            _wb_k="${_wb_k%"${_wb_k##*[![:space:]]}"}"
+            _wb_v="${_wb_ln#*=}"
+            _wb_v="${_wb_v#\"}" ; _wb_v="${_wb_v%\"}"
+            _wb_v="${_wb_v#\'}" ; _wb_v="${_wb_v%\'}"
+            if [[ "$_wb_k" =~ ^WANDB_[A-Za-z0-9_]+$ && -z "${!_wb_k:-}" ]]; then
+                export "$_wb_k=$_wb_v"
+            fi
+        done < "$_wb_env_f"
+    fi
+done
+_DEFAULT_WANDB_MODE="offline"
+if [[ -n "${WANDB_API_KEY:-}" ]]; then
+    _DEFAULT_WANDB_MODE="online"
+fi
+export WANDB_MODE="${WANDB_MODE:-${_DEFAULT_WANDB_MODE}}"
 export CAF_NAS_PREFIXES="${CAF_NAS_PREFIXES:-/mnt/bn/}"
 export CAF_REQUIRE_NASTK="${CAF_REQUIRE_NASTK:-1}"
 export CAF_STAGE_CKPT="${CAF_STAGE_CKPT:-auto}"

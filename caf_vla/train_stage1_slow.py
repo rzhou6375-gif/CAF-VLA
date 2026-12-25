@@ -768,7 +768,7 @@ def main() -> None:
     action_head_init_sha = compute_module_state_sha256(qwen_groot.action_model)
     if args.init_action_head_ckpt and got_meta["state_sha256"] != action_head_init_sha:
         raise RuntimeError("Action initialization module SHA mismatch")
-    set_seed(args.seed + rank)
+    set_seed(args.seed + 1009 * rank)
     vlm_root = qwen_groot.qwen_vl_interface.model
     if hasattr(vlm_root, "config"):
         vlm_root.config.use_cache = False
@@ -940,7 +940,7 @@ def main() -> None:
         persistent_workers=num_workers > 0,
         prefetch_factor=2 if num_workers > 0 else None,
         worker_init_fn=_seed_dataloader_worker,
-        generator=torch.Generator().manual_seed(args.seed + rank),
+        generator=torch.Generator().manual_seed(args.seed + 1009 * rank),
         collate_fn=collate_starvla_list,
         drop_last=True,
     )

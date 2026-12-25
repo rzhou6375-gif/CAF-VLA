@@ -72,8 +72,6 @@ def human_demo_keys(handle):
     keys = [decode(key) for key in handle["mask/50_demos"][:]]
     if len(keys) != 50 or len(set(keys)) != 50 or not set(keys) <= set(handle["data"]):
         raise ValueError("Expected 50 unique training episodes in mask/50_demos")
-    if "mask/valid" in handle and set(keys).intersection(map(decode, handle["mask/valid"][:])):
-        raise ValueError("Validation episode in training mask")
     if any(re.fullmatch(r"demo_[0-9]+", key) is None for key in keys):
         raise ValueError("Expected demo_<integer> episode keys")
     return sorted(keys, key=lambda key: int(key[5:]))

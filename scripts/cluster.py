@@ -43,7 +43,7 @@ def _resolve_results_repo(explicit=""):
 
 
 def redact(text):
-    for key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "MS_TOKEN", "GITHUB_TOKEN"):
+    for key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "MS_TOKEN", "GITHUB_TOKEN", "WANDB_API_KEY"):
         value = os.environ.get(key)
         if value:
             for secret in (quote(value, safe=""), value):
@@ -947,6 +947,14 @@ class HuggingFaceResultsSync:
             for folder in ("results", "spindle", "init", "slow"):
                 yield from artifacts(self.root / folder, slow=folder == "slow")
             yield from (p for p in (self.root / "features").rglob("*.c1.json") if not p.name.startswith("."))
+            for marker in sorted(self.control.glob("*/*.done")):
+                if verify_job_outputs(marker):
+                    yield marker
+            comp_dir = self.control / "completed"
+            if comp_dir.is_dir():
+                for stamp in sorted(comp_dir.glob("*.json")):
+                    if not stamp.name.startswith("."):
+                        yield stamp
         if not final:
             batches = set()
             for marker in self.control.glob("*/*.done"):
@@ -1222,7 +1230,7 @@ class HuggingFaceResultsSync:
             )
             smoke_done = bool(delivery_done and execution_mode == "smoke")
             summary_p = self.root / "summary.json"
-            summary_sha = sha256_file(summary_p) if summary_p.is_file() else None
+            summary_sha = sha256_file(summary_p) if (eval_done and summary_p.is_file()) else None
             report = dict(
                 private_dataset=self.repo_id if self.enabled else None,
                 execution_mode=execution_mode,
@@ -1726,12 +1734,7 @@ def _run_attempt(cmd, env, log, stop, lease):
                 src.unlink(missing_ok=True)
         for folder in (temp if flag == "--output_dir" else None, traces if failures else None):
             if folder and folder.is_dir() and not folder.is_symlink():
-                for path in folder.iterdir():
-                    if path.is_dir() and not path.is_symlink():
-                        shutil.rmtree(path, ignore_errors=True)
-                    else:
-                        path.unlink(missing_ok=True)
-                folder.rmdir()
+                shutil.rmtree(folder, ignore_errors=True)
 
 
 class Queue:
@@ -1868,11 +1871,24 @@ class OptionalWandbRun:
                 mode=m,
                 reinit="finish_previous",
             )
+            if m == "online":
+                _settings_cls = getattr(wandb, "Settings", None)
+                if callable(_settings_cls):
+                    try:
+                        kw["settings"] = _settings_cls(init_timeout=15)
+                    except Exception:
+                        pass
             try:
                 return wandb.init(**kw)
             except (TypeError, ValueError):
                 kw["reinit"] = True
-                return wandb.init(**kw)
+                try:
+                    return wandb.init(**kw)
+                except (TypeError, ValueError):
+                    if "settings" in kw:
+                        kw.pop("settings", None)
+                        return wandb.init(**kw)
+                    raise
 
         try:
             self._run = _try_init(mode)

@@ -362,6 +362,9 @@ def main():
                         expected_normalizer_sha256=sb["normalizer_sha256"],
                     )
                 horizon = (RC_HORIZONS if robot == "PandaOmron" else MIMICGEN_OFFICIAL_EVAL_MAX_STEPS)[task]
+                eff_rc_mode = args.rc_action_mode if robot == "PandaOmron" else "7d"
+                if int(manifest.get("action_dim", 7)) != int(eff_rc_mode[:-1]):
+                    raise ValueError("Pack action width does not match calibration action mode")
                 if args.smoke:
                     horizon = min(horizon, 64)
                 for index in range(i, 2 if args.smoke else 80, len(tasks)):
@@ -378,7 +381,7 @@ def main():
                             task,
                             seed,
                             horizon,
-                            EvalPolicySpec("vla_cmd", rc_action_mode=args.rc_action_mode),
+                            EvalPolicySpec("vla_cmd", rc_action_mode=eff_rc_mode),
                             wrapper,
                             None,
                             sb["u_norm"],

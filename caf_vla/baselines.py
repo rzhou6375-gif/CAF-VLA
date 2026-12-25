@@ -436,8 +436,6 @@ class PassiveSE3Tracker:
     def step_command(self, cur_pos: np.ndarray, cur_quat_xyzw: np.ndarray, dm_step: np.ndarray) -> np.ndarray:
         assert self.p_ref is not None and self.R_ref is not None
         dm = np.asarray(dm_step, dtype=np.float64)
-        self.p_ref = self.p_ref + dm[:3]
-        self.R_ref = so3_exp_np(dm[3:6]) @ self.R_ref
         cur_p = np.asarray(cur_pos, dtype=np.float64)
         cur_R = quat_xyzw_to_mat_np(cur_quat_xyzw)
         e_p = self.p_ref - cur_p
@@ -448,5 +446,7 @@ class PassiveSE3Tracker:
         ew_n = float(np.linalg.norm(e_w))
         if ew_n > self.max_rot_err_rad:
             e_w = e_w * (self.max_rot_err_rad / ew_n)
+        self.p_ref = self.p_ref + dm[:3]
+        self.R_ref = so3_exp_np(dm[3:6]) @ self.R_ref
         dm_corr = dm + self.beta * np.concatenate([e_p, e_w], axis=0)
         return np.clip(self.b1.predict_np(dm_corr), -1.0, 1.0).astype(np.float32)

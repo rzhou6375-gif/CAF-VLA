@@ -88,7 +88,7 @@ POLICY_KINDS = (
 
 def validate_protocol(
     pool, kind, horizon, seed, unlock_test_pool, num_episodes, custom_seeds=False,
-    *, smoke=False, expect_csdw=False,
+    *, smoke=False, expect_csdw=False, eval_seed=None,
 ):
     if smoke is not (pool == "smoke") or (smoke and unlock_test_pool):
         raise PermissionError("Smoke evaluation requires the isolated smoke pool without blind access")
@@ -98,6 +98,8 @@ def validate_protocol(
         raise ValueError("Unsupported policy or seed pool")
     if seed not in ((42, 43, 44) if kind == "caf_vla" else (42,)):
         raise ValueError("Invalid model seed")
+    if eval_seed is not None and int(eval_seed) not in (42, 43, 44):
+        raise ValueError("Invalid eval seed")
     if pool in LOCKED_TEST_POOLS and (
         not unlock_test_pool
         or horizon != 8
@@ -438,6 +440,7 @@ class EvalPolicySpec:
     exec_horizon: int = 8
     action_horizon: int = 16
     model_seed: int = 42
+    eval_seed: Optional[int] = None
     force_slow_gripper: bool = False
     override_q_value: Optional[float] = None
     force_anchor_wrist: bool = False
@@ -594,6 +597,8 @@ def run_single_episode_lockstep(
     obs = env.reset() if reference is None else reference.reset(env)
     perturb_verified = _apply_env_perturb_post_reset(env, spec.env_perturb)
     env.sim.forward()
+    if robot_name != "PandaOmron" and hasattr(env, "_post_process"):
+        env._post_process()
     if perturb_verified is not None and hasattr(env, "_get_observations"):
         obs = env._get_observations(force_update=True)
     if space_adapter is not None:
@@ -746,7 +751,8 @@ def run_single_episode_lockstep(
             t_s0 = time.perf_counter()
             st11_raw = extract_11d_static_state(cur_pos, cur_quat, cur_grip)
             st_norm = _encode_slow_state(st11_raw)
-            det_seed = spec.model_seed * 1000003 + ep_seed * 997 + replan_idx & 2147483647
+            eff_eval_seed = spec.model_seed if spec.eval_seed is None else int(spec.eval_seed)
+            det_seed = eff_eval_seed * 1000003 + ep_seed * 997 + replan_idx & 2147483647
             bundle = slow_wrapper.extract_slow_anchor_bundle(
                 [{"image": [Image.fromarray(image) for image in rgb], "lang": lang, "state": st_norm}],
                 num_rollouts_k=1,
@@ -1343,6 +1349,7 @@ def _parallel_eval_worker(job: dict) -> List[dict]:
         job["num_episodes"],
         smoke=job.get("smoke", False),
         expect_csdw=job.get("expect_csdw", False),
+        eval_seed=job.get("eval_seed", job["model_seed"]),
     )
     lo, hi = SEED_POOLS[job["pool"]]
     if any(t not in manifest["tasks"] or not lo <= s <= hi for t, s in job["episodes"]):
@@ -1350,6 +1357,16 @@ def _parallel_eval_worker(job: dict) -> List[dict]:
     fit_stats_file = str(job.get("fit_stats_file") or "fit_stats_singletask.json")
     stats = json.loads(resolve_stats_path(pack_dir, fit_stats_file).read_text(encoding="utf-8"))
     sb = resolve_stats_bundle(stats, expected_manifest_sha256=manifest["manifest_sha256"])
+    if int(manifest.get("action_dim", 7)) == 12:
+        b1_diag = stats.get("b1_diagnostics") or {}
+        req_robs = set(manifest.get("robot_names") or sb.get("robot_names") or ())
+        if (
+            int(sb.get("schema_version", 0)) < 63
+            or (not b1_diag)
+            or (not req_robs.issubset(set(b1_diag.keys())))
+            or (not all(isinstance(d, dict) and d.get("b1_arm_active_only") is True for d in b1_diag.values()))
+        ):
+            raise ValueError("12D eval requires schema_version>=63 with b1_arm_active_only=True")
     normalizer_sha = str(sb["normalizer_sha256"])
     state_encoder = sb["state_encoder"]
     robot_names = tuple(sb["robot_names"])
@@ -1359,7 +1376,8 @@ def _parallel_eval_worker(job: dict) -> List[dict]:
     slow_ckpt_sha = compute_file_sha256(str(stage_ckpt_for_load(job["slow_ckpt"])))
     if job.get("slow_ckpt_sha256") != slow_ckpt_sha:
         raise ValueError("Slow checkpoint changed during evaluation")
-    torch.manual_seed(int(job.get("model_seed", 42)))
+    eff_eval_seed = int(job.get("eval_seed", job.get("model_seed", 42)))
+    torch.manual_seed(eff_eval_seed)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     if hasattr(torch, "set_float32_matmul_precision"):
@@ -1632,6 +1650,7 @@ def _parallel_eval_worker(job: dict) -> List[dict]:
         exec_horizon=int(job["exec_horizon"]),
         action_horizon=16,
         model_seed=int(job["model_seed"]),
+        eval_seed=eff_eval_seed,
         force_slow_gripper=bool(job.get("force_slow_gripper", False)),
         override_q_value=job.get("override_q_value", None),
         force_anchor_wrist=bool(job.get("force_anchor_wrist", False)),
@@ -1903,6 +1922,7 @@ def main() -> None:
     parser.add_argument("--gpus", type=str, default="0,1")
     parser.add_argument("--workers_per_gpu", type=int, default=2)
     parser.add_argument("--model_seed", type=int, default=42)
+    parser.add_argument("--eval_seed", type=int, default=None)
     parser.add_argument("--force_slow_gripper", action="store_true")
     parser.add_argument("--override_q_value", type=float, default=None)
     parser.add_argument("--force_anchor_wrist", action="store_true")
@@ -1943,6 +1963,7 @@ def main() -> None:
         recs = _parallel_eval_worker(job)
         Path(args._worker_out_json).write_text(json.dumps(recs), encoding="utf-8")
         return
+    args.eval_seed = int(args.model_seed if args.eval_seed is None else args.eval_seed)
     verify_seed_pools_disjoint()
     validate_protocol(
         args.pool,
@@ -1954,6 +1975,7 @@ def main() -> None:
         bool(args.custom_seeds_json),
         smoke=args.smoke,
         expect_csdw=args.expect_csdw,
+        eval_seed=args.eval_seed,
     )
     args.slow_seed = args.model_seed if args.slow_seed is None else args.slow_seed
     if args.slow_seed not in ((42, 43, 44) if args.policy_kind == "caf_vla" else (42,)):
@@ -1963,8 +1985,11 @@ def main() -> None:
     manifest = read_manifest(args.pack_dir)
     if not args.allow_non_official_mujoco or args.pool in LOCKED_TEST_POOLS:
         verify_simulator(manifest)
-    if int(manifest["action_dim"]) != int(args.rc_action_mode[:-1]):
+    is_rc_pack = int(manifest.get("num_views", 2)) == 3
+    eff_rc_action_mode = args.rc_action_mode if is_rc_pack else "7d"
+    if int(manifest["action_dim"]) != (int(eff_rc_action_mode[:-1]) if is_rc_pack else 7):
         raise ValueError("Pack action width does not match evaluation action mode")
+    args.rc_action_mode = eff_rc_action_mode
     if args.pool.startswith(("mg12_", "rc24_")) and args.pool.startswith("rc24_") != (
         manifest.get("num_views") == 3
     ):
@@ -2189,11 +2214,18 @@ def main() -> None:
         del _fc_meta
     if args.policy_kind == "space_style" and space_calib_path and space_calib_sha is None:
         space_calib_sha = hashlib.sha256(Path(space_calib_path).read_bytes()).hexdigest()
-    main_normalizer_sha = str(
-        resolve_stats_bundle(stats_main, expected_manifest_sha256=manifest["manifest_sha256"])[
-            "normalizer_sha256"
-        ]
-    )
+    main_sb = resolve_stats_bundle(stats_main, expected_manifest_sha256=manifest["manifest_sha256"])
+    if int(manifest.get("action_dim", 7)) == 12:
+        b1_diag_m = stats_main.get("b1_diagnostics") or {}
+        req_robs_m = set(manifest.get("robot_names") or main_sb.get("robot_names") or ())
+        if (
+            int(main_sb.get("schema_version", 0)) < 63
+            or (not b1_diag_m)
+            or (not req_robs_m.issubset(set(b1_diag_m.keys())))
+            or (not all(isinstance(d, dict) and d.get("b1_arm_active_only") is True for d in b1_diag_m.values()))
+        ):
+            raise ValueError("12D eval requires schema_version>=63 with b1_arm_active_only=True")
+    main_normalizer_sha = str(main_sb["normalizer_sha256"])
     gpu_list = [g.strip() for g in args.gpus.split(",") if g.strip()]
     total_workers = max(1, len(gpu_list) * args.workers_per_gpu)
     shards: List[List[Tuple[str, int]]] = [[] for _ in range(total_workers)]
@@ -2241,6 +2273,7 @@ def main() -> None:
                 "pool": args.pool,
                 "exec_horizon": args.exec_horizon,
                 "model_seed": args.model_seed,
+                "eval_seed": args.eval_seed,
                 "force_slow_gripper": bool(args.force_slow_gripper),
                 "override_q_value": args.override_q_value,
                 "force_anchor_wrist": bool(args.force_anchor_wrist),
@@ -2494,6 +2527,7 @@ def main() -> None:
         "mimicgen_version": _mimicgen_ver,
         "pool": args.pool,
         "model_seed": args.model_seed,
+        "eval_seed": args.eval_seed,
         "manifest_sha256": manifest["manifest_sha256"],
         "normalizer_sha256": main_normalizer_sha,
         "slow_ckpt": args.slow_ckpt,
@@ -2570,6 +2604,7 @@ def main() -> None:
                 "pool": args.pool,
                 "rc_action_mode": args.rc_action_mode,
                 "model_seed": int(args.model_seed),
+                "eval_seed": int(args.eval_seed),
                 "space_offline_b1_init": bool(args.space_offline_b1_init),
                 "space_calibration_mode": str(space_calibration_mode or ""),
             },
