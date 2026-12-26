@@ -26,6 +26,7 @@ from scripts.cluster import (
     PrivacyError,
     Command,
     HuggingFaceResultsSync,
+    MixedJob,
     Queue,
     _lease_guard,
     _owns_inode,
@@ -290,6 +291,14 @@ class Recipe:
         extra = [] if self.rc else ["--task_override", self.task]
         if self.smoke:
             extra.extend(["--smoke", "--no_deepspeed"])
+            per_dev_bs, grad_accum = 1, 1
+        else:
+            if self.width not in (1, 2, 4, 8):
+                raise ValueError(f"Unsupported Stage-1 width: {self.width}")
+            per_dev_bs = 64 // self.width if self.width >= 8 else 16
+            grad_accum = 64 // (self.width * per_dev_bs)
+            if self.width * per_dev_bs * grad_accum != 64:
+                raise ValueError(f"Stage-1 width={self.width} does not satisfy GBS=64")
         if kind == "csdw":
             extra.extend(
                 ["--use_csdw_weights", "--csdw_weights_path", self.pack / "csdw_weights_gamma0p37.npz"]
@@ -308,9 +317,9 @@ class Recipe:
             "--seed",
             seed,
             "--per_device_batch_size",
-            1 if self.smoke else 16,
+            per_dev_bs,
             "--grad_accum",
-            1 if self.smoke else 4 // self.width,
+            grad_accum,
             "--max_steps_override",
             self.steps,
             "--warmup_steps_override",
@@ -1307,7 +1316,7 @@ def train_slow(r, kind, seed, sync, run):
                 raise RuntimeError("Smoke run failed to publish a resume slot")
             run(resume)
         else:
-            require_space(r.root, 132)
+            _soft_require_space(r.root, 132, primary=True, hard_floor_gib=20)
             run(r.slow(kind, seed))
     if not (folder / "TRAINING_COMPLETE.json").is_file() or not r.ckpt(kind, seed).is_file():
         raise RuntimeError(f"Missing final slow export in {folder}")
@@ -2361,6 +2370,81 @@ def smoke_task(r, sync, run):
     return [*result_files(r.out), r.spindle / (r.robot + ".pt")]
 
 
+def _fast_schedule_env_enabled():
+    return os.environ.get("CAF_FAST_SCHEDULE", "1").strip().lower() not in ("0", "false", "off", "no")
+
+
+def _resolve_train_only_schedule(args, root, recipes, local_gpus):
+    ctrl = root / "cluster_queue"
+    fast_env = _fast_schedule_env_enabled()
+    launch_fast = None
+    launch_p = ctrl / "launch.json"
+    if launch_p.is_file():
+        try:
+            ldoc = read_json(launch_p)
+            if isinstance(ldoc.get("fast_schedule"), bool):
+                launch_fast = ldoc["fast_schedule"]
+        except (OSError, ValueError, TypeError):
+            pass
+    topo_ok = bool(
+        args.train_only
+        and (not args.smoke)
+        and (not args.eval_deferred)
+        and (not args.mg_only)
+        and args.gpus in (8, 16, 32)
+        and local_gpus >= 8
+        and (local_gpus % 8 == 0)
+    )
+    fast_schedule = bool(topo_ok and (launch_fast if launch_fast is not None else fast_env))
+    rc_job_widths = {}
+    rc_keys = [t for t, r in recipes.items() if r.rc]
+    if rc_keys and (not args.smoke) and (not args.eval_deferred):
+        rc_t = rc_keys[0]
+        r_rc = recipes[rc_t]
+        pinned = {}
+        for k in ("motion", "cmd", "csdw"):
+            rm_p = r_rc.slow_dir(k, 42) / "resume_state" / "resume_meta.json"
+            if rm_p.is_file():
+                try:
+                    ws = int(read_json(rm_p).get("world_size", 0))
+                except (OSError, ValueError, TypeError):
+                    ws = 0
+                if ws in (2, 4, 8):
+                    if ws > local_gpus or (local_gpus % ws != 0):
+                        raise ValueError(
+                            f"Active resume_state for {rc_t}/{k} requires world_size={ws}, incompatible with local_gpus={local_gpus}"
+                        )
+                    pinned[k] = ws
+        done_widths = {}
+        for k in ("motion", "cmd", "csdw"):
+            if k in pinned:
+                continue
+            for w_cand in (8, 4, 2):
+                if w_cand > local_gpus or (local_gpus % w_cand != 0):
+                    continue
+                if any((ctrl / st / f"{rc_t}_{k}_42.done").is_file() for st in (f"slow_{w_cand}", f"slow_csdw_{w_cand}")):
+                    done_widths[k] = w_cand
+                    break
+        has_slow8 = any(w == 8 for w in done_widths.values())
+        has_slow4 = any(w == 4 for w in done_widths.values())
+        if pinned:
+            default_w = max(pinned.values())
+        elif has_slow8 and local_gpus >= 8 and (local_gpus % 8 == 0):
+            default_w = 8
+        elif has_slow4:
+            default_w = 4
+        elif fast_schedule:
+            default_w = 8
+        else:
+            default_w = r_rc.width
+        if default_w > local_gpus or (local_gpus % default_w != 0):
+            default_w = r_rc.width
+        recipes[rc_t] = dataclasses.replace(r_rc, width=default_w)
+        for k in ("motion", "cmd", "csdw"):
+            rc_job_widths[k] = pinned.get(k, done_widths.get(k, default_w))
+    return fast_schedule, rc_job_widths
+
+
 def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
     from functools import partial
 
@@ -2455,6 +2539,14 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
         return
     portfolio = parse_candidates_spec(getattr(args, "candidates", "all"), getattr(args, "champion", None))
     primary_cand = primary_candidate_for(portfolio)
+    fast_schedule, rc_job_widths = _resolve_train_only_schedule(args, root, recipes, len(queue.ids))
+    if sync.primary and args.train_only and (not args.smoke):
+        rc_w_log = recipes[rc].width if rc in recipes else None
+        print(
+            f"[SCHEDULE] fast_schedule={fast_schedule} gpus={args.gpus} local_gpus={len(queue.ids)} "
+            f"nodes={max(1, args.gpus // max(1, len(queue.ids)))} rc_width={rc_w_log}",
+            flush=True,
+        )
     prune = partial(prune_finished, args, recipes, queue, sync, data=data)
     jobs = sorted(slow_schedule(tasks, args.rc_include_csdw), key=lambda j: -recipes[j[0]].steps)
     if args.eval_deferred:
@@ -2491,15 +2583,15 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
             )
     else:
         wave1_jobs = [j for j in jobs if j[1] != "csdw"] if args.train_only else jobs
-        for width in (4, 2):
-            work = {
-                f"{task}_{kind}_{seed}": partial(train_slow, recipes[task], kind, seed, sync)
-                for task, kind, seed in wave1_jobs
-                if recipes[task].width == width
-                and not (
-                    recipes[task].ckpt(kind, seed).with_suffix(".archived.json").is_file()
+        if fast_schedule:
+            wave1_items = []
+            for task, kind, seed in wave1_jobs:
+                r_job = recipes[task]
+                w_eff = rc_job_widths.get(kind, r_job.width) if r_job.rc else r_job.width
+                if (
+                    r_job.ckpt(kind, seed).with_suffix(".archived.json").is_file()
                     and consumers_finished(
-                        recipes[task],
+                        r_job,
                         queue,
                         args.track_c,
                         kind,
@@ -2511,20 +2603,64 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
                         portfolio=portfolio,
                         eval_non_primary_pool=args.eval_non_primary_pool,
                     )
+                ):
+                    continue
+                r_eff = dataclasses.replace(r_job, width=w_eff)
+                wave1_items.append(
+                    (
+                        -w_eff,
+                        -r_eff.steps,
+                        MixedJob(
+                            stage=f"slow_{w_eff}",
+                            key=f"{task}_{kind}_{seed}",
+                            action=partial(train_slow, r_eff, kind, seed, sync),
+                            width=w_eff,
+                            after=(lambda _: sync.request_sweep(queue, prune)) if sync.primary else None,
+                        ),
+                    )
                 )
-            }
-            if work:
-                slots = min(args.gpus // width, len(work))
-                incomplete = sum(not (queue.control / f"slow_{width}" / (key + ".done")).exists() for key in work)
-                if incomplete:
-                    reserve = min(incomplete, slots) * 60 + min(incomplete, args.gpus // 8) * 60 + 128
-                    _soft_require_space(root, reserve, primary=sync.primary, hard_floor_gib=30)
-                queue.run(
-                    f"slow_{width}",
-                    work,
-                    width,
-                    after=(lambda _: sync.request_sweep(queue, prune)) if sync.primary else None,
-                )
+            if wave1_items:
+                wave1_items.sort(key=lambda tup: (tup[0], tup[1]))
+                queue.run_mixed([tup[2] for tup in wave1_items])
+        else:
+            for width in (8, 4, 2):
+                work = {}
+                for task, kind, seed in wave1_jobs:
+                    r_job = recipes[task]
+                    w_eff = rc_job_widths.get(kind, r_job.width) if r_job.rc else r_job.width
+                    if w_eff != width:
+                        continue
+                    if (
+                        r_job.ckpt(kind, seed).with_suffix(".archived.json").is_file()
+                        and consumers_finished(
+                            r_job,
+                            queue,
+                            args.track_c,
+                            kind,
+                            seed,
+                            args.rc_include_csdw,
+                            data=data,
+                            recipes=recipes,
+                            include_offline_calib=bool(getattr(args, "include_offline_calib_ablation", False)),
+                            portfolio=portfolio,
+                            eval_non_primary_pool=args.eval_non_primary_pool,
+                        )
+                    ):
+                        continue
+                    r_eff = dataclasses.replace(r_job, width=w_eff)
+                    work[f"{task}_{kind}_{seed}"] = partial(train_slow, r_eff, kind, seed, sync)
+                if work:
+                    slots = min(args.gpus // width, len(work))
+                    incomplete = sum(not (queue.control / f"slow_{width}" / (key + ".done")).exists() for key in work)
+                    if incomplete:
+                        reserve = min(incomplete, slots) * 60 + min(incomplete, args.gpus // 8) * 60 + 128
+                        _soft_require_space(root, reserve, primary=sync.primary, hard_floor_gib=30)
+                    queue.run(
+                        f"slow_{width}",
+                        work,
+                        width,
+                        after=(lambda _: sync.request_sweep(queue, prune)) if sync.primary else None,
+                    )
     if args.eval_deferred:
         missing = []
         for r in recipes.values():
@@ -2537,7 +2673,238 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
     groups = collections.defaultdict(list)
     for recipe in recipes.values():
         groups[recipe.robot].append(recipe)
-    if args.train_only:
+    mg_recipes = {t: r for t, r in recipes.items() if not r.rc}
+    stage2_fast_handled = False
+    if fast_schedule and rc in tasks:
+        r_rc = recipes[rc]
+        final_dir = r_rc.out / "main"
+        final_dir.mkdir(parents=True, exist_ok=True)
+
+        def _paths_digest_fast(paths, extra=()):
+            def _calc():
+                entries = [
+                    *extra,
+                    *((p.relative_to(root).as_posix(), _weight_sha_or_archived(p)) for p in sorted(set(paths))),
+                ]
+                return hashlib.sha256(json.dumps(entries, separators=(",", ":")).encode()).hexdigest()
+
+            return _calc
+
+        def _stage_jobs_verified_fast(stage_names, keys, digest_map):
+            names_t = (stage_names,) if isinstance(stage_names, str) else tuple(stage_names)
+            for k in keys:
+                d_fn = digest_map.get(k) if isinstance(digest_map, dict) else digest_map
+                d_val = d_fn() if d_fn is not None else None
+                ok_k = any(
+                    verify_job_outputs(queue.control / st_n / f"{k}.done", queue.contract_sha, d_val)
+                    for st_n in names_t
+                )
+                if not ok_k:
+                    return False
+            return True
+
+        cmd_fresh_cmd = r_rc.fast(primary_cand, 42, r_rc.out / "cmd_fresh", kind="cmd")
+        cmd_stale_cmd = r_rc.fast(
+            primary_cand, 42, r_rc.out / "cmd_stale_trained", kind="cmd", feedback_mode="stale"
+        )
+        a2c2_cmd = r_rc.a2c2(peak=True)
+        cmd_cmds_map = {"a2c2": a2c2_cmd, "cmd_fresh": cmd_fresh_cmd, "cmd_stale_trained": cmd_stale_cmd}
+        cmd_train_jobs = {
+            k: (lambda run, c=cmd_k: (CompletedCommands(r_rc, run)(c), list(command_artifacts(c, r_rc.robot)))[1])
+            for k, cmd_k in cmd_cmds_map.items()
+        }
+        cmd_in_digests = {
+            k: _paths_digest_fast(
+                [r_rc.ckpt("cmd", 42)],
+                extra=() if k == "a2c2" else [("candidate", str(primary_cand)), ("job", k)],
+            )
+            for k in cmd_cmds_map
+        }
+        ordered_cands_rc = [primary_cand] + [cname for cname in portfolio if cname != primary_cand]
+        m42_cmds = {
+            f"cand_{cname}": r_rc.fast(
+                cname,
+                42,
+                r_rc.out / "cand" / cname,
+                peak=(cname == primary_cand),
+                soup=(cname == primary_cand),
+            )
+            for cname in ordered_cands_rc
+        }
+        for s_extra in (43, 44):
+            m42_cmds[f"cand_{primary_cand}_s{s_extra}"] = r_rc.fast(
+                primary_cand, s_extra, r_rc.out / "cand" / f"{primary_cand}_s{s_extra}"
+            )
+        m42_cmds["caf_stale_trained"] = r_rc.fast(
+            primary_cand, 42, r_rc.out / "caf_stale_trained", feedback_mode="stale"
+        )
+        m42_cmds["no_wrist"] = r_rc.fast(primary_cand, 42, r_rc.out / "no_wrist", no_wrist=True)
+        m42_cmds["ungated"] = r_rc.fast(primary_cand, 42, r_rc.out / "ungated", ungated=True)
+        m42_cmds["zero_ctx"] = r_rc.fast(primary_cand, 42, r_rc.out / "zero_ctx", zero=True)
+        m42_cmds["grip_head"] = r_rc.fast(
+            primary_cand, 42, r_rc.out / "grip_head", use_gripper_head=True, lambda_g=0.05
+        )
+        m42_cmds["tr16"] = r_rc.fast(primary_cand, 42, r_rc.out / "tr16", train_horizon=16)
+        m42_cmds["single_qr1"] = r_rc.fast(
+            primary_cand, 42, r_rc.out / "single_qr1", mode="single_contact_gated"
+        )
+        m42_cmds["live_kv"] = r_rc.fast(
+            primary_cand, 42, r_rc.out / "live_kv", visual_readout_mode="live_kv"
+        )
+        m42_jobs = {
+            k: (lambda run, c=cmd_k: (CompletedCommands(r_rc, run)(c), list(command_artifacts(c, r_rc.robot)))[1])
+            for k, cmd_k in m42_cmds.items()
+        }
+        m42_in_digests = {
+            k: _paths_digest_fast(
+                [r_rc.ckpt("motion", 42)],
+                extra=[("candidate", k.removeprefix("cand_") if k.startswith("cand_") else str(primary_cand)), ("job", k)],
+            )
+            for k in m42_jobs
+        }
+        primary_rc_fast = r_rc.out / "cand" / primary_cand / "fast_final.pt"
+        post_cmds_map = {
+            "motion_rpred": r_rc.fast(
+                primary_cand,
+                42,
+                r_rc.out / "motion_rpred",
+                residual_target_mode="r_pred",
+                reference_fast=primary_rc_fast,
+            ),
+            "diag_qfixed": r_rc.qfixed(primary_rc_fast),
+            "diag_parity": r_rc.diag_parity(primary_rc_fast),
+        }
+        post_jobs = {
+            k: (lambda run, c=cmd_k: (CompletedCommands(r_rc, run)(c), list(command_artifacts(c, r_rc.robot)))[1])
+            for k, cmd_k in post_cmds_map.items()
+        }
+        post_in_digests = {
+            k: _paths_digest_fast([r_rc.ckpt("motion", 42), primary_rc_fast], extra=[("job", k)])
+            for k in post_cmds_map
+        }
+
+        def _build_cmd_cache_fast(run):
+            cc = CompletedCommands(r_rc, run)
+            need_any = any(not cc.ready(c) for c in cmd_cmds_map.values())
+            need_wrist = any(not cc.ready(c) for k, c in cmd_cmds_map.items() if k != "a2c2")
+            if need_any:
+                outs = []
+                for c in r_rc.caches("cmd", 42, wrist=need_wrist):
+                    cc(c)
+                    outs.extend(command_artifacts(c, r_rc.robot))
+                return outs
+            outs = []
+            for c in cmd_cmds_map.values():
+                outs.extend(command_artifacts(c, r_rc.robot))
+            return outs
+
+        def _build_m42_cache_fast(run):
+            cc = CompletedCommands(r_rc, run)
+            all_m42 = (*m42_cmds.values(), *post_cmds_map.values())
+            if not all(cc.ready(c) for c in all_m42):
+                outs = []
+                for c in r_rc.caches("motion", 42, wrist=True):
+                    cc(c)
+                    outs.extend(command_artifacts(c, r_rc.robot))
+                return outs
+            outs = []
+            for c in all_m42:
+                outs.extend(command_artifacts(c, r_rc.robot))
+            return outs
+
+        need_cmd_stage = not _stage_jobs_verified_fast(("kitchen_train", "kitchen_cmd_train"), cmd_train_jobs, cmd_in_digests)
+        need_m42_stage = not _stage_jobs_verified_fast(("kitchen_train", "kitchen_motion_42_train"), m42_jobs, m42_in_digests)
+        need_post_stage = bool(post_jobs) and (
+            need_m42_stage or (not _stage_jobs_verified_fast("kitchen_post_train", post_jobs, post_in_digests))
+        )
+
+        stage2a_items = []
+        if need_m42_stage or need_post_stage:
+            stage2a_items.append(
+                MixedJob(stage="kitchen_caches", key="motion_42", action=_build_m42_cache_fast, width=1, refresh=True)
+            )
+        if need_cmd_stage:
+            stage2a_items.append(
+                MixedJob(stage="kitchen_caches", key="cmd_42", action=_build_cmd_cache_fast, width=1, refresh=True)
+            )
+        if args.include_offline_calib_ablation:
+            for robot, group in groups.items():
+                stage2a_items.append(
+                    MixedJob(
+                        stage="spindle_offline",
+                        key=robot,
+                        action=(lambda run, cmd=calibration(group, offline_pack_only=True): run(cmd)),
+                        width=1,
+                        outputs=(lambda _k, grp=group, rob=robot: [grp[0].spindle / "offline" / (rob + ".pt")]),
+                        inputs_digest=(lambda grp=group: _spindle_inputs_digest(root, grp, include_pack_stats=True)),
+                    )
+                )
+        for t_mg, r_mg in sorted(mg_recipes.items(), key=lambda kv: -kv[1].steps):
+            stage2a_items.append(
+                MixedJob(
+                    stage="benchmark_train",
+                    key=t_mg,
+                    action=partial(benchmark_train, r_mg, portfolio, args.rc_include_csdw, args.track_c, sync),
+                    width=1,
+                    after=prune,
+                    inputs_digest=(lambda r_cur=r_mg: _mg12_train_inputs_digest(root, r_cur, portfolio)),
+                )
+            )
+        if stage2a_items:
+            queue.run_mixed(stage2a_items)
+
+        if need_cmd_stage or need_m42_stage or need_post_stage:
+            stage2b_items = []
+            if need_cmd_stage:
+                for k_c in ("a2c2", "cmd_fresh", "cmd_stale_trained"):
+                    stage2b_items.append(
+                        MixedJob(
+                            stage="kitchen_train",
+                            key=k_c,
+                            action=cmd_train_jobs[k_c],
+                            width=1,
+                            inputs_digest=cmd_in_digests[k_c],
+                        )
+                    )
+            if need_m42_stage:
+                for k_m, fn_m in m42_jobs.items():
+                    stage2b_items.append(
+                        MixedJob(
+                            stage="kitchen_train",
+                            key=k_m,
+                            action=fn_m,
+                            width=1,
+                            inputs_digest=m42_in_digests[k_m],
+                        )
+                    )
+            if need_post_stage:
+                post_deps = (("kitchen_train", f"cand_{primary_cand}"),) if need_m42_stage else ()
+                for k_p, fn_p in post_jobs.items():
+                    stage2b_items.append(
+                        MixedJob(
+                            stage="kitchen_post_train",
+                            key=k_p,
+                            action=fn_p,
+                            width=1,
+                            inputs_digest=post_in_digests[k_p],
+                            deps=post_deps,
+                        )
+                    )
+            if stage2b_items:
+                queue.run_mixed(stage2b_items)
+            if need_post_stage and sync.primary and hasattr(sync, "send_many"):
+                rc_diags = [p for p in (r_rc.out / "qfixed.json", r_rc.out / "diag_parity.json") if p.is_file()]
+                if rc_diags:
+                    sync.send_many(rc_diags)
+            if sync.primary:
+                with queue.rank_lease.fence() if queue.rank_lease else contextlib.nullcontext():
+                    if need_cmd_stage:
+                        cleanup_features(r_rc, "cmd", 42)
+                    if need_m42_stage or need_post_stage:
+                        cleanup_features(r_rc, "motion", 42)
+        stage2_fast_handled = True
+
+    if (not stage2_fast_handled) and args.train_only:
         if args.include_offline_calib_ablation:
             queue.run(
                 "spindle_offline",
@@ -2551,7 +2918,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
                     for robot, group in groups.items()
                 },
             )
-    else:
+    elif not stage2_fast_handled:
         queue.run(
             "spindle",
             {robot: (lambda run, cmd=calibration(group): run(cmd)) for robot, group in groups.items()},
@@ -2571,17 +2938,16 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
                     for robot, group in groups.items()
                 },
             )
-    if not (queue.control / "summary/main.done").exists():
+    if (not stage2_fast_handled) and (not (queue.control / "summary/main.done").exists()):
         _soft_require_space(root, 20 if args.eval_deferred else 420, primary=sync.primary, hard_floor_gib=20 if args.eval_deferred else 50)
-    mg_recipes = {t: r for t, r in recipes.items() if not r.rc}
-    if args.train_only:
+    if (not stage2_fast_handled) and args.train_only:
         queue.run(
             "benchmark_train",
             {t: partial(benchmark_train, r, portfolio, args.rc_include_csdw, args.track_c, sync) for t, r in mg_recipes.items()},
             after=prune,
             inputs_digest={t: (lambda r_mg=r: _mg12_train_inputs_digest(root, r_mg, portfolio)) for t, r in mg_recipes.items()},
         )
-    else:
+    elif not stage2_fast_handled:
         queue.run(
             "benchmark",
             {
@@ -2603,7 +2969,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
                 for t, r in mg_recipes.items()
             },
         )
-    if rc in tasks:
+    if (not stage2_fast_handled) and rc in tasks:
         r_rc = recipes[rc]
         eval_width = min(len(queue.ids), 8)
         eval_gpus = ",".join(str(i) for i in range(eval_width))
@@ -3039,15 +3405,15 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
             )
     if args.train_only:
         csdw_jobs = [j for j in jobs if j[1] == "csdw"]
-        for width in (4, 2):
-            work_csdw = {
-                f"{task}_{kind}_{seed}": partial(train_slow, recipes[task], kind, seed, sync)
-                for task, kind, seed in csdw_jobs
-                if recipes[task].width == width
-                and not (
-                    recipes[task].ckpt(kind, seed).with_suffix(".archived.json").is_file()
+        if fast_schedule:
+            wave2_items = []
+            for task, kind, seed in csdw_jobs:
+                r_job = recipes[task]
+                w_eff = rc_job_widths.get(kind, r_job.width) if r_job.rc else r_job.width
+                if (
+                    r_job.ckpt(kind, seed).with_suffix(".archived.json").is_file()
                     and consumers_finished(
-                        recipes[task],
+                        r_job,
                         queue,
                         args.track_c,
                         kind,
@@ -3059,26 +3425,72 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
                         portfolio=portfolio,
                         eval_non_primary_pool=args.eval_non_primary_pool,
                     )
+                ):
+                    continue
+                r_eff = dataclasses.replace(r_job, width=w_eff)
+                wave2_items.append(
+                    (
+                        -w_eff,
+                        -r_eff.steps,
+                        MixedJob(
+                            stage=f"slow_csdw_{w_eff}",
+                            key=f"{task}_{kind}_{seed}",
+                            action=partial(train_slow, r_eff, kind, seed, sync),
+                            width=w_eff,
+                            after=(lambda _: sync.request_sweep(queue, prune)) if sync.primary else None,
+                        ),
+                    )
                 )
-            }
-            if work_csdw:
-                slots = min(args.gpus // width, len(work_csdw))
-                incomplete = sum(not (queue.control / f"slow_csdw_{width}" / (key + ".done")).exists() for key in work_csdw)
-                if incomplete:
-                    reserve = min(incomplete, slots) * 60 + min(incomplete, args.gpus // 8) * 60 + 128
-                    _soft_require_space(root, reserve, primary=sync.primary, hard_floor_gib=30)
-                queue.run(
-                    f"slow_csdw_{width}",
-                    work_csdw,
-                    width,
-                    after=(lambda _: sync.request_sweep(queue, prune)) if sync.primary else None,
-                )
+            if wave2_items:
+                wave2_items.sort(key=lambda tup: (tup[0], tup[1]))
+                queue.run_mixed([tup[2] for tup in wave2_items])
+        else:
+            for width in (8, 4, 2):
+                work_csdw = {}
+                for task, kind, seed in csdw_jobs:
+                    r_job = recipes[task]
+                    w_eff = rc_job_widths.get(kind, r_job.width) if r_job.rc else r_job.width
+                    if w_eff != width:
+                        continue
+                    if (
+                        r_job.ckpt(kind, seed).with_suffix(".archived.json").is_file()
+                        and consumers_finished(
+                            r_job,
+                            queue,
+                            args.track_c,
+                            kind,
+                            seed,
+                            args.rc_include_csdw,
+                            data=data,
+                            recipes=recipes,
+                            include_offline_calib=bool(getattr(args, "include_offline_calib_ablation", False)),
+                            portfolio=portfolio,
+                            eval_non_primary_pool=args.eval_non_primary_pool,
+                        )
+                    ):
+                        continue
+                    r_eff = dataclasses.replace(r_job, width=w_eff)
+                    work_csdw[f"{task}_{kind}_{seed}"] = partial(train_slow, r_eff, kind, seed, sync)
+                if work_csdw:
+                    slots = min(args.gpus // width, len(work_csdw))
+                    incomplete = sum(not (queue.control / f"slow_csdw_{width}" / (key + ".done")).exists() for key in work_csdw)
+                    if incomplete:
+                        reserve = min(incomplete, slots) * 60 + min(incomplete, args.gpus // 8) * 60 + 128
+                        _soft_require_space(root, reserve, primary=sync.primary, hard_floor_gib=30)
+                    queue.run(
+                        f"slow_csdw_{width}",
+                        work_csdw,
+                        width,
+                        after=(lambda _: sync.request_sweep(queue, prune)) if sync.primary else None,
+                    )
         if sync.primary:
             manifest_p = root / "train_only_manifest.json"
             tr_doc = {
                 "mode": "train_only",
                 "phase": "full_portfolio_train",
                 "wave_order": "core_stage1_then_stage2_then_csdw",
+                "fast_schedule": bool(fast_schedule),
+                "rc_slow_width": int(recipes[rc].width) if rc in recipes else None,
                 "pilot_trained": False,
                 "spindle_offline_trained": bool(args.include_offline_calib_ablation),
                 "zero_ctx_trained": bool(rc in tasks),
@@ -3712,7 +4124,12 @@ def main(argv=None):
             print(f"Smoke on GPU 1, tasks {list(recipes)}, two updates with resume, smoke pool only")
         else:
             plan_cands = list(parse_candidates_spec(args.candidates, args.champion))
-            print(f"GPUs {args.gpus}, MG12 width 2, kitchen width {rc.width}, kitchen steps {rc.steps}, "
+            plan_rc_w = (
+                8
+                if (args.train_only and (not args.mg_only) and _fast_schedule_env_enabled() and args.gpus in (8, 16, 32))
+                else rc.width
+            )
+            print(f"GPUs {args.gpus}, MG12 width 2, kitchen width {plan_rc_w}, kitchen steps {rc.steps}, "
                   f"candidates {plan_cands}")
         return
     rank, queue = init_context(args, root, data)
@@ -3780,12 +4197,23 @@ def main(argv=None):
             write_json(contract_path, contract)
             queue.run_uuid = uuid.uuid4().hex
             cur_job = _current_job_id()
+            launch_fast = bool(
+                args.train_only
+                and (not args.smoke)
+                and (not args.eval_deferred)
+                and (not args.mg_only)
+                and _fast_schedule_env_enabled()
+                and args.gpus in (8, 16, 32)
+                and len(queue.ids) >= 8
+                and (len(queue.ids) % 8 == 0)
+            )
             write_json(
                 control / "launch.json",
                 dict(
                     run_uuid=queue.run_uuid,
                     contract_sha=queue.contract_sha,
                     launch_mode=cur_launch_mode,
+                    fast_schedule=launch_fast,
                     selected_candidate=args.candidates,
                     include_offline_calib=bool(args.include_offline_calib_ablation),
                     eval_non_primary_pool=str(args.eval_non_primary_pool),

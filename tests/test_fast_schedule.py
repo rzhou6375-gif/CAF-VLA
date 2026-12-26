@@ -1,0 +1,543 @@
+from __future__ import annotations
+
+import dataclasses
+import json
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from scripts import cluster, run_pipeline as pipeline
+from scripts.cluster import MixedJob, Queue, read_json, write_json
+
+
+def _make_queue(tmp_path, ids, *, run_uuid="gen1", contract_sha="csha1"):
+    q = Queue(tmp_path, list(ids), {})
+    q.run_uuid = run_uuid
+    q.contract_sha = contract_sha
+    return q
+
+
+def _touch_out(root, rel, data=b"ok"):
+    p = root / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(data)
+    return p
+
+
+def test_recipe_slow_widths_preserve_gbs64(tmp_path):
+    for w, exp_bs, exp_ga in ((2, "16", "2"), (4, "16", "1"), (8, "8", "1")):
+        r = pipeline.Recipe(tmp_path, tmp_path / "raw", "rc24", 75000, "12d", w, "PandaOmron")
+        cmd = r.slow("motion", 42)
+        args = list(cmd.args)
+        assert cmd.ranks == w
+        assert args[args.index("--per_device_batch_size") + 1] == exp_bs
+        assert args[args.index("--grad_accum") + 1] == exp_ga
+    r_bad = pipeline.Recipe(tmp_path, tmp_path / "raw", "rc24", 75000, "12d", 6, "PandaOmron")
+    with pytest.raises(ValueError, match="Unsupported Stage-1 width"):
+        r_bad.slow("motion", 42)
+    r_sm = pipeline.Recipe(tmp_path, tmp_path / "raw", "CloseDrawer", 2, "12d", 1, "PandaOmron", smoke=True)
+    cmd_sm = r_sm.slow("motion", 42)
+    assert cmd_sm.args[cmd_sm.args.index("--per_device_batch_size") + 1] == "1"
+    assert cmd_sm.args[cmd_sm.args.index("--grad_accum") + 1] == "1"
+
+
+def test_resolve_train_only_schedule_topologies_and_fallbacks(tmp_path, monkeypatch):
+    monkeypatch.delenv("CAF_FAST_SCHEDULE", raising=False)
+
+    def _mk(gpus, local_gpus, *, train_only=True, smoke=False, eval_deferred=False, mg_only=False, root_dir=None):
+        rd = root_dir or tmp_path / f"r_{gpus}_{local_gpus}"
+        rd.mkdir(parents=True, exist_ok=True)
+        args = SimpleNamespace(
+            train_only=train_only,
+            smoke=smoke,
+            eval_deferred=eval_deferred,
+            mg_only=mg_only,
+            gpus=gpus,
+        )
+        rc_w = 4 if gpus in (8, 16, 32) else 2
+        recs = {
+            "Stack_D1": pipeline.Recipe(rd, rd / "raw", "Stack_D1", 6000, "7d", 2, "Panda"),
+            "rc24": pipeline.Recipe(rd, rd / "raw", "rc24", 75000, "12d", rc_w, "PandaOmron"),
+        }
+        return pipeline._resolve_train_only_schedule(args, rd, recs, local_gpus), recs
+
+    for gpus, loc in ((8, 8), (16, 8), (16, 16), (32, 8)):
+        (fast, widths), recs = _mk(gpus, loc)
+        assert fast is True
+        assert recs["rc24"].width == 8
+        assert widths == {"motion": 8, "cmd": 8, "csdw": 8}
+
+    (fast, widths), recs = _mk(4, 2)
+    assert fast is False
+    assert recs["rc24"].width == 2
+
+    (fast, widths), recs = _mk(16, 8, train_only=False)
+    assert fast is False
+    assert recs["rc24"].width == 4
+
+    (fast, widths), recs = _mk(16, 8, eval_deferred=True)
+    assert fast is False
+    assert recs["rc24"].width == 4
+
+    monkeypatch.setenv("CAF_FAST_SCHEDULE", "0")
+    (fast, widths), recs = _mk(16, 8)
+    assert fast is False
+    assert recs["rc24"].width == 4
+
+    rd_res8 = tmp_path / "resume_w8"
+    rm_p = rd_res8 / "slow" / "rc24" / "cmd_42" / "resume_state" / "resume_meta.json"
+    write_json(rm_p, {"world_size": 8})
+    (fast, widths), recs = _mk(8, 8, root_dir=rd_res8)
+    assert fast is False
+    assert recs["rc24"].width == 8
+    assert widths["cmd"] == 8
+
+    monkeypatch.delenv("CAF_FAST_SCHEDULE", raising=False)
+    rd_res4 = tmp_path / "resume_w4"
+    rm_p4 = rd_res4 / "slow" / "rc24" / "motion_42" / "resume_state" / "resume_meta.json"
+    write_json(rm_p4, {"world_size": 4})
+    (fast, widths), recs = _mk(16, 8, root_dir=rd_res4)
+    assert fast is True
+    assert recs["rc24"].width == 4
+    assert widths == {"motion": 4, "cmd": 4, "csdw": 4}
+
+    rd_done4 = tmp_path / "done_w4"
+    write_json(rd_done4 / "cluster_queue" / "slow_4" / "rc24_motion_42.done", {"outputs": {}})
+    (fast, widths), recs = _mk(16, 8, root_dir=rd_done4)
+    assert fast is True
+    assert recs["rc24"].width == 4
+
+
+def test_run_mixed_two_node_wave2_no_idle_and_overlap(tmp_path, monkeypatch):
+    monkeypatch.setattr(cluster, "slot_env", lambda ids, slot, base=None: {"CUDA_VISIBLE_DEVICES": ",".join(ids), "SLOT": str(slot)})
+    q0 = _make_queue(tmp_path, [str(i) for i in range(8)])
+    q1 = _make_queue(tmp_path, [str(i) for i in range(8)])
+
+    rc_started = threading.Event()
+    mg_started_during_rc = threading.Event()
+    rc_release = threading.Event()
+    running_counts = {"mg_during_rc": 0}
+    lock = threading.Lock()
+
+    def _mk_items(q_root):
+        items = []
+
+        def _rc_action(run):
+            rc_started.set()
+            assert mg_started_during_rc.wait(timeout=5.0)
+            rc_release.wait(timeout=5.0)
+            return [_touch_out(q_root, "slow/rc24/csdw_42/final.pt")]
+
+        items.append(MixedJob(stage="slow_csdw_8", key="rc24_csdw_42", action=_rc_action, width=8))
+        for i in range(4):
+            def _mg_action(run, idx=i):
+                if rc_started.is_set():
+                    with lock:
+                        running_counts["mg_during_rc"] += 1
+                    mg_started_during_rc.set()
+                time.sleep(0.05)
+                return [_touch_out(q_root, f"slow/mg_{idx}/csdw_42/final.pt")]
+
+            items.append(MixedJob(stage="slow_csdw_2", key=f"mg_{i}_csdw_42", action=_mg_action, width=2))
+        return items
+
+    errs = []
+
+    def _run_node(q):
+        try:
+            q.run_mixed(_mk_items(tmp_path))
+        except BaseException as exc:
+            errs.append(exc)
+
+    t0 = threading.Thread(target=_run_node, args=(q0,))
+    t1 = threading.Thread(target=_run_node, args=(q1,))
+    t0.start()
+    assert rc_started.wait(timeout=5.0)
+    t1.start()
+    assert mg_started_during_rc.wait(timeout=5.0)
+    rc_release.set()
+    t0.join(timeout=10.0)
+    t1.join(timeout=10.0)
+    assert not errs
+    assert running_counts["mg_during_rc"] >= 1
+    assert (tmp_path / "cluster_queue" / "slow_csdw_8" / "rc24_csdw_42.done").is_file()
+    for i in range(4):
+        assert (tmp_path / "cluster_queue" / "slow_csdw_2" / f"mg_{i}_csdw_42.done").is_file()
+
+
+def test_run_mixed_deps_lazy_digest_and_per_item_after(tmp_path, monkeypatch):
+    monkeypatch.setattr(cluster, "slot_env", lambda ids, slot, base=None: {"CUDA_VISIBLE_DEVICES": ",".join(ids), "SLOT": str(slot)})
+    q = _make_queue(tmp_path, ["0", "1", "2", "3"])
+    cand_pt = tmp_path / "results" / "rc24" / "cand" / "Dynamic" / "fast_final.pt"
+    after_calls = []
+    digest_calls = []
+
+    def _cand_action(run):
+        time.sleep(0.05)
+        return [_touch_out(tmp_path, "results/rc24/cand/Dynamic/fast_final.pt", b"new_weights")]
+
+    def _post_digest():
+        digest_calls.append(cand_pt.is_file())
+        assert cand_pt.is_file()
+        return cand_pt.read_bytes().decode()
+
+    def _post_action(run):
+        assert cand_pt.is_file()
+        return [_touch_out(tmp_path, "results/rc24/motion_rpred/fast_final.pt", b"post")]
+
+    def _mg_action(run):
+        return [_touch_out(tmp_path, "results/Stack_D1/done.json", b"{}")]
+
+    items = [
+        MixedJob(stage="kitchen_train", key="cand_Dynamic", action=_cand_action, width=1),
+        MixedJob(
+            stage="kitchen_post_train",
+            key="motion_rpred",
+            action=_post_action,
+            width=1,
+            inputs_digest=_post_digest,
+            deps=(("kitchen_train", "cand_Dynamic"),),
+        ),
+        MixedJob(
+            stage="benchmark_train",
+            key="Stack_D1",
+            action=_mg_action,
+            width=1,
+            after=lambda k: after_calls.append(k),
+        ),
+    ]
+    q.run_mixed(items)
+    assert digest_calls and all(digest_calls)
+    assert after_calls == ["Stack_D1"]
+    assert (tmp_path / "cluster_queue" / "kitchen_post_train" / "motion_rpred.done").is_file()
+
+    q2 = _make_queue(tmp_path, ["0", "1", "2", "3"], run_uuid="gen2")
+    ext_ran = []
+
+    def _ext_post(run):
+        ext_ran.append(True)
+        return [_touch_out(tmp_path, "results/rc24/diag_qfixed.json", b"{}")]
+
+    q2.run_mixed(
+        [
+            MixedJob(
+                stage="kitchen_post_train",
+                key="diag_qfixed",
+                action=_ext_post,
+                width=1,
+                deps=(("kitchen_train", "cand_Dynamic"),),
+            )
+        ]
+    )
+    assert ext_ran == [True]
+
+
+def test_run_mixed_cycle_and_error_teardown(tmp_path, monkeypatch):
+    monkeypatch.setattr(cluster, "slot_env", lambda ids, slot, base=None: {"CUDA_VISIBLE_DEVICES": ",".join(ids), "SLOT": str(slot)})
+    q = _make_queue(tmp_path, ["0", "1"])
+    with pytest.raises(ValueError, match="Cycle detected"):
+        q.run_mixed(
+            [
+                MixedJob(stage="s", key="a", action=lambda r: [], deps=(("s", "b"),)),
+                MixedJob(stage="s", key="b", action=lambda r: [], deps=(("s", "a"),)),
+            ]
+        )
+
+    peer_started = threading.Event()
+    joined_flag = threading.Event()
+
+    def _fail(run):
+        assert peer_started.wait(timeout=5.0)
+        raise RuntimeError("boom")
+
+    def _slow_peer(run):
+        peer_started.set()
+        time.sleep(0.15)
+        joined_flag.set()
+        return [_touch_out(tmp_path, "peer.txt")]
+
+    with pytest.raises(RuntimeError, match="boom"):
+        q.run_mixed(
+            [
+                MixedJob(stage="s", key="fail", action=_fail, width=1),
+                MixedJob(stage="s", key="peer", action=_slow_peer, width=1),
+            ]
+        )
+    assert joined_flag.is_set()
+    assert q.stop.is_set()
+
+
+def test_run_mixed_single_node_mixed_width_overlap(tmp_path, monkeypatch):
+    monkeypatch.setattr(cluster, "slot_env", lambda ids, slot, base=None: {"CUDA_VISIBLE_DEVICES": ",".join(ids), "SLOT": str(slot)})
+    q = _make_queue(tmp_path, [str(i) for i in range(8)])
+    wide_active = threading.Event()
+    narrow_overlap = threading.Event()
+    wide_release = threading.Event()
+
+    def _wide(run):
+        wide_active.set()
+        assert narrow_overlap.wait(timeout=5.0)
+        wide_release.wait(timeout=5.0)
+        return [_touch_out(tmp_path, "wide.pt")]
+
+    def _narrow(run, idx):
+        if wide_active.wait(timeout=1.0):
+            narrow_overlap.set()
+        time.sleep(0.05)
+        return [_touch_out(tmp_path, f"narrow_{idx}.pt")]
+
+    items = [
+        MixedJob(stage="slow_4", key="rc24_csdw_42", action=_wide, width=4),
+        MixedJob(stage="slow_2", key="mg_0_csdw_42", action=lambda r: _narrow(r, 0), width=2),
+        MixedJob(stage="slow_2", key="mg_1_csdw_42", action=lambda r: _narrow(r, 1), width=2),
+    ]
+    t = threading.Thread(target=lambda: q.run_mixed(items))
+    t.start()
+    assert narrow_overlap.wait(timeout=5.0)
+    wide_release.set()
+    t.join(timeout=10.0)
+    assert (tmp_path / "cluster_queue" / "slow_4" / "rc24_csdw_42.done").is_file()
+    assert (tmp_path / "cluster_queue" / "slow_2" / "mg_0_csdw_42.done").is_file()
+    assert (tmp_path / "cluster_queue" / "slow_2" / "mg_1_csdw_42.done").is_file()
+
+
+def _seed_fake_packs(root, recipes):
+    from caf_vla.robocasa_adapter import tasks_for_mode
+
+    for t, r in recipes.items():
+        r.pack.mkdir(parents=True, exist_ok=True)
+        for fn in ("rgb.npy", "episode_offsets.npy", "fit_256.hdf5", "holdout_256.hdf5", "csdw_weights_gamma0p37.npz"):
+            (r.pack / fn).write_bytes(b"stub")
+        tasks = list(tasks_for_mode(t)) if r.rc else [t]
+        n_views = 3 if r.rc else 2
+        act_dim = int(r.mode[:-1])
+        write_json(
+            r.pack / "manifest.json",
+            {
+                "trajectory_sha256": "a" * 64,
+                "action_dim": act_dim,
+                "num_views": n_views,
+                "tasks": tasks,
+                "robot_names": [r.robot],
+                "num_valid_transitions_by_task": {tn: 16000 for tn in tasks},
+                "hardware_egl_verified": True,
+            },
+        )
+        b1_diag = {r.robot: {"b1_arm_active_only": True, "norm_arm_active_only": True}} if act_dim == 12 else {}
+        write_json(r.pack / "fit_stats_singletask.json", {"schema_version": 63, "b1_diagnostics": b1_diag})
+
+
+def _make_fake_run_attempt(root):
+    def _fake_attempt(cmd, env, log, stop, lease):
+        args = list(cmd.args)
+        mod = cmd.module
+        if mod == "scripts.init_action_head":
+            out = Path(args[args.index("--out_pt") + 1])
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(b"init_head")
+        elif mod == "caf_vla.train_stage1_slow":
+            out_dir = Path(args[args.index("--output_dir") + 1])
+            steps = int(args[args.index("--max_steps_override") + 1])
+            seed = int(args[args.index("--seed") + 1])
+            target_type = args[args.index("--target_type") + 1]
+            use_csdw = "--use_csdw_weights" in args
+            ckpt = out_dir / "checkpoints" / f"steps_{steps}_pytorch_model.pt"
+            ckpt.parent.mkdir(parents=True, exist_ok=True)
+            ckpt.write_bytes(f"slow:{out_dir.name}:{steps}".encode())
+            write_json(
+                out_dir / "TRAINING_COMPLETE.json",
+                {
+                    "successful_steps": steps,
+                    "max_steps": steps,
+                    "seed": seed,
+                    "target_type": target_type,
+                    "allow_tf32": False,
+                    "use_csdw_weights": use_csdw,
+                    "smoke_run": False,
+                    "final_ckpt_sha256": cluster.sha256_file(ckpt),
+                },
+            )
+        elif mod == "caf_vla.spindle":
+            out_dir = Path(args[args.index("--output_dir") + 1])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            for rob in ("Panda", "PandaOmron"):
+                (out_dir / f"{rob}.pt").write_bytes(b"spindle")
+        elif mod == "caf_vla.cache_builder":
+            out_h5 = Path(args[args.index("--out_h5") + 1])
+            out_h5.parent.mkdir(parents=True, exist_ok=True)
+            out_h5.write_bytes(b"cache")
+            if out_h5.suffix == ".npy":
+                out_h5.with_suffix(".json").write_text("{}", encoding="utf-8")
+            else:
+                out_h5.with_suffix(".c1.json").write_text("{}", encoding="utf-8")
+        elif mod == "caf_vla.train_stage2_fast":
+            out_dir = Path(args[args.index("--output_dir") + 1])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "STAGE2_COMPLETE.json").write_text("{}", encoding="utf-8")
+            (out_dir / "fast_final.pt").write_bytes(b"fast")
+            if "--save_peak10_milestones" in args:
+                for j in range(9):
+                    (out_dir / f"fast_peak_{j}.pt").write_bytes(b"pk")
+            if "--save_swa_soup" in args:
+                (out_dir / "fast_soup.pt").write_bytes(b"soup")
+        elif mod == "caf_vla.a2c2_adapter":
+            out_dir = Path(args[args.index("--output_dir") + 1])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "final.pt").write_bytes(b"a2c2")
+            if "--save_peak10_milestones" in args:
+                for j in range(9):
+                    (out_dir / f"peak_{j}.pt").write_bytes(b"pk")
+        elif mod in ("scripts.fit_qfixed", "scripts.diag_parity"):
+            out_j = Path(args[args.index("--out_json") + 1])
+            out_j.parent.mkdir(parents=True, exist_ok=True)
+            out_j.write_text("{}", encoding="utf-8")
+        else:
+            raise AssertionError(f"Unexpected module {mod}")
+
+    return _fake_attempt
+
+
+@pytest.mark.parametrize("fast_env,exp_fast,exp_rc_w", [("1", True, 8), ("0", False, 4)])
+def test_run_experiment_train_only_fast_schedule_and_fallback(tmp_path, monkeypatch, fast_env, exp_fast, exp_rc_w):
+    monkeypatch.setenv("CAF_FAST_SCHEDULE", fast_env)
+    monkeypatch.setattr(pipeline, "require_space", lambda *a, **k: None)
+    monkeypatch.setattr(cluster, "slot_env", lambda ids, slot, base=None: {"CUDA_VISIBLE_DEVICES": ",".join(ids), "SLOT": str(slot)})
+    monkeypatch.setattr(cluster, "_run_attempt", _make_fake_run_attempt(tmp_path))
+
+    root = tmp_path / f"run_{fast_env}"
+    raw = tmp_path / "raw"
+    recipes = {
+        "Stack_D1": pipeline.Recipe(root, raw, "Stack_D1", 6000, "7d", 2, "Panda"),
+        "rc24": pipeline.Recipe(root, raw, "rc24", 75000, "12d", 4, "PandaOmron", fast_steps=120000),
+    }
+    _seed_fake_packs(root, recipes)
+    q = _make_queue(root, [str(i) for i in range(8)])
+    sync = cluster.HuggingFaceResultsSync(root, f"t_{fast_env}", enabled=False, primary=True)
+    args = SimpleNamespace(
+        rc_mode="rc24",
+        rc_action_mode="12d",
+        rc_include_csdw=True,
+        train_only=True,
+        eval_deferred=False,
+        smoke=False,
+        mg_only=False,
+        track_c=False,
+        gpus=16,
+        candidates="Dynamic,Base",
+        champion=None,
+        include_offline_calib_ablation=True,
+        eval_non_primary_pool="dev50",
+        prune_archived_slow=False,
+        offline_assets=True,
+    )
+    mixed_calls = []
+    orig_mixed = q.run_mixed
+
+    def _spy_mixed(items):
+        mixed_calls.append([(it.stage, it.key, it.width) for it in items])
+        return orig_mixed(items)
+
+    monkeypatch.setattr(q, "run_mixed", _spy_mixed)
+    pipeline.run_experiment(args, recipes, q, sync, tmp_path)
+
+    man = read_json(root / "train_only_manifest.json")
+    assert man["fast_schedule"] is exp_fast
+    assert man["rc_slow_width"] == exp_rc_w
+    assert (root / "cluster_queue" / f"slow_{exp_rc_w}" / "rc24_motion_42.done").is_file()
+    assert (root / "cluster_queue" / f"slow_{exp_rc_w}" / "rc24_cmd_42.done").is_file()
+    assert (root / "cluster_queue" / f"slow_csdw_{exp_rc_w}" / "rc24_csdw_42.done").is_file()
+    assert (root / "cluster_queue" / "slow_2" / "Stack_D1_motion_42.done").is_file()
+    assert (root / "cluster_queue" / "slow_csdw_2" / "Stack_D1_csdw_42.done").is_file()
+    assert (root / "cluster_queue" / "benchmark_train" / "Stack_D1.done").is_file()
+    assert (root / "cluster_queue" / "kitchen_train" / "cand_Dynamic.done").is_file()
+    assert (root / "cluster_queue" / "kitchen_post_train" / "motion_rpred.done").is_file()
+    assert not (root / "features" / "rc24" / "motion_42" / "anchor.h5").exists()
+    assert not (root / "features" / "rc24" / "motion_42" / "wrist.npy").exists()
+    assert not (root / "features" / "rc24" / "cmd_42" / "anchor.h5").exists()
+    assert not (root / "features" / "rc24" / "cmd_42" / "wrist.npy").exists()
+    if exp_fast:
+        assert len(mixed_calls) == 4
+        assert ("slow_8", "rc24_motion_42", 8) in mixed_calls[0]
+        assert ("slow_2", "Stack_D1_motion_42", 2) in mixed_calls[0]
+        assert ("kitchen_caches", "motion_42", 1) in mixed_calls[1]
+        assert ("benchmark_train", "Stack_D1", 1) in mixed_calls[1]
+        assert ("kitchen_train", "a2c2", 1) in mixed_calls[2]
+        assert ("kitchen_post_train", "motion_rpred", 1) in mixed_calls[2]
+        assert ("slow_csdw_8", "rc24_csdw_42", 8) in mixed_calls[3]
+        assert ("slow_csdw_2", "Stack_D1_csdw_42", 2) in mixed_calls[3]
+    else:
+        assert mixed_calls == []
+
+
+def test_snapshot_concurrent_request_sweep_and_backoff_and_launch_adoption(tmp_path, monkeypatch):
+    monkeypatch.setattr(cluster, "slot_env", lambda ids, slot, base=None: {"CUDA_VISIBLE_DEVICES": ",".join(ids), "SLOT": str(slot)})
+    root = tmp_path / "sweep_race"
+    q = _make_queue(root, [str(i) for i in range(8)])
+    sync = cluster.HuggingFaceResultsSync(root, "race", enabled=False, primary=True)
+
+    items = [
+        MixedJob(
+            stage="slow_2",
+            key=f"job_{i}",
+            action=(lambda _run, idx=i: [_touch_out(root, f"out_{idx}.pt")]),
+            width=1,
+            after=(lambda _k: sync.request_sweep(q, lambda: None)),
+        )
+        for i in range(16)
+    ]
+    q.run_mixed(items)
+    sync.wait_for_sweep()
+    assert sync.fatal is None
+
+    rd_l = tmp_path / "launch_adopt"
+    write_json(rd_l / "cluster_queue" / "launch.json", {"fast_schedule": True})
+    monkeypatch.setenv("CAF_FAST_SCHEDULE", "0")
+    args = SimpleNamespace(train_only=True, smoke=False, eval_deferred=False, mg_only=False, gpus=16)
+    recs = {
+        "Stack_D1": pipeline.Recipe(rd_l, rd_l / "raw", "Stack_D1", 6000, "7d", 2, "Panda"),
+        "rc24": pipeline.Recipe(rd_l, rd_l / "raw", "rc24", 75000, "12d", 4, "PandaOmron"),
+    }
+    fast, widths = pipeline._resolve_train_only_schedule(args, rd_l, recs, 8)
+    assert fast is True and widths == {"motion": 8, "cmd": 8, "csdw": 8}
+
+    rd_mix = tmp_path / "mixed_done"
+    write_json(rd_mix / "cluster_queue" / "slow_4" / "rc24_motion_42.done", {"outputs": {}})
+    write_json(rd_mix / "slow" / "rc24" / "cmd_42" / "resume_state" / "resume_meta.json", {"world_size": 8})
+    monkeypatch.delenv("CAF_FAST_SCHEDULE", raising=False)
+    recs_m = {
+        "Stack_D1": pipeline.Recipe(rd_mix, rd_mix / "raw", "Stack_D1", 6000, "7d", 2, "Panda"),
+        "rc24": pipeline.Recipe(rd_mix, rd_mix / "raw", "rc24", 75000, "12d", 4, "PandaOmron"),
+    }
+    fast_m, widths_m = pipeline._resolve_train_only_schedule(args, rd_mix, recs_m, 8)
+    assert fast_m is True
+    assert widths_m["motion"] == 4
+    assert widths_m["cmd"] == 8
+    assert widths_m["csdw"] == 8
+
+    with pytest.raises(ValueError, match="incompatible with local_gpus"):
+        pipeline._resolve_train_only_schedule(args, rd_mix, dict(recs_m), 4)
+
+    root_b = tmp_path / "backoff"
+    qb = _make_queue(root_b, ["0", "1"])
+    claim_calls = {"n": 0}
+    orig_claim = cluster.claim
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _flaky_claim(path, **kw):
+        claim_calls["n"] += 1
+        if claim_calls["n"] == 1:
+            yield False
+            return
+        with orig_claim(path, **kw) as acq:
+            yield acq
+
+    monkeypatch.setattr(cluster, "claim", _flaky_claim)
+    qb.run_mixed([MixedJob(stage="s", key="k", action=lambda r: [_touch_out(root_b, "ok.pt")], width=1)])
+    assert claim_calls["n"] == 2
+
+

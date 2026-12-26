@@ -819,7 +819,7 @@ class HuggingFaceResultsSync:
             raise RuntimeError("Set HF_TOKEN for private results delivery")
         self.lock = threading.RLock()
         self.metadata_lock = threading.Lock()
-        self.snapshot_lock = threading.Lock()
+        self.snapshot_lock = threading.RLock()
         self.delivery = None
         self.refresh = threading.Event()
         self.fatal = None
@@ -1083,19 +1083,20 @@ class HuggingFaceResultsSync:
     def snapshot(self, final=False):
         if not self.primary:
             return []
-        counts = collections.Counter(p.parent.name for p in self.control.glob("*/*.done"))
-        state = self.root / "pipeline_state.json"
-        status = self.root / "STATUS.md"
-        with self.metadata_lock:
-            pending = sum(1 for _ in self.pending_dir.glob("*.json")) if self.enabled else 0
-        write_json(state, dict(time=time.time(), completed=dict(counts), allow_tf32=False, pending=pending))
-        rows = [f"# {self.tag}", "", f"Pending transfers {pending}", "", "| Stage | Complete |", "| --- | --- |"]
-        rows.extend(f"| {k} | {v} |" for k, v in sorted(counts.items()))
-        snapshot, *logs = self._logs(final)
-        rows.extend(("", "## Recent logs", ""))
-        rows.extend("    " + line for line in snapshot.read_text(encoding="utf-8").splitlines())
-        write_text(status, "\n".join(rows) + "\n")
-        return [state, status, snapshot, *logs]
+        with self.snapshot_lock:
+            counts = collections.Counter(p.parent.name for p in self.control.glob("*/*.done"))
+            state = self.root / "pipeline_state.json"
+            status = self.root / "STATUS.md"
+            with self.metadata_lock:
+                pending = sum(1 for _ in self.pending_dir.glob("*.json")) if self.enabled else 0
+            write_json(state, dict(time=time.time(), completed=dict(counts), allow_tf32=False, pending=pending))
+            rows = [f"# {self.tag}", "", f"Pending transfers {pending}", "", "| Stage | Complete |", "| --- | --- |"]
+            rows.extend(f"| {k} | {v} |" for k, v in sorted(counts.items()))
+            snapshot, *logs = self._logs(final)
+            rows.extend(("", "## Recent logs", ""))
+            rows.extend("    " + line for line in snapshot.read_text(encoding="utf-8").splitlines())
+            write_text(status, "\n".join(rows) + "\n")
+            return [state, status, snapshot, *logs]
 
     def sweep(self, final=False):
         if not self.primary:
@@ -1122,8 +1123,8 @@ class HuggingFaceResultsSync:
                     self.fatal = exc
                 queue.cancel()
 
-        paths = self.snapshot()
         with self.snapshot_lock:
+            paths = self.snapshot()
             self.latest = paths
             self.refresh.set()
             if self.delivery is None:
@@ -1178,6 +1179,8 @@ class HuggingFaceResultsSync:
                 "kitchen_cmd_train",
                 "kitchen_motion_42_train",
                 "kitchen_motion_43_44_train",
+                "slow_8",
+                "slow_csdw_8",
                 "slow_csdw_4",
                 "slow_csdw_2",
             )
@@ -1841,6 +1844,19 @@ def _run_attempt(cmd, env, log, stop, lease):
                 shutil.rmtree(folder, ignore_errors=True)
 
 
+@dataclass(frozen=True)
+class MixedJob:
+    stage: str
+    key: str
+    action: object
+    width: int = 1
+    outputs: object = None
+    after: object = None
+    refresh: bool = False
+    inputs_digest: object = None
+    deps: tuple[tuple[str, str], ...] = ()
+
+
 class Queue:
     def __init__(self, root, ids, env):
         self.root = root
@@ -1947,6 +1963,270 @@ class Queue:
                 future.result()
         if self.stop.is_set():
             raise InterruptedError(name)
+
+    def run_mixed(self, items):
+        items = list(items)
+        if not items:
+            return
+        n_local = len(self.ids)
+        item_map = {}
+        for it in items:
+            ident = (it.stage, it.key)
+            if ident in item_map:
+                raise ValueError(f"Duplicate mixed job {it.stage}/{it.key}")
+            if it.width < 1 or it.width > n_local or (n_local % it.width):
+                raise ValueError(f"Requested slot width {it.width} does not fit this node ({n_local} GPUs)")
+            item_map[ident] = it
+        in_deg = {ident: 0 for ident in item_map}
+        children = {ident: [] for ident in item_map}
+        for ident, it in item_map.items():
+            for dep in it.deps:
+                if dep in item_map:
+                    in_deg[ident] += 1
+                    children[dep].append(ident)
+        q_dag = collections.deque([ident for ident, deg in in_deg.items() if deg == 0])
+        visited = 0
+        while q_dag:
+            cur = q_dag.popleft()
+            visited += 1
+            for nxt in children[cur]:
+                in_deg[nxt] -= 1
+                if in_deg[nxt] == 0:
+                    q_dag.append(nxt)
+        if visited != len(item_map):
+            raise ValueError("Cycle detected in mixed job dependencies")
+        for st_name in sorted({it.stage for it in items}):
+            (self.control / st_name).mkdir(parents=True, exist_ok=True)
+        generation = self.run_uuid or uuid.uuid4().hex
+        cond = threading.Condition()
+        free_slots = list(range(n_local))
+        done_ids = set()
+        running_ids = set()
+        claim_backoff = {}
+        errors = []
+        threads = []
+        state_epoch = 0
+
+        def _digest_for(it):
+            return it.inputs_digest() if it.inputs_digest is not None else None
+
+        def _ext_dep_done(st, k):
+            done = self.control / st / f"{k}.done"
+            return done.is_file() and verify_job_outputs(done, self.contract_sha)
+
+        def _deps_ready(it):
+            with cond:
+                done_snap = set(done_ids)
+            for dep in it.deps:
+                if dep in item_map:
+                    if dep not in done_snap:
+                        return False
+                elif not _ext_dep_done(dep[0], dep[1]):
+                    return False
+            return True
+
+        def _check_completed(it):
+            done = self.control / it.stage / f"{it.key}.done"
+            if not done.is_file():
+                return False
+            digest = _digest_for(it)
+            if not verify_job_outputs(done, self.contract_sha, digest):
+                return False
+            if not it.refresh:
+                return True
+            try:
+                return read_json(done).get("run_uuid") == generation
+            except (FileNotFoundError, OSError, ValueError):
+                return False
+
+        def _lock_is_live(it):
+            lock = self.control / it.stage / f"{it.key}.lock"
+            try:
+                st = lock.stat()
+            except OSError:
+                return False
+            return (time.time() - st.st_mtime) <= 600.0
+
+        def _alloc_gpus(width):
+            if len(free_slots) < width:
+                return None
+            free_set = set(free_slots)
+            for base in range(0, n_local, width):
+                block = list(range(base, base + width))
+                if all(i in free_set for i in block):
+                    for i in block:
+                        free_slots.remove(i)
+                    return block
+            for idx in range(len(free_slots) - width + 1):
+                if free_slots[idx + width - 1] - free_slots[idx] == width - 1:
+                    block = free_slots[idx : idx + width]
+                    del free_slots[idx : idx + width]
+                    return block
+            block = free_slots[:width]
+            del free_slots[:width]
+            return block
+
+        def _run_worker(it, alloc):
+            nonlocal state_epoch
+            ident = (it.stage, it.key)
+            folder = self.control / it.stage
+            done = folder / f"{it.key}.done"
+            lock = folder / f"{it.key}.lock"
+            gpu_ids = [self.ids[i] for i in alloc]
+            slot_id = alloc[0]
+            alloc_released = False
+
+            def _release_alloc():
+                nonlocal alloc_released, state_epoch
+                with cond:
+                    if not alloc_released:
+                        free_slots.extend(alloc)
+                        free_slots.sort()
+                        running_ids.discard(ident)
+                        alloc_released = True
+                        state_epoch += 1
+                        cond.notify_all()
+
+            try:
+                with claim(lock, on_lost=self.stop.set) as acquired:
+                    if not acquired:
+                        with cond:
+                            claim_backoff[ident] = time.monotonic() + 2.0
+                        return
+                    if self.stop.is_set():
+                        return
+                    if _check_completed(it):
+                        with cond:
+                            done_ids.add(ident)
+                        return
+                    with acquired.fence():
+                        done.unlink(missing_ok=True)
+                    inputs_sha = _digest_for(it)
+                    env = slot_env(gpu_ids, slot_id, self.env)
+                    env["CAF_JOB_LEASE"] = acquired.identity()
+                    log = self.root / "logs" / it.stage / f"{it.key}.log"
+                    scope = _job_lease.set(acquired)
+                    try:
+                        result = it.action(lambda cmd: _run_attempt(cmd, env, log, self.stop, acquired))
+                    finally:
+                        _job_lease.reset(scope)
+                    if self.stop.is_set():
+                        raise InterruptedError(it.stage)
+                    paths = it.outputs(it.key) if callable(it.outputs) else (it.outputs if it.outputs is not None else result)
+                    sizes = output_sizes(self.root, paths or [])
+                    if not sizes:
+                        raise ValueError(f"No job output for {it.stage}/{it.key}")
+                    if inputs_sha is not None and _digest_for(it) != inputs_sha:
+                        raise RuntimeError(f"Inputs changed during {it.stage}/{it.key}")
+                    out_shas = output_shas(self.root, (self.root / rel for rel in sizes))
+                    record = dict(
+                        finished=time.time(),
+                        host=socket.gethostname(),
+                        slot=slot_id,
+                        contract_sha=self.contract_sha,
+                        run_uuid=generation,
+                        attempt_id=acquired.attempt_id,
+                        outputs=sizes,
+                    )
+                    if out_shas:
+                        record["output_sha256"] = out_shas
+                    if inputs_sha is not None:
+                        record["inputs_sha"] = inputs_sha
+                    write_json(done, record, lease=acquired)
+                with cond:
+                    done_ids.add(ident)
+                    claim_backoff.pop(ident, None)
+                _release_alloc()
+                if it.after is not None:
+                    it.after(it.key)
+            except BaseException as exc:
+                with cond:
+                    errors.append(exc)
+                self.cancel()
+            finally:
+                _release_alloc()
+
+        pending = list(items)
+        try:
+            while pending and not self.stop.is_set():
+                threads = [t for t in threads if t.is_alive()]
+                with cond:
+                    if errors:
+                        break
+                    ep_start = state_epoch
+                next_pending = []
+                for it in pending:
+                    ident = (it.stage, it.key)
+                    with cond:
+                        is_done = ident in done_ids
+                        is_running = ident in running_ids
+                    if is_done:
+                        continue
+                    if (not is_running) and _deps_ready(it) and _check_completed(it):
+                        with cond:
+                            done_ids.add(ident)
+                        continue
+                    next_pending.append(it)
+                pending = next_pending
+                if not pending or self.stop.is_set():
+                    break
+                launched = False
+                now_mono = time.monotonic()
+                for it in pending:
+                    if self.stop.is_set():
+                        break
+                    ident = (it.stage, it.key)
+                    with cond:
+                        if errors or ident in done_ids or ident in running_ids:
+                            continue
+                        if now_mono < claim_backoff.get(ident, 0.0):
+                            continue
+                        n_free = len(free_slots)
+                    if n_free == 0:
+                        break
+                    if not _deps_ready(it):
+                        continue
+                    if _lock_is_live(it):
+                        continue
+                    if it.width > n_free:
+                        break
+                    with cond:
+                        if errors or ident in done_ids or ident in running_ids:
+                            continue
+                        alloc = _alloc_gpus(it.width)
+                        if alloc is None:
+                            continue
+                        running_ids.add(ident)
+                        state_epoch += 1
+                    t = threading.Thread(target=_run_worker, args=(it, alloc), daemon=False)
+                    try:
+                        t.start()
+                    except BaseException:
+                        with cond:
+                            free_slots.extend(alloc)
+                            free_slots.sort()
+                            running_ids.discard(ident)
+                            state_epoch += 1
+                            cond.notify_all()
+                        raise
+                    threads.append(t)
+                    launched = True
+                if not launched:
+                    with cond:
+                        if errors or self.stop.is_set():
+                            break
+                        if state_epoch == ep_start:
+                            cond.wait(timeout=2.0)
+        except BaseException:
+            self.cancel()
+            raise
+        finally:
+            for t in threads:
+                t.join()
+        if errors:
+            raise errors[0]
+        if self.stop.is_set():
+            raise InterruptedError("run_mixed")
 
 
 class OptionalWandbRun:
