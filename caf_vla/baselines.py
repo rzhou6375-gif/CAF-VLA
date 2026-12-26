@@ -268,13 +268,16 @@ def reconstruct_world_virtual_command_path(
         prev_goal_p = pos[0].copy()
         prev_goal_R = R[0].copy()
         for t in range(T):
-            desired = bool(mode[t] > 0.0)
-            src_p = prev_goal_p if desired else pos[t]
-            src_R = prev_goal_R if desired else R[t]
-            prev_goal_p = src_p + dp_cmd[t]
-            prev_goal_R = dR_all[t] @ src_R
-            p_goal[t] = prev_goal_p
-            R_goal[t] = prev_goal_R
+            if mode[t] > 0.0:
+                prev_goal_p = pos[t].copy()
+                prev_goal_R = R[t].copy()
+                p_goal[t] = prev_goal_p
+                R_goal[t] = prev_goal_R
+            else:
+                prev_goal_p = pos[t] + dp_cmd[t]
+                prev_goal_R = dR_all[t] @ R[t]
+                p_goal[t] = prev_goal_p
+                R_goal[t] = prev_goal_R
     state_9d = np.concatenate([pos, mat_to_rot6d_np(R, dtype=np.float64)], axis=-1)
     cmd_9d = np.concatenate([p_goal, mat_to_rot6d_np(R_goal, dtype=np.float64)], axis=-1)
     return (state_9d, cmd_9d)
@@ -293,7 +296,7 @@ def compute_csdw_weights_for_episodes(
 ) -> Tuple[np.ndarray, dict]:
     scale = np.asarray(output_max, dtype=np.float64)
     assert scale.shape == (6,) and np.all(scale > 0.0)
-    state_list, cmd_list, ep_ids, ep_lengths = ([], [], [], [])
+    state_list, cmd_list, ep_ids, ep_lengths, cm_list = ([], [], [], [], [])
     used_control_mode = False
     for ep_idx, ep in enumerate(episodes):
         cm = ep.get("control_mode")
@@ -311,9 +314,11 @@ def compute_csdw_weights_for_episodes(
         cmd_list.append(c9)
         ep_ids.append(np.full((len(s9),), ep_idx, dtype=np.int64))
         ep_lengths.append(len(s9))
+        cm_list.append(np.full((len(s9),), -1.0, dtype=np.float64) if cm is None else np.asarray(cm, dtype=np.float64))
     all_s = np.concatenate(state_list, axis=0)
     all_c = np.concatenate(cmd_list, axis=0)
     all_ep = np.concatenate(ep_ids, axis=0)
+    all_cm = np.concatenate(cm_list, axis=0)
     if not require_official:
         raise ValueError("CSDW requires official scoring")
     if official_compute_weights_fn is None:
@@ -333,7 +338,9 @@ def compute_csdw_weights_for_episodes(
         action_horizon=int(action_horizon),
         action_stride=int(action_stride),
     )
-    all_w = np.asarray(weights, dtype=np.float32)
+    all_w = np.asarray(weights, dtype=np.float32).copy()
+    if used_control_mode:
+        all_w[all_cm > 0.0] = 1.0
     assert all_w.shape == (len(all_s),), f"Invalid CSDW weight shape {all_w.shape} != ({len(all_s)},)"
     assert np.isfinite(all_w).all(), "Non-finite CSDW weights detected!"
     assert np.all(all_w >= 0.0), "Negative CSDW weights detected!"

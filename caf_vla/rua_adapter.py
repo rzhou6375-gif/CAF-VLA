@@ -180,7 +180,14 @@ def make_server(task_name, episode_seed, mode, b1, stats, policy):
         def step(self, action):
             if self.over:
                 return False
-            self.env.step(np.asarray(action, dtype=np.float64))
+            act = np.asarray(action, dtype=np.float64).copy()
+            robots = getattr(self.env, "robots", None)
+            if robots and len(act) >= 10:
+                cc = getattr(robots[0], "composite_controller", None)
+                base_ctrl = getattr(cc, "part_controllers", {}).get("base") if cc is not None else None
+                if type(base_ctrl).__name__ == "MobileBaseJointVelocityController":
+                    act[7:9] = act[[8, 7]]
+            self.env.step(act)
             self.steps += 1
             self.success = self.success or task_success(self.env)
             return not self.over
@@ -211,10 +218,12 @@ def episodes(args, manifest):
 
 def serve(args, manifest):
     from rua_harness.benches import armserver, wire
+    from caf_vla.build_pack import _verify_hardware_renderer
     from caf_vla.eval_parallel import verify_simulator
     from scripts.gt_state_action_diag import load_models
 
     verify_simulator(manifest)
+    _verify_hardware_renderer(active_context=False)
     register_protocol()
     stats = json.loads(resolve_stats_path(args.pack_dir, "fit_stats_singletask.json").read_text())
     sb = resolve_stats_bundle(stats, expected_manifest_sha256=manifest["manifest_sha256"])

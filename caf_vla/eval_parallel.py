@@ -203,7 +203,7 @@ MIMICGEN_EVAL_MAX_STEPS: Dict[str, int] = {
     "Kitchen_D1": 800,
     "PickPlace_D0": 1000,
     "StackThree_D1": 400,
-    "Stack_D1": 250,
+    "Stack_D1": 400,
 }
 MIMICGEN_OFFICIAL_EVAL_MAX_STEPS: Dict[str, int] = {**MIMICGEN_EVAL_MAX_STEPS, "Stack_D1": 400}
 TASK_PRIMARY_OBJECT_BODY: Dict[str, str] = {

@@ -1221,8 +1221,9 @@ def test_host_save_lock_and_durable_publish_order(tmp_path, monkeypatch):
     events = []
     monkeypatch.setenv("CAF_LOCAL_LOCK_DIR", str(tmp_path))
     monkeypatch.setattr(stage, "_key_lock", lambda path: events.append(path) or nullcontext())
+    uid_s = f"_{os.geteuid()}" if hasattr(os, "geteuid") else ""
     with stage.host_save_lock():
-        assert events.pop() == tmp_path / "caf_vla_zero2_save.lock"
+        assert events.pop() == tmp_path / f"caf_vla_zero2_save{uid_s}.lock"
     src, dst = tmp_path / "weights.tmp", tmp_path / "weights.pt"
     src.write_bytes(b"new")
     dst.write_bytes(b"old")
