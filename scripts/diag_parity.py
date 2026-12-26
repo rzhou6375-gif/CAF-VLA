@@ -75,8 +75,9 @@ def run_b64_vs_b1_parity(
     man = read_manifest(pack_dir)
     stats = json.loads(resolve_stats_path(pack_dir, fit_stats_file).read_text(encoding="utf-8"))
     sb = resolve_stats_bundle(stats, expected_manifest_sha256=man["manifest_sha256"])
-    b1 = resolve_b1_by_task(stats, man)[task]
-    robot_name = resolve_robot_by_task(man).get(task, "Panda")
+    task_key = man["tasks"][0] if task == "all" else task
+    b1 = resolve_b1_by_task(stats, man)[task_key]
+    robot_name = resolve_robot_by_task(man).get(task_key, "Panda")
     robot_names = tuple(sb["robot_names"])
     robot_id = resolve_robot_id(robot_name, robot_names=robot_names)
     robot_oh = encode_robot_onehot(robot_name, robot_names=robot_names)
@@ -145,7 +146,7 @@ def run_b64_vs_b1_parity(
         for ep_i, (ek, ep_task) in enumerate(
             zip(man["fit_episode_keys"], man["fit_episode_tasks"], strict=True)
         ):
-            if ep_task != task:
+            if task != "all" and ep_task != task:
                 continue
             g = hfit["episodes"][ek]
             T = int(g["z_star"].shape[0])

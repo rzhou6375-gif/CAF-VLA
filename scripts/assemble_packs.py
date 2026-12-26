@@ -123,16 +123,56 @@ def _resolve_archive_root(archive_root):
     return root
 
 
+_REQUIRED_PACK_FILES = (
+    "manifest.json",
+    "rgb.npy",
+    "episode_offsets.npy",
+    "fit_256.hdf5",
+    "holdout_256.hdf5",
+    "fit_stats_singletask.json",
+    "csdw_weights_gamma0p37.npz",
+)
+
+
+def _sweep_stale_staging(out_root):
+    root = Path(out_root)
+    if not root.is_dir():
+        return
+    for item in root.iterdir():
+        if item.is_dir() and (item.name.startswith(".unpack-") or item.name.startswith(".assemble-")):
+            shutil.rmtree(item, ignore_errors=True)
+
+
+def _pack_ready(dst, *, expected_action_dim=None, expected_views=None):
+    dst = Path(dst)
+    if not all((dst / fn).is_file() for fn in _REQUIRED_PACK_FILES):
+        return False
+    try:
+        man = json.loads((dst / "manifest.json").read_text(encoding="utf-8"))
+        if expected_action_dim is not None and int(man.get("action_dim", 0)) != int(expected_action_dim):
+            return False
+        if expected_views is not None and int(man.get("num_views", 0)) != int(expected_views):
+            return False
+        if man.get("hardware_egl_verified") is False:
+            return False
+        if int(man.get("action_dim", 7)) == 12:
+            st = json.loads((dst / "fit_stats_singletask.json").read_text(encoding="utf-8"))
+            if int(st.get("schema_version", 0)) < 63:
+                return False
+            diag = st.get("b1_diagnostics") or {}
+            if not diag or not all(bool(v.get("b1_arm_active_only")) for v in diag.values() if isinstance(v, dict)):
+                return False
+    except (OSError, ValueError, TypeError):
+        return False
+    return True
+
+
 def unpack_mg12_archive(archive_path, out_root, *, verify_sha=True):
     archive_path = Path(archive_path)
     task = archive_path.name.removesuffix(".tar.zst")
     dst = Path(out_root) / task
-    if (
-        (dst / "manifest.json").is_file()
-        and (dst / "fit_stats_singletask.json").is_file()
-        and (dst / "rgb.npy").is_file()
-        and (dst / "csdw_weights_gamma0p37.npz").is_file()
-    ):
+    _sweep_stale_staging(out_root)
+    if _pack_ready(dst, expected_action_dim=7, expected_views=2):
         return dst
     if verify_sha:
         _verify_archive_sidecar(archive_path)
@@ -144,7 +184,11 @@ def unpack_mg12_archive(archive_path, out_root, *, verify_sha=True):
             _mark_readonly_posix(src / ro_fn)
         if not (src / "csdw_weights_gamma0p37.npz").is_file():
             score_pack(src)
-        if dst.exists():
+        if not _pack_ready(src, expected_action_dim=7, expected_views=2):
+            raise RuntimeError(f"Unpacked MG12 archive failed schema validation: {task}")
+        if dst.is_symlink():
+            dst.unlink()
+        elif dst.exists():
             shutil.rmtree(dst)
         os.rename(src, dst)
     return dst
@@ -153,15 +197,9 @@ def unpack_mg12_archive(archive_path, out_root, *, verify_sha=True):
 def assemble_rc_from_shards(shards_dir, out_root, *, rc_mode="rc24", action_dim=12, verify_sha=True):
     shards_dir = Path(shards_dir)
     dst = Path(out_root) / rc_mode
-    if (
-        (dst / "manifest.json").is_file()
-        and (dst / "fit_stats_singletask.json").is_file()
-        and (dst / "rgb.npy").is_file()
-        and (dst / "csdw_weights_gamma0p37.npz").is_file()
-    ):
-        man = json.loads((dst / "manifest.json").read_text(encoding="utf-8"))
-        if int(man.get("action_dim", 0)) == int(action_dim):
-            return dst
+    _sweep_stale_staging(out_root)
+    if _pack_ready(dst, expected_action_dim=action_dim, expected_views=3):
+        return dst
     tasks = list(tasks_for_mode(rc_mode))
     archives = []
     for task in tasks:
@@ -208,6 +246,8 @@ def assemble_rc_from_shards(shards_dir, out_root, *, rc_mode="rc24", action_dim=
                         raise ValueError(f"Shard manifest missing env_args_by_task[{task!r}]")
                     if first is None:
                         first = sm
+                    elif not np.allclose(np.asarray(sm["output_max"], dtype=np.float64), np.asarray(first["output_max"], dtype=np.float64), atol=1e-7):
+                        raise ValueError(f"Shard output_max mismatch for {task}")
                     fit_keys.extend(sm["fit_episode_keys"])
                     fit_tasks.extend(sm["fit_episode_tasks"])
                     fit_lengths.extend(sm["fit_episode_lengths"])
@@ -285,7 +325,9 @@ def assemble_rc_from_shards(shards_dir, out_root, *, rc_mode="rc24", action_dim=
         bind_fit_trajectories(out_dir, manifest)
         fit_pack_statistics(out_dir, manifest)
         score_pack(out_dir)
-        if dst.exists():
+        if dst.is_symlink():
+            dst.unlink()
+        elif dst.exists():
             shutil.rmtree(dst)
         os.rename(out_dir, dst)
     return dst

@@ -320,13 +320,23 @@ def main():
     for robot, tasks in groups.items():
         hashes = []
         if args.offline_pack_only:
+            from caf_vla.ckpt_io import prune_unpinned_cache, unpin_ckpt_for_pid
+
             seen_ckpts = set()
-            for _, ckpt, _, _ in tasks:
+            for _, ckpt, manifest_o, _ in tasks:
+                if int(manifest_o.get("num_views", 2)) == 3 and args.rc_action_mode:
+                    if int(manifest_o.get("action_dim", 7)) != int(args.rc_action_mode[:-1]):
+                        raise ValueError("Offline SPINDLE pack action_dim mismatch")
                 if ckpt not in seen_ckpts:
                     seen_ckpts.add(ckpt)
-                    digest = compute_file_sha256(str(stage_ckpt_for_load(ckpt)))
+                    staged = stage_ckpt_for_load(ckpt)
+                    try:
+                        digest = compute_file_sha256(str(staged))
+                    finally:
+                        unpin_ckpt_for_pid(staged)
                     if digest not in hashes:
                         hashes.append(digest)
+            prune_unpinned_cache()
             dev = "cuda" if torch.cuda.is_available() else "cpu"
             model = fit_spindle_offline_from_packs(
                 [(pack, manifest) for pack, _, manifest, _ in tasks], robot, dev, smoke=args.smoke

@@ -668,7 +668,8 @@ def test_schedule_and_pilot_priority():
     assert pipeline.primary_candidate_for(("Base", "Dynamic")) == "Dynamic"
     assert pipeline.primary_candidate_for(pipeline.PORTFOLIO_CANDIDATES) == "Dynamic"
     scores = {name: dict.fromkeys(pipeline.CORE6_FAST, 10) for name in pipeline.CANDIDATES}
-    assert len(pipeline.CANDIDATES) == 6 and "EMA-Soup" not in pipeline.CANDIDATES
+    assert len(pipeline.CANDIDATES) == 4 and "EMA-Soup" not in pipeline.CANDIDATES
+    assert pipeline.PORTFOLIO_CANDIDATES == ("Dynamic", "DynamicV5", "Base", "V5")
     scores["V5"] = dict.fromkeys(pipeline.CORE6_FAST, 40)
     scores["Dynamic"] = dict.fromkeys(pipeline.CORE6_FAST, 40)
     a, b, c, *_ = pipeline.CORE6_FAST
@@ -679,7 +680,7 @@ def test_schedule_and_pilot_priority():
     scores["Dynamic"][a] = 39
     scores["Dynamic"][b] = scores["Dynamic"][c] = 39
     assert pipeline.select_champion(scores) == "V5"
-    scores.pop("Role")
+    scores.pop("Base")
     with pytest.raises(ValueError):
         pipeline.select_champion(scores)
 
@@ -707,7 +708,7 @@ def test_all_pipeline_commands_match_ast(gpus, rc, mode, extra, tmp_path):
     slow = r.slow("motion", 43)
     assert slow.ranks * int(slow.args[slow.args.index("--grad_accum") + 1]) * 16 == 64
     assert slow.args[slow.args.index("--resume_save_every_steps") + 1] == "2000"
-    assert r.fast("Role", 43, tmp_path).args.count("75000") == 2
+    assert r.fast("Base", 43, tmp_path).args.count("75000") == 2
     nw = r.fast("Dynamic", 42, tmp_path, no_wrist=True)
     assert "--no_wrist_vis" in nw.args and nw.args[nw.args.index("--visual_readout_mode") + 1] == "regime_split_gated"
     ug = r.fast("Dynamic", 42, tmp_path, ungated=True)
@@ -846,6 +847,7 @@ def test_episode_summary_and_companion_flow(tmp_path, monkeypatch):
     assert (r.out / "main" / "caf_stale.json").is_file()
     assert (r.out / "main" / "caf_stale_full.json").is_file()
     assert (r.out / "main" / "cmd_fresh.json").is_file()
+    assert (r.out / "main" / "cmd_stale.json").is_file()
     assert (r.out / "main" / "cand_V5_s42.json").is_file()
     assert (r.out / "main" / "cand_V5_s43.json").is_file()
     assert (r.out / "main" / "cand_V5_s44.json").is_file()
@@ -860,6 +862,7 @@ def test_episode_summary_and_companion_flow(tmp_path, monkeypatch):
     assert summary["final"]["caf_stale"]["macro"] == 0.5
     assert summary["final"]["caf_stale_full"]["macro"] == 0.5
     assert summary["final"]["cmd_fresh"]["macro"] == 0.5
+    assert summary["final"]["cmd_stale"]["macro"] == 0.5
     assert "companion" not in summary
     assert not list((tmp_path / "features").rglob("*.h5"))
     assert len(list(r.out.rglob("*.pt"))) == 5
@@ -2304,6 +2307,7 @@ def test_summarize_ignores_orphaned_hidden_attempt_files(tmp_path):
         "space_style",
         "vla_cmd",
         "cmd_fresh",
+        "cmd_stale",
         "csdw",
         "spindle",
         "a2c2",
@@ -2319,7 +2323,7 @@ def test_summarize_ignores_orphaned_hidden_attempt_files(tmp_path):
         kind = (
             "caf_vla"
             if name.startswith("cand_") or name in ("caf_stale", "caf_stale_full", "no_wrist", "ungated")
-            else "vla_cmd" if name == "csdw" else name
+            else "cmd_fresh" if name == "cmd_stale" else "vla_cmd" if name == "csdw" else name
         )
         cluster.write_json(
             main / f"{name}.json",
@@ -2333,8 +2337,8 @@ def test_summarize_ignores_orphaned_hidden_attempt_files(tmp_path):
                 "num_inference_timesteps": 4,
                 "use_csdw_weights": name == "csdw",
                 "interventions": {
-                    "force_anchor_wrist": name in ("caf_stale", "caf_stale_full"),
-                    "force_anchor_proprio": name == "caf_stale_full",
+                    "force_anchor_wrist": name in ("caf_stale", "caf_stale_full", "cmd_stale"),
+                    "force_anchor_proprio": name in ("caf_stale_full", "cmd_stale"),
                 },
                 "resolved_fast_cfg": (
                     {
@@ -3004,7 +3008,7 @@ def test_rc24_parallel_kitchen_waves_fan_out_multi_gpu_and_gate_prune(tmp_path, 
     args = pipeline.parse_args(["--gpus", "8", "--rc-mode", "rc24", "--local-only", "--candidates", "Base"])
     assert args.rc_include_csdw is True and args.rc_fast_steps == 75000
     pipeline.run_experiment(args, {"rc24": r_rc}, queue, sync, tmp_path)
-    assert len(seen_eval_gpus) == 15
+    assert len(seen_eval_gpus) == 16
     assert all(g == "0,1,2,3,4,5,6,7" for g in seen_eval_gpus)
     assert set(seen_eval_outs) == {
         "main/vla_motion.json",
@@ -3012,6 +3016,7 @@ def test_rc24_parallel_kitchen_waves_fan_out_multi_gpu_and_gate_prune(tmp_path, 
         "main/space_style.json",
         "main/vla_cmd.json",
         "main/cmd_fresh.json",
+        "main/cmd_stale.json",
         "main/spindle.json",
         "main/csdw.json",
         "main/a2c2.json",
@@ -3033,6 +3038,7 @@ def test_rc24_parallel_kitchen_waves_fan_out_multi_gpu_and_gate_prune(tmp_path, 
         "space_style",
         "vla_cmd",
         "cmd_fresh",
+        "cmd_stale",
         "spindle",
         "csdw",
         "a2c2",
@@ -3073,6 +3079,7 @@ def test_companion_strict_validation_catches_missing_dev_and_ckpt_mismatch(tmp_p
         ("space_style", "space_style", 42),
         ("vla_cmd", "vla_cmd", 42),
         ("cmd_fresh", "cmd_fresh", 42),
+        ("cmd_stale", "cmd_fresh", 42),
         ("spindle", "spindle", 42),
         ("a2c2", "a2c2", 42),
         ("csdw", "vla_cmd", 42),
@@ -3092,8 +3099,8 @@ def test_companion_strict_validation_catches_missing_dev_and_ckpt_mismatch(tmp_p
                 model_seed=42, eval_seed=ev_seed, exec_horizon=8, policy_kind=kind,
                 use_csdw_weights=(name == "csdw"),
                 interventions={
-                    "force_anchor_wrist": name in ("caf_stale", "caf_stale_full"),
-                    "force_anchor_proprio": name == "caf_stale_full",
+                    "force_anchor_wrist": name in ("caf_stale", "caf_stale_full", "cmd_stale"),
+                    "force_anchor_proprio": name in ("caf_stale_full", "cmd_stale"),
                 },
                 resolved_fast_cfg=(
                     {
@@ -3292,6 +3299,19 @@ def test_dynamic_spec_blind50_isolation_egl_caps_unpin_and_kitchen_preunpacked(t
     with pytest.raises(ValueError, match="method roster"):
         pipeline.summarize(iso_root, [r_iso.task], ("Base", "Dynamic"), False, eval_non_primary_pool="dev50")
     rogue_p.unlink()
+
+    assert cluster.detect_cluster({"WORLD_SIZE": "16"}) == (0, None)
+    assert cluster.detect_cluster({"WORLD_SIZE": "16", "LOCAL_WORLD_SIZE": "8", "NODE_RANK": "1"}) == (1, 2)
+    env_pet = cluster.slot_env(["0", "1"], 0, {"PET_NODE_RANK": "1", "PET_NNODES": "2", "OMPI_COMM_WORLD_RANK": "1", "SLURM_NODEID": "1"})
+    assert not any(k.startswith(("PET_", "OMPI_", "SLURM_")) for k in env_pet)
+    assert "--node-rank=0" in cluster.Command("train", "caf_vla.train_stage1_slow", (), ranks=2).argv(env_pet)
+    assert "cmd_stale" in s_doc["final"]
+    direct_src = tmp_path / "direct_nas_fallback.pt"
+    direct_src.write_bytes(b"weights")
+    monkeypatch.setenv("CAF_REQUIRE_NASTK", "0")
+    monkeypatch.setattr(ckpt_io, "is_nas_path", lambda p: True)
+    monkeypatch.setattr(ckpt_io, "_stage", lambda *a, **k: (_ for _ in ()).throw(ckpt_io.CkptStageError("full")))
+    assert ckpt_io.stage_ckpt_for_load(direct_src) == direct_src.resolve()
 
 
 def test_stale_old_job_done_does_not_abort_new_helper_job(tmp_path, monkeypatch):
@@ -4461,12 +4481,13 @@ def test_train_only_flag_contract_parity_and_no_evals(tmp_path, monkeypatch):
     assert outs
     assert "caf_vla.eval_parallel" not in ran
     assert "caf_vla.a2c2_adapter" in ran
-    assert ran.count("caf_vla.train_stage2_fast") == 4
+    assert "scripts.fit_qfixed" in ran and "scripts.diag_parity" in ran
+    assert ran.count("caf_vla.train_stage2_fast") == 13
     ran.clear()
     outs_all = pipeline.benchmark_train(r, pipeline.PORTFOLIO_CANDIDATES, True, False, DummySync(), fake_run)
     assert outs_all
     assert "caf_vla.eval_parallel" not in ran
-    assert ran.count("caf_vla.train_stage2_fast") == 5
+    assert ran.count("caf_vla.train_stage2_fast") == 3
 
 
 def test_tier_a_osc_base_mobile_chassis_and_render_episode_refresh(monkeypatch):
@@ -5381,7 +5402,7 @@ def test_p0_regressions_attempt_wandb_cleanup_portable_cc_and_eval_deferred_guar
     wb2.finish()
     assert init_seen and init_seen[0]["name"] == "n1" and init_seen[0]["mode"] == "offline"
     assert init_seen[0]["reinit"] is True and init_seen[0]["on_online_error"] == "offline"
-    assert init_seen[0]["log_dir"] == str(tmp_path / "sl2" / "swanlog")
+    assert init_seen[0]["log_dir"] == str(tmp_path / "sl2" / "swanlog" / f"n1_{os.getpid()}")
     assert frl.logged == [{"ok": 1.5}]
 
     mg_fast_args = r_b.fast("V5", 42, r_b.out / "caf_42").args

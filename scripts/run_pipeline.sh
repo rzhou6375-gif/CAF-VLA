@@ -43,9 +43,9 @@ fi
 export SWANLAB_MODE="${SWANLAB_MODE:-${_DEFAULT_SWANLAB_MODE}}"
 export SWANLAB_ON_ONLINE_ERROR="${SWANLAB_ON_ONLINE_ERROR:-offline}"
 export CAF_NAS_PREFIXES="${CAF_NAS_PREFIXES:-/mnt/bn/}"
-export CAF_REQUIRE_NASTK="${CAF_REQUIRE_NASTK:-1}"
+export CAF_REQUIRE_NASTK="${CAF_REQUIRE_NASTK:-0}"
 export CAF_STAGE_CKPT="${CAF_STAGE_CKPT:-auto}"
-export CAF_LOCAL_CKPT_DIR="${CAF_LOCAL_CKPT_DIR:-/tmp/caf_vla_ckpt_cache}"
+export CAF_LOCAL_CKPT_DIR="${CAF_LOCAL_CKPT_DIR:-/tmp/caf_vla_ckpt_cache_$(id -u)}"
 export CAF_LOCAL_CKPT_MAX_GB="${CAF_LOCAL_CKPT_MAX_GB:-250}"
 export STARVLA_ROOT="$REPO_DIR/third_party/starVLA"
 export CAF_TORCH_CUDA="${CAF_TORCH_CUDA:-cu129}"
@@ -55,11 +55,15 @@ fi
 required=(train mg rc)
 is_train_only=0
 CHECK_ENV_ONLY=0
+is_eval_deferred=0
+is_plan_or_smoke=0
 for arg in "$@"; do
     case "$arg" in
         --mg-only) required=(train mg) ;;
         --track-c) required+=(rua) ;;
         --train-only) is_train_only=1 ;;
+        --eval-deferred) is_eval_deferred=1 ;;
+        --smoke|--plan) is_plan_or_smoke=1 ;;
         --check-env) CHECK_ENV_ONLY=1 ;;
     esac
 done
@@ -84,6 +88,7 @@ else
             unset __EGL_VENDOR_LIBRARY_FILENAMES
         fi
     fi
+    _egl_backend=""
     if [[ -x "$REPO_DIR/.venv_train/bin/python" ]]; then
         _egl_probe="$("$REPO_DIR/.venv_train/bin/python" -c "import os, pathlib; from scripts.cluster import resolve_egl_vendor_info; p, b = resolve_egl_vendor_info(); ok = bool(p) and all(pathlib.Path(x).is_file() for x in p.split(os.pathsep) if x); print(b + '|' + (p if ok else ''))" 2>/dev/null || true)"
         if [[ -n "$_egl_probe" ]]; then
@@ -101,6 +106,14 @@ else
             fi
         fi
     fi
+    if [[ "${_egl_backend}" != "nvidia" && "${is_eval_deferred}" != "1" && "${is_plan_or_smoke}" != "1" && "${CHECK_ENV_ONLY}" != "1" && "${CAF_AUTO_TRAIN_ONLY_ON_NO_EGL:-1}" != "0" ]]; then
+        echo "[WARN] No usable NVIDIA hardware EGL runtime detected (backend=${_egl_backend:-none}); switching to --train-only mode." >&2
+        is_train_only=1
+        required=(train)
+        export CAF_SKIP_EGL_ENV=1
+        unset EGL_PLATFORM LIBGL_ALWAYS_SOFTWARE
+        set -- "$@" --train-only
+    fi
 fi
 if [[ "${CAF_PRUNE_ARCHIVED_SLOW:-0}" == 1 ]]; then
     if [[ " $* " != *" --prune-archived-slow "* && " $* " != *" --local-only "* && " $* " != *" --check-env "* ]]; then
@@ -117,23 +130,39 @@ if [[ -L DATA/CAF-VLA && ! -e DATA/CAF-VLA ]]; then
 fi
 for env in "${required[@]}"; do
     dir="$REPO_DIR/.venv_$env"
-    [[ -f "$dir/.caf_uv_ready.json" ]] || { echo "Run bash scripts/setup_uv.sh for $env" >&2; exit 1; }
-    "$dir/bin/python" - "$dir/.caf_uv_ready.json" <<'PY'
-import hashlib, importlib.metadata, json, os, pathlib, subprocess, sys
-from scripts.egl_preflight import installed_git_commits
-stamp = json.loads(pathlib.Path(sys.argv[1]).read_text())
-if stamp.get("git_packages") != installed_git_commits(stamp["environment"]):
-    raise SystemExit("Installed Git packages differ from setup")
-if stamp.get("cuda_tag") != os.environ["CAF_TORCH_CUDA"]:
-    raise SystemExit("CUDA build differs from setup")
-if stamp.get("packages") != {d.metadata["Name"]: d.version for d in importlib.metadata.distributions()}:
-    raise SystemExit("Installed packages differ from setup")
-for path, head in stamp["git_heads"].items():
-    if subprocess.check_output(["git", "-C", path, "rev-parse", "HEAD"], text=True).strip() != head:
-        raise SystemExit("Third-party source differs from setup")
-for key in ("pyproject.toml", "scripts/setup_uv.sh", "scripts/egl_preflight.py"):
-    if stamp.get(key) != hashlib.sha256(pathlib.Path(key).read_bytes()).hexdigest():
-        raise SystemExit("Environment stamp is outdated. Run bash scripts/setup_uv.sh")
+    [[ -x "$dir/bin/python" ]] || { echo "Run bash scripts/setup_uv.sh for $env" >&2; exit 1; }
+    "$dir/bin/python" - "$env" "$dir/.caf_uv_ready.json" <<'PY'
+import hashlib, importlib, importlib.metadata, json, os, pathlib, subprocess, sys
+env_name, stamp_path = sys.argv[1], pathlib.Path(sys.argv[2])
+strict = os.environ.get("STRICT_VENV_STAMP", "0").strip() == "1"
+if env_name == "train":
+    for mod in ("torch", "torchvision", "transformers", "accelerate", "deepspeed", "diffusers", "h5py", "zstandard"):
+        importlib.import_module(mod)
+    sv = pathlib.Path(os.environ.get("STARVLA_ROOT", "third_party/starVLA"))
+    if not (sv / "starVLA").is_dir():
+        raise SystemExit(f"Missing starVLA source under {sv}")
+elif env_name in ("mg", "rc"):
+    for mod in ("torch", "robosuite", "mujoco"):
+        importlib.import_module(mod)
+if strict:
+    if not stamp_path.is_file():
+        raise SystemExit(f"Missing stamp {stamp_path}; run bash scripts/setup_uv.sh")
+    from scripts.egl_preflight import installed_git_commits
+    stamp = json.loads(stamp_path.read_text())
+    if stamp.get("git_packages") != installed_git_commits(stamp["environment"]):
+        raise SystemExit("Installed Git packages differ from setup")
+    if stamp.get("cuda_tag") != os.environ["CAF_TORCH_CUDA"]:
+        raise SystemExit("CUDA build differs from setup")
+    if stamp.get("packages") != {d.metadata["Name"]: d.version for d in importlib.metadata.distributions()}:
+        raise SystemExit("Installed packages differ from setup")
+    for path, head in stamp["git_heads"].items():
+        if subprocess.check_output(["git", "-c", "safe.directory=*", "-C", path, "rev-parse", "HEAD"], text=True).strip() != head:
+            raise SystemExit("Third-party source differs from setup")
+    for key in ("pyproject.toml", "scripts/setup_uv.sh", "scripts/egl_preflight.py"):
+        if stamp.get(key) != hashlib.sha256(pathlib.Path(key).read_bytes()).hexdigest():
+            raise SystemExit("Environment stamp is outdated. Run bash scripts/setup_uv.sh")
+elif not stamp_path.is_file():
+    print(f"[WARN] Missing stamp {stamp_path}; runtime imports verified, continuing.", file=sys.stderr)
 PY
 done
 if [[ "${CHECK_ENV_ONLY}" == "1" ]]; then

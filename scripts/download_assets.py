@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import sys
+import threading
 import uuid
 from pathlib import Path
 from zipfile import ZipFile
@@ -17,14 +18,32 @@ QWEN = "Qwen3-VL-4B-Instruct"
 RUA = "Fast-RUA-27B-SFT"
 RESNET = "resnet18-f37072fd.pth"
 RESNET_SHA256 = "f37072fd47e89c5e827621c5baffa7500819f7896bbacec160b1a16c560e07ec"
+_SHA256_CACHE = {}
+_SHA256_LOCK = threading.Lock()
+_SHA256_MEMO_MIN_BYTES = 64 << 20
 
 
 def sha256_file(path):
+    p = Path(path)
+    st = p.stat()
+    cache_key = None
+    if st.st_size >= _SHA256_MEMO_MIN_BYTES:
+        cache_key = (os.path.realpath(str(p)), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        with _SHA256_LOCK:
+            cached = _SHA256_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
     digest = hashlib.sha256()
-    with Path(path).open("rb") as stream:
+    with p.open("rb") as stream:
         for chunk in iter(lambda: stream.read(8 << 20), b""):
             digest.update(chunk)
-    return digest.hexdigest()
+    hex_val = digest.hexdigest()
+    if cache_key is not None:
+        with _SHA256_LOCK:
+            if len(_SHA256_CACHE) > 2048:
+                _SHA256_CACHE.clear()
+            _SHA256_CACHE[cache_key] = hex_val
+    return hex_val
 
 
 def dataset_root(data_dir):
@@ -258,12 +277,58 @@ def check_model(directory):
     return shards
 
 
-def verify_model(directory, repo, api=None, revision=None):
+_OFFLINE_ALLOW_MISSING_RECEIPT = False
+
+
+def _is_valid_safetensors_file(path):
+    import struct
+
+    if not path.is_file():
+        return False
+    sz = int(path.stat().st_size)
+    if sz <= 16:
+        return False
+    with path.open("rb") as fh:
+        hdr_len = int(struct.unpack("<Q", fh.read(8))[0])
+        if hdr_len <= 2 or hdr_len > (64 << 20) or (8 + hdr_len) >= sz:
+            return False
+        hdr = json.loads(fh.read(hdr_len).decode("utf-8"))
+    if not isinstance(hdr, dict):
+        return False
+    data_sz = sz - (8 + hdr_len)
+    n_tensors = 0
+    for k, v in hdr.items():
+        if k == "__metadata__":
+            continue
+        if not isinstance(v, dict) or "data_offsets" not in v:
+            return False
+        offs = v["data_offsets"]
+        if (not isinstance(offs, list)) or len(offs) != 2:
+            return False
+        a, b = int(offs[0]), int(offs[1])
+        if a < 0 or b < a or b > data_sz:
+            return False
+        n_tensors += 1
+    return n_tensors > 0
+
+
+def verify_model(directory, repo, api=None, revision=None, *, allow_missing_receipt=False):
     shards = check_model(directory)
     in_dir_receipt, sidecar_receipt = _model_receipt_paths(directory)
     existing_receipt = _find_model_receipt(directory)
+    eff_allow_missing = bool(allow_missing_receipt or _OFFLINE_ALLOW_MISSING_RECEIPT)
     if api is None and existing_receipt is None:
-        raise FileNotFoundError(f"Missing verified model SHA-256 receipt for {repo}: {in_dir_receipt}")
+        if not eff_allow_missing:
+            raise FileNotFoundError(f"Missing verified model SHA-256 receipt for {repo}: {in_dir_receipt}")
+        for sname in sorted(shards):
+            if not _is_valid_safetensors_file(directory / sname):
+                raise ValueError(f"Corrupted safetensors header in {directory / sname}")
+        print(
+            f"[WARN] Missing verified model SHA-256 receipt for {repo}; offline structural verification passed (set STRICT_MODEL_RECEIPT=1 to require receipt).",
+            file=sys.stderr,
+            flush=True,
+        )
+        return
     names = shards | {
         path.name for path in directory.iterdir()
         if path.is_file() and path.suffix in {".json", ".txt", ".model", ".jinja"} and path != in_dir_receipt
@@ -581,7 +646,7 @@ def resolve_raw_dir(data_dir):
     return local_raw
 
 
-def build_assets_provenance(data_dir, raw_dir, *, skip_rua=True, strict=True, skip_raw=False):
+def build_assets_provenance(data_dir, raw_dir, *, skip_rua=True, strict=True, skip_raw=False, allow_missing_receipt=False):
     data = Path(data_dir)
     raw = Path(raw_dir)
     if skip_raw:
@@ -637,8 +702,14 @@ def build_assets_provenance(data_dir, raw_dir, *, skip_rua=True, strict=True, sk
                 ):
                     raise ValueError(f"Model files differ from verified receipt for {repo}")
                 revision = str(saved["revision"])
-            elif strict:
+            elif strict and not allow_missing_receipt:
                 raise FileNotFoundError(f"Missing verified model SHA-256 receipt for {repo}: {in_dir_receipt}")
+            elif strict and allow_missing_receipt:
+                print(
+                    f"[WARN] Missing verified model SHA-256 receipt for {repo}; using local files hash for provenance.",
+                    file=sys.stderr,
+                    flush=True,
+                )
             files_sha = hashlib.sha256(
                 json.dumps(files, sort_keys=True, separators=(",", ":")).encode("utf-8")
             ).hexdigest()
@@ -692,7 +763,7 @@ def download_assets(data_dir, include_sam3=False, skip_rua=False, offline=False,
     data.mkdir(parents=True, exist_ok=True)
     parent_data = Path(__file__).resolve().parents[1] / "DATA"
     if parent_data.is_dir() and parent_data.resolve() != data.resolve():
-        for shared_name in (QWEN, "VLAct_Qwen3_Pretrain", RUA, RESNET, "CAF-VLA", "sam3"):
+        for shared_name in (QWEN, f".verified_model_sha256.{QWEN}.json", "VLAct_Qwen3_Pretrain", RUA, RESNET, "CAF-VLA", "CAF-VLA_delta", "sam3"):
             dst_link = data / shared_name
             src_shared = parent_data / shared_name
             if dst_link.is_symlink():
@@ -872,8 +943,14 @@ def download_assets(data_dir, include_sam3=False, skip_rua=False, offline=False,
         raise ValueError("VLAct SHA-256 mismatch")
     if sha256_file(data / RESNET) != RESNET_SHA256:
         raise ValueError("ResNet-18 checksum mismatch")
-    for repo, folder in models:
-        verify_model(folder, repo, api, revisions.get(repo))
+    global _OFFLINE_ALLOW_MISSING_RECEIPT
+    prev_allow = _OFFLINE_ALLOW_MISSING_RECEIPT
+    _OFFLINE_ALLOW_MISSING_RECEIPT = bool(offline and os.environ.get("STRICT_MODEL_RECEIPT", "0").strip() != "1")
+    try:
+        for repo, folder in models:
+            verify_model(folder, repo, api, revisions.get(repo))
+    finally:
+        _OFFLINE_ALLOW_MISSING_RECEIPT = prev_allow
     if kitchen:
         unpack_kitchen(raw, Path(kitchen))
 

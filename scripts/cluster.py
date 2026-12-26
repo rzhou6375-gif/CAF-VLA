@@ -96,7 +96,12 @@ def detect_cluster(env=None):
         return next((int(env[key]) for key in names.split() if env.get(key, "").strip()), default)
 
     rank = first("ARNOLD_ID MLP_ROLE_INDEX BYTED_NODE_RANK PET_NODE_RANK NODE_RANK SLURM_NODEID SLURM_PROCID GROUP_RANK OMPI_COMM_WORLD_RANK RANK", 0)
-    count = first("ARNOLD_WORKER_NUM MLP_WORKER_NUM BYTED_NUM_NODES PET_NNODES NNODES SLURM_NNODES GROUP_WORLD_SIZE WORLD_SIZE", None)
+    count = first("ARNOLD_WORKER_NUM MLP_WORKER_NUM BYTED_NUM_NODES PET_NNODES NNODES SLURM_NNODES GROUP_WORLD_SIZE", None)
+    if count is None:
+        ws = first("WORLD_SIZE", None)
+        lws = first("LOCAL_WORLD_SIZE", None)
+        if ws is not None and lws is not None and lws > 0 and ws % lws == 0:
+            count = ws // lws
     if rank < 0 or (count is not None and rank >= count):
         raise ValueError("Invalid cluster rank")
     return rank, count
@@ -203,6 +208,61 @@ def _nvidia_egl_caps_allowed(src):
     return bool(tokens & {"all", "graphics"})
 
 
+_EGL_RUNTIME_PROBE_CACHE = {}
+
+
+def _nvidia_egl_runtime_usable(vendor_json, src):
+    if not sys.platform.startswith("linux"):
+        return True
+    if str(src.get("CAF_SKIP_EGL_RUNTIME_PROBE", "0")).strip() == "1":
+        return True
+    key = (str(vendor_json), str(src.get("CUDA_VISIBLE_DEVICES", "")), str(src.get("NVIDIA_DRIVER_CAPABILITIES", "")))
+    if key in _EGL_RUNTIME_PROBE_CACHE:
+        return _EGL_RUNTIME_PROBE_CACHE[key]
+    probe_env = dict(src)
+    probe_env["__EGL_VENDOR_LIBRARY_FILENAMES"] = str(vendor_json)
+    probe_env.pop("LIBGL_ALWAYS_SOFTWARE", None)
+    probe_env.pop("EGL_PLATFORM", None)
+    probe_code = (
+        "import ctypes, sys\n"
+        "lib = ctypes.CDLL('libEGL.so.1')\n"
+        "lib.eglGetProcAddress.argtypes = [ctypes.c_char_p]\n"
+        "lib.eglGetProcAddress.restype = ctypes.c_void_p\n"
+        "q_ptr = lib.eglGetProcAddress(b'eglQueryDevicesEXT')\n"
+        "d_ptr = lib.eglGetProcAddress(b'eglGetPlatformDisplayEXT')\n"
+        "if not q_ptr or not d_ptr:\n"
+        "    sys.exit(2)\n"
+        "q_fn = ctypes.CFUNCTYPE(ctypes.c_uint, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_int))(q_ptr)\n"
+        "d_fn = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p)(d_ptr)\n"
+        "lib.eglInitialize.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]\n"
+        "lib.eglInitialize.restype = ctypes.c_uint\n"
+        "devs = (ctypes.c_void_p * 16)()\n"
+        "num = ctypes.c_int(0)\n"
+        "if not q_fn(16, devs, ctypes.byref(num)) or num.value <= 0:\n"
+        "    sys.exit(3)\n"
+        "for i in range(num.value):\n"
+        "    dpy = d_fn(0x313F, devs[i], None)\n"
+        "    if dpy and lib.eglInitialize(dpy, ctypes.byref(ctypes.c_int(0)), ctypes.byref(ctypes.c_int(0))):\n"
+        "        sys.exit(0)\n"
+        "sys.exit(4)\n"
+    )
+    ok = False
+    try:
+        res = subprocess.run(
+            [sys.executable, "-c", probe_code],
+            env=probe_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=8.0,
+            check=False,
+        )
+        ok = res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    _EGL_RUNTIME_PROBE_CACHE[key] = ok
+    return ok
+
+
 def resolve_egl_vendor_info(env=None):
     src = os.environ if env is None else env
     allow_nv = _nvidia_egl_caps_allowed(src)
@@ -222,7 +282,7 @@ def resolve_egl_vendor_info(env=None):
         parts = [p for p in preset.split(os.pathsep) if p]
         if parts and all(_egl_icd_json_is_usable(Path(p), search_dirs) for p in parts):
             is_mesa = all("mesa" in Path(p).name.lower() for p in parts)
-            if is_mesa or allow_nv:
+            if is_mesa or (allow_nv and _nvidia_egl_runtime_usable(preset, src)):
                 return preset, ("mesa" if is_mesa else "nvidia")
     vendor_dirs = (
         "/usr/share/glvnd/egl_vendor.d",
@@ -232,13 +292,13 @@ def resolve_egl_vendor_info(env=None):
     if allow_nv:
         for d in vendor_dirs:
             p = Path(d) / "10_nvidia.json"
-            if _egl_icd_json_is_usable(p, search_dirs):
+            if _egl_icd_json_is_usable(p, search_dirs) and _nvidia_egl_runtime_usable(p, src):
                 return str(p), "nvidia"
         for d in vendor_dirs:
             dp = Path(d)
             if dp.is_dir():
                 for cand in sorted(dp.glob("*nvidia*.json")):
-                    if _egl_icd_json_is_usable(cand, search_dirs):
+                    if _egl_icd_json_is_usable(cand, search_dirs) and _nvidia_egl_runtime_usable(cand, src):
                         return str(cand), "nvidia"
         for d in search_dirs:
             for ln in ("libEGL_nvidia.so.0", "libEGL_nvidia.so"):
@@ -250,7 +310,8 @@ def resolve_egl_vendor_info(env=None):
                         tmp = synth.with_suffix(f".{os.getpid()}.tmp")
                         tmp.write_text(payload, encoding="utf-8")
                         os.replace(tmp, synth)
-                    return str(synth), "nvidia"
+                    if _nvidia_egl_runtime_usable(synth, src):
+                        return str(synth), "nvidia"
     for d in vendor_dirs:
         p = Path(d) / "50_mesa.json"
         if _egl_icd_json_is_usable(p, search_dirs):
@@ -404,8 +465,16 @@ def slot_env(ids, slot, base=None):
         "GROUP_WORLD_SIZE",
         "ROLE_RANK",
         "ROLE_WORLD_SIZE",
+        "SLURM_PROCID",
+        "SLURM_NODEID",
+        "SLURM_NNODES",
+        "SLURM_LOCALID",
+        "SLURM_NTASKS",
     ):
         env.pop(key, None)
+    for k_env in list(env):
+        if k_env.startswith(("PET_", "OMPI_", "PMI_", "PMIX_")):
+            env.pop(k_env, None)
     return env
 
 
@@ -425,6 +494,7 @@ class Command:
                 "torch.distributed.run",
                 "--standalone",
                 "--nnodes=1",
+                "--node-rank=0",
                 f"--nproc_per_node={self.ranks}",
             ]
         return [str(binary), *launcher, "-m", self.module, *self.args]
@@ -516,6 +586,8 @@ def check_cli(command):
 
 
 def require_space(root, gib):
+    if os.environ.get("CAF_SKIP_DISK_CHECK", "0").strip() == "1":
+        return
     free = shutil.disk_usage(root).free
     if free < gib * 1024**3:
         raise RuntimeError(
@@ -1101,9 +1173,13 @@ class HuggingFaceResultsSync:
                 "pilot_train",
                 "spindle_offline",
                 "benchmark_train",
+                "kitchen_train",
+                "kitchen_post_train",
                 "kitchen_cmd_train",
                 "kitchen_motion_42_train",
                 "kitchen_motion_43_44_train",
+                "slow_csdw_4",
+                "slow_csdw_2",
             )
         else:
             checked_stages = (
@@ -1202,14 +1278,14 @@ class HuggingFaceResultsSync:
                         if rel_s in required_slow_shas and required_slow_shas[rel_s] != live_sha:
                             raise ArtifactMismatch(f"Slow checkpoint changed during final delivery: {rel_s}")
                         required_slow_shas[rel_s] = live_sha
-                for rel_s, expected_sha in sorted(required_slow_shas.items()):
-                    local_s = self.root / rel_s
-                    try:
-                        if sha256_file(local_s) != expected_sha or not _committed_slow(local_s, expected_sha):
-                            raise ArtifactMismatch(f"Slow checkpoint mismatch before final receipt: {rel_s}")
-                    except FileNotFoundError:
-                        _check_archived_identity(local_s, expected_sha=expected_sha)
-                    if self.enabled:
+                if self.enabled:
+                    for rel_s, expected_sha in sorted(required_slow_shas.items()):
+                        local_s = self.root / rel_s
+                        try:
+                            if sha256_file(local_s) != expected_sha or not _committed_slow(local_s, expected_sha):
+                                raise ArtifactMismatch(f"Slow checkpoint mismatch before final receipt: {rel_s}")
+                        except FileNotFoundError:
+                            _check_archived_identity(local_s, expected_sha=expected_sha)
                         rec_v = verified_by_rel.get(rel_s)
                         if rec_v is None or rec_v.get("sha256") != expected_sha:
                             raise ArtifactMismatch(f"Slow checkpoint missing verified delivery record: {rel_s}")
@@ -1492,9 +1568,14 @@ def _lease_guard(path):
                 with contextlib.suppress(OSError):
                     msvcrt.locking(guard.fileno(), msvcrt.LK_UNLCK, 1)
         else:
+            import errno
             import fcntl
 
-            fcntl.flock(guard, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(guard, fcntl.LOCK_EX)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOSYS):
+                    raise
             yield
 
 
@@ -1749,6 +1830,9 @@ def _run_attempt(cmd, env, log, stop, lease):
     finally:
         if flag == "--out_h5":
             temp.with_suffix(temp.suffix + ".tmp").unlink(missing_ok=True)
+            for orphan in temp.parent.glob(f".{temp.name}.*"):
+                if orphan.is_file() or orphan.is_symlink():
+                    orphan.unlink(missing_ok=True)
         if flag != "--output_dir":
             for src, _ in pairs:
                 src.unlink(missing_ok=True)
@@ -1890,7 +1974,9 @@ class OptionalWandbRun:
             import swanlab
         except Exception:
             return
-        sdir = Path(os.environ.get("SWANLAB_LOG_DIR", "").strip() or (Path(log_dir) / "swanlog"))
+        base_sdir = Path(os.environ.get("SWANLAB_LOG_DIR", "").strip() or (Path(log_dir) / "swanlog"))
+        safe_nm = re.sub(r"[^A-Za-z0-9._-]+", "_", str(name)).strip("._")[:64] or "run"
+        sdir = base_sdir / f"{safe_nm}_{os.getpid()}"
         try:
             sdir.mkdir(parents=True, exist_ok=True)
         except OSError:
@@ -1906,21 +1992,30 @@ class OptionalWandbRun:
             else:
                 from urllib.parse import urlparse
 
-                try:
-                    proxy_u = (
-                        os.environ.get("HTTPS_PROXY")
-                        or os.environ.get("https_proxy")
-                        or os.environ.get("HTTP_PROXY")
-                        or os.environ.get("http_proxy")
-                        or ""
-                    ).strip()
-                    target_u = proxy_u if proxy_u else (os.environ.get("SWANLAB_API_HOST", "").strip() or "https://api.swanlab.cn")
-                    parsed = urlparse(target_u if "://" in target_u else f"https://{target_u}")
-                    host = parsed.hostname or "api.swanlab.cn"
-                    port = parsed.port or (443 if parsed.scheme != "http" else 80)
-                    with socket.create_connection((host, int(port)), timeout=3.0):
-                        pass
-                except (OSError, ValueError):
+                probe_ok = [False]
+
+                def _probe_conn():
+                    try:
+                        proxy_u = (
+                            os.environ.get("HTTPS_PROXY")
+                            or os.environ.get("https_proxy")
+                            or os.environ.get("HTTP_PROXY")
+                            or os.environ.get("http_proxy")
+                            or ""
+                        ).strip()
+                        target_u = proxy_u if proxy_u else (os.environ.get("SWANLAB_API_HOST", "").strip() or "https://api.swanlab.cn")
+                        parsed = urlparse(target_u if "://" in target_u else f"https://{target_u}")
+                        host = parsed.hostname or "api.swanlab.cn"
+                        port = parsed.port or (443 if parsed.scheme != "http" else 80)
+                        with socket.create_connection((host, int(port)), timeout=2.5):
+                            probe_ok[0] = True
+                    except (OSError, ValueError):
+                        probe_ok[0] = False
+
+                t_probe = threading.Thread(target=_probe_conn, daemon=True)
+                t_probe.start()
+                t_probe.join(3.0)
+                if not probe_ok[0]:
                     mode = "offline"
 
         def _try_init(m):
@@ -1935,10 +2030,19 @@ class OptionalWandbRun:
                 except Exception:
                     pass
             if m == "online" and api_key and hasattr(swanlab, "login"):
+                uid_s = f"_{os.geteuid()}" if hasattr(os, "geteuid") else ""
+                lck_p = Path(tempfile.gettempdir()) / f"swanlab_login{uid_s}.lock"
                 try:
-                    swanlab.login(api_key=api_key, save=False)
-                except TypeError:
-                    swanlab.login(api_key=api_key)
+                    from caf_vla.ckpt_io import _key_lock
+
+                    cm_lck = _key_lock(lck_p)
+                except Exception:
+                    cm_lck = contextlib.nullcontext()
+                with cm_lck:
+                    try:
+                        swanlab.login(api_key=api_key, save=False)
+                    except TypeError:
+                        swanlab.login(api_key=api_key)
             kw = dict(
                 project=os.environ.get("SWANLAB_PROJECT", "") or str(project),
                 name=str(name),

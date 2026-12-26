@@ -3,6 +3,7 @@ import os
 
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 import argparse
+from datetime import timedelta
 import hashlib
 import tempfile
 import json
@@ -300,7 +301,8 @@ class ResumeSampler(Sampler):
 
 @contextmanager
 def host_save_lock():
-    path = Path(os.environ.get("CAF_LOCAL_LOCK_DIR", tempfile.gettempdir())) / "caf_vla_zero2_save.lock"
+    uid_s = f"_{os.geteuid()}" if hasattr(os, "geteuid") else ""
+    path = Path(os.environ.get("CAF_LOCAL_LOCK_DIR", tempfile.gettempdir())) / f"caf_vla_zero2_save{uid_s}.lock"
     with _key_lock(path):
         yield
 
@@ -333,6 +335,9 @@ def _managed_resume_target(link):
     if not link.is_symlink():
         if link.exists():
             raise RuntimeError("Refusing to overwrite a non-managed resume path")
+        return None
+    if not link.exists():
+        link.unlink(missing_ok=True)
         return None
     target = link.resolve(strict=True)
     if target.parent != link.parent.resolve() or not target.name.startswith(".resume-"):
@@ -485,7 +490,7 @@ def main() -> None:
     if args.starvla_root not in sys.path:
         sys.path.insert(0, args.starvla_root)
     from accelerate import Accelerator, DataLoaderConfiguration, DeepSpeedPlugin
-    from accelerate.utils import DistributedType, set_seed
+    from accelerate.utils import DistributedType, InitProcessGroupKwargs, set_seed
     from omegaconf import OmegaConf
     from transformers import get_scheduler
     from starVLA.model.framework.base_framework import build_framework
@@ -658,9 +663,13 @@ def main() -> None:
     if wd_dit_trunk is not None:
         cfg.trainer.optimizer.weight_decay_dit_trunk = float(wd_dit_trunk)
     dl_cfg = DataLoaderConfiguration(dispatch_batches=False)
+    pg_kwargs = InitProcessGroupKwargs(timeout=timedelta(minutes=60))
     if args.no_deepspeed:
         accelerator = Accelerator(
-            mixed_precision="bf16", gradient_accumulation_steps=grad_accum, dataloader_config=dl_cfg
+            mixed_precision="bf16",
+            gradient_accumulation_steps=grad_accum,
+            dataloader_config=dl_cfg,
+            kwargs_handlers=[pg_kwargs],
         )
     else:
         if "LOCAL_RANK" not in os.environ:
@@ -680,6 +689,7 @@ def main() -> None:
             mixed_precision="bf16",
             gradient_accumulation_steps=grad_accum,
             dataloader_config=dl_cfg,
+            kwargs_handlers=[pg_kwargs],
         )
     rank = accelerator.process_index
     set_seed(args.seed)
@@ -912,11 +922,30 @@ def main() -> None:
     }
     attempted_steps = successful_steps = skipped_steps = 0
     if args.resume_from_state_dir:
-        from caf_vla.ckpt_io import prune_unpinned_cache, unpin_ckpt_for_pid
+        import shutil
+        from caf_vla.ckpt_io import _dir_size_bytes, _local_cache_root, prune_unpinned_cache, unpin_ckpt_for_pid
 
         with host_save_lock() if accelerator.is_main_process else nullcontext():
             accelerator.wait_for_everyone()
-            res_p = stage_ckpt_for_load(args.resume_from_state_dir)
+            res_src = Path(args.resume_from_state_dir)
+            req_nastk = os.environ.get("CAF_REQUIRE_NASTK", "0").strip() == "1"
+            use_direct_resume = False
+            if not req_nastk and res_src.exists():
+                try:
+                    cache_root = _local_cache_root()
+                    cache_root.mkdir(parents=True, exist_ok=True)
+                    need_b = _dir_size_bytes(res_src.resolve())
+                    free_b = shutil.disk_usage(cache_root).free
+                    if free_b < max(2 * need_b, 20 << 30):
+                        use_direct_resume = True
+                        if accelerator.is_main_process:
+                            print(
+                                f"[WARN] Local cache free {free_b / (1024**3):.1f} GiB < 2x resume_state {need_b / (1024**3):.1f} GiB; loading resume_state directly from {res_src}.",
+                                flush=True,
+                            )
+                except OSError:
+                    pass
+            res_p = res_src.resolve() if use_direct_resume else stage_ckpt_for_load(args.resume_from_state_dir)
             try:
                 rmeta = json.loads((res_p / "resume_meta.json").read_text(encoding="utf-8"))
                 for key, value in resume_identity.items():
@@ -930,9 +959,10 @@ def main() -> None:
                 accelerator.load_state(str(res_p))
                 accelerator.wait_for_everyone()
             finally:
-                unpin_ckpt_for_pid(res_p)
+                if not use_direct_resume:
+                    unpin_ckpt_for_pid(res_p)
             accelerator.wait_for_everyone()
-            if accelerator.is_main_process:
+            if accelerator.is_main_process and not use_direct_resume:
                 prune_unpinned_cache()
             accelerator.wait_for_everyone()
     num_workers = 0 if args.smoke else int(cfg.datasets.vla_data.get("num_workers", 2))
@@ -1009,7 +1039,7 @@ def main() -> None:
 
     wb = OptionalWandbRun(
         project="caf_stage1",
-        name=out_dir.name,
+        name=f"{out_dir.parent.name}_{out_dir.name}",
         log_dir=out_dir,
         config={"target_type": args.target_type, "seed": int(args.seed), "max_steps": int(max_steps)},
         enabled=bool(accelerator.is_main_process and (not args.smoke)),
@@ -1219,6 +1249,7 @@ def main() -> None:
                 {
                     **training_identity,
                     "final_ckpt_sha256": _file_sha256(ckpt_path),
+                    "final_ckpt_size": int(ckpt_path.stat().st_size),
                     "run_attempt_uuid": run_attempt_uuid,
                     "successful_steps": successful_steps,
                     "attempted_steps": attempted_steps,

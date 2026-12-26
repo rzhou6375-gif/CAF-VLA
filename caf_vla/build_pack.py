@@ -350,6 +350,7 @@ def fit_pack_statistics(directory, manifest):
         )
         b1[robot], em[robot] = nominal, mixture
         diag["b1_arm_active_only"] = bool(is_12d)
+        diag["norm_arm_active_only"] = bool(is_12d)
         diag["arm_active_frac"] = float(np.mean(arm_active[mask]))
         diagnostics[robot] = diag
         grip[robot] = UnclippedQuantileNormalizer.fit(states[mask, 9:11]).to_dict()

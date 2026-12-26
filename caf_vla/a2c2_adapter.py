@@ -382,10 +382,12 @@ def main():
         model.parameters(), lr=1e-5, weight_decay=1e-5, fused=bool(device.type == "cuda")
     )
     from scripts.cluster import OptionalWandbRun
+    import re as _re_sl
 
+    _clean_out = _re_sl.sub(r"^\.[0-9a-f]{16,}\.", "", out.name)
     wb = OptionalWandbRun(
         project="caf_a2c2",
-        name=out.name,
+        name=f"{Path(args.pack_dir).name}_{_clean_out}",
         log_dir=out,
         config={"steps": steps, "lr": 1e-5},
         enabled=not args.smoke,

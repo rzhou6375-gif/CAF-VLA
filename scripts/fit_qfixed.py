@@ -77,7 +77,7 @@ def main() -> None:
             ds.robot_names
         ), f"fast_ckpt robot_names mismatch: {ckpt['robot_names']} != {ds.robot_names}"
     slow_seed = _validate_cache_identity(args.anchor_h5, args.wrist_h5, ds)
-    if ckpt["train_cfg"]["slow_seed"] != slow_seed or args.task not in ds.manifest["tasks"]:
+    if ckpt["train_cfg"]["slow_seed"] != slow_seed or (args.task != "all" and args.task not in ds.manifest["tasks"]):
         raise ValueError("Mismatched slow seed or task")
     ds.preload_caches_to_ram()
     H_exec = int(args.exec_horizon)
@@ -98,7 +98,7 @@ def main() -> None:
         for ep_i, ep_len in enumerate(ds.ep_lengths):
             n_valid = max(0, int(ep_len) - 1)
             ep_task = ds.ep_tasks[ep_i]
-            if ep_task != args.task:
+            if args.task != "all" and ep_task != args.task:
                 ep_start += n_valid
                 continue
             t0_list = list(range(0, n_valid, H_exec))

@@ -1139,10 +1139,13 @@ def train_fast_compensator(
         saved_ckpts_manifest[name] = name
 
     from scripts.cluster import OptionalWandbRun
+    import re as _re_sl
 
+    _clean_out = _re_sl.sub(r"^\.[0-9a-f]{16,}\.", "", out_path.name)
+    _task_lbl = Path(pack_dir).name
     wb = OptionalWandbRun(
         project="caf_stage2",
-        name=out_path.name,
+        name=f"{_task_lbl}_{_clean_out}",
         log_dir=out_path,
         config={"tier": tier, "mode": mode, "seed": seed, "total_steps": total_steps, "lr": lr},
         enabled=not smoke,

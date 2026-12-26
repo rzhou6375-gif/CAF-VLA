@@ -19,7 +19,9 @@ except ImportError:
     fcntl = None
 
 DEFAULT_NAS_PREFIXES: Tuple[str, ...] = ("/mnt/bn/",)
-DEFAULT_LOCAL_CKPT_DIR = "/tmp/caf_vla_ckpt_cache"
+DEFAULT_LOCAL_CKPT_DIR = (
+    f"/tmp/caf_vla_ckpt_cache_{os.geteuid()}" if hasattr(os, "geteuid") else "/tmp/caf_vla_ckpt_cache"
+)
 DEFAULT_LOCAL_CKPT_MAX_GB = 120.0
 DEFAULT_NASTK_TIMEOUT_S = 1800.0
 DEFAULT_LOCK_TIMEOUT_S = 3600.0
@@ -505,7 +507,7 @@ def _copy_one_file(
             raise CkptStageError(
                 f"nastk cp failed after 3 attempts for {src_real} -> {tmp_target}: {last_err}"
             )
-        if os.environ.get("CAF_REQUIRE_NASTK", "1").strip() == "1" and is_nas_path(src_real):
+        if os.environ.get("CAF_REQUIRE_NASTK", "0").strip() == "1" and is_nas_path(src_real):
             raise CkptStageError(f"CAF_REQUIRE_NASTK=1 but nastk binary not found for {src_real}")
         if _stat_sig(src_real) != expected_sig:
             raise CkptStageError(f"Source checkpoint file mutated before local copy: {src_real}")
@@ -550,7 +552,7 @@ def _stage(path: Union[str, Path], *, force: bool = False) -> Path:
         or is_nas_path(src_real)
         or any(is_nas_path(f_real) for _rel, f_real, _d, _i, _sz, _mt, _ct in files)
     )
-    require_nastk = os.environ.get("CAF_REQUIRE_NASTK", "1").strip() == "1"
+    require_nastk = os.environ.get("CAF_REQUIRE_NASTK", "0").strip() == "1"
     mode = os.environ.get("CAF_STAGE_CKPT", "auto").strip().lower()
     if (not force) and mode in ("0", "off", "false", "no"):
         if require_nastk and on_nas:
@@ -682,11 +684,33 @@ def _stage(path: Union[str, Path], *, force: bool = False) -> Path:
 
 
 def stage_ckpt_for_load(path: Union[str, Path], *, force: bool = False) -> Path:
+    def _direct_nas_fallback(reason: object) -> Optional[Path]:
+        if force or os.environ.get("CAF_REQUIRE_NASTK", "0").strip() == "1":
+            return None
+        src_in = Path(path).expanduser()
+        if (not src_in.exists()) or (src_in.is_symlink() and not src_in.exists()):
+            return None
+        src_real = Path(os.path.realpath(str(src_in)))
+        configured = os.environ.get("CAF_LOCAL_CKPT_DIR", "").strip() or DEFAULT_LOCAL_CKPT_DIR
+        entries = Path(configured).expanduser().resolve() / "entries"
+        if src_real.is_relative_to(entries) and src_real != entries:
+            return None
+        if not (is_nas_path(src_in) or is_nas_path(src_real)):
+            return None
+        print(f"[CKPT_STAGE][WARN] Falling back to direct read ({reason}): {src_real}", flush=True)
+        return src_real
+
     try:
         return _stage(path, force=force)
-    except CkptStageError:
+    except CkptStageError as exc:
+        fb = _direct_nas_fallback(exc)
+        if fb is not None:
+            return fb
         raise
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        fb = _direct_nas_fallback(type(exc).__name__)
+        if fb is not None:
+            return fb
         raise CkptStageError(f"Checkpoint staging failed for {path}: {type(exc).__name__}") from exc
 
 

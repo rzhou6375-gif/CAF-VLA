@@ -8,7 +8,6 @@ __pycache__/
 /.venv*/
 /.env
 /.env.wandb
-/.env.swanlab
 swanlog/
 work_gpu/
 models/

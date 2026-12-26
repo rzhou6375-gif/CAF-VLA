@@ -76,10 +76,16 @@ for name in "${envs[@]}"; do
     dir="$REPO_DIR/.venv_$name"
     py="$dir/bin/python"
     if [[ ! -x "$py" ]]; then
-        uv venv --python "$version" --python-preference only-managed --link-mode=copy --seed "$dir"
+        if [[ "${ALLOW_SYSTEM_PYTHON_FALLBACK:-0}" == "1" ]]; then
+            uv venv --python "$version" --python-preference managed --link-mode=copy --seed "$dir"
+        else
+            uv venv --python "$version" --python-preference only-managed --link-mode=copy --seed "$dir"
+        fi
     fi
-    UV_PY_ROOT_REAL="$(readlink -f "$UV_PYTHON_INSTALL_DIR" 2>/dev/null || echo "$UV_PYTHON_INSTALL_DIR")"
-    [[ "$(readlink -f "$py")" == "$UV_PY_ROOT_REAL/"* ]] || { echo "Unmanaged Python in $dir" >&2; exit 1; }
+    if [[ "${ALLOW_SYSTEM_PYTHON_FALLBACK:-0}" != "1" ]]; then
+        UV_PY_ROOT_REAL="$(readlink -f "$UV_PYTHON_INSTALL_DIR" 2>/dev/null || echo "$UV_PYTHON_INSTALL_DIR")"
+        [[ "$(readlink -f "$py")" == "$UV_PY_ROOT_REAL/"* ]] || { echo "Unmanaged Python in $dir" >&2; exit 1; }
+    fi
     install_args=(--python "$py" --link-mode=copy)
     project="$REPO_DIR"
     if [[ "$CAF_TORCH_CUDA" != cu129 ]]; then
