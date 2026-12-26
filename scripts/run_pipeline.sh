@@ -124,8 +124,21 @@ unset PYTHONPATH
 if [[ "$is_train_only" != "1" && "${LIBGL_ALWAYS_SOFTWARE:-0}" == "1" && -d "$REPO_DIR/scripts/_mesa_compat" ]]; then
     export PYTHONPATH="$REPO_DIR/scripts/_mesa_compat"
 fi
-if [[ -L DATA/CAF-VLA && ! -e DATA/CAF-VLA ]]; then
-    echo "Broken DATA/CAF-VLA symlink. Repair the mount before launch." >&2
+_caf_assets_dir="$REPO_DIR/DATA"
+_caf_next_dir=0
+for _caf_arg in "$@"; do
+    if [[ "$_caf_next_dir" == 1 ]]; then
+        _caf_assets_dir="$_caf_arg"
+        _caf_next_dir=0
+        continue
+    fi
+    case "$_caf_arg" in
+        --data-dir) _caf_next_dir=1 ;;
+        --data-dir=*) _caf_assets_dir="${_caf_arg#*=}" ;;
+    esac
+done
+if [[ -L "$_caf_assets_dir/CAF-VLA" && ! -e "$_caf_assets_dir/CAF-VLA" ]]; then
+    echo "Broken ${_caf_assets_dir}/CAF-VLA symlink. Repair the mount before launch." >&2
     exit 1
 fi
 for env in "${required[@]}"; do

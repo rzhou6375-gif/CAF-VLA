@@ -772,13 +772,34 @@ def _soft_require_space(root, rec_gib, *, primary=True, hard_floor_gib=30):
 
 
 def _deferred_trained_ready(cmd):
-    if cmd.module == "caf_vla.a2c2_adapter":
-        out = Path(cmd.args[cmd.args.index("--output_dir") + 1])
-        return (out / "final.pt").is_file()
-    if cmd.module == "caf_vla.train_stage2_fast":
-        out = Path(cmd.args[cmd.args.index("--output_dir") + 1])
-        return (out / "fast_final.pt").is_file() and (out / "STAGE2_COMPLETE.json").is_file()
-    return False
+    if cmd.module not in ("caf_vla.a2c2_adapter", "caf_vla.train_stage2_fast"):
+        return False
+    out = Path(cmd.args[cmd.args.index("--output_dir") + 1])
+    try:
+        if cmd.module == "caf_vla.a2c2_adapter":
+            f = out / "final.pt"
+            return f.is_file() and f.stat().st_size > 0
+        f = out / "fast_final.pt"
+        record = read_json(out / "STAGE2_COMPLETE.json")
+        return (
+            f.is_file()
+            and f.stat().st_size > 0
+            and isinstance(record, dict)
+            and record.get("final_ckpt") == f.name
+            and record.get("smoke_run") is False
+        )
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _require_deferred_files(commands, task):
+    missing = [
+        str(cmd.args[cmd.args.index("--output_dir") + 1])
+        for cmd in commands
+        if not _deferred_trained_ready(cmd)
+    ]
+    if missing:
+        raise FileNotFoundError(f"Deferred evaluation for {task} has missing/invalid artifacts: {missing}")
 
 
 def _dormant_main_stems(portfolio, eval_non_primary_pool="dev50"):
@@ -1488,11 +1509,36 @@ def benchmark_train(r, portfolio, include_csdw, track, sync, run):
     return outs
 
 
+def _deferred_main_commands(r, portfolio):
+    primary_cand = primary_candidate_for(portfolio)
+    cmd_fresh_train = r.fast(primary_cand, 42, r.out / "cmd_fresh", kind="cmd")
+    cmd_stale_train = r.fast(primary_cand, 42, r.out / "cmd_stale_trained", kind="cmd", feedback_mode="stale")
+    motion_cmds = [r.fast(name, 42, r.out / "cand" / name, peak=False) for name in portfolio]
+    motion_cmds.extend(
+        r.fast(primary_cand, s_extra, r.out / "cand" / f"{primary_cand}_s{s_extra}") for s_extra in (43, 44)
+    )
+    motion_cmds.append(r.fast(primary_cand, 42, r.out / "caf_stale_trained", feedback_mode="stale"))
+    motion_cmds.append(r.fast(primary_cand, 42, r.out / "no_wrist", no_wrist=True))
+    motion_cmds.append(r.fast(primary_cand, 42, r.out / "ungated", ungated=True))
+    if r.rc:
+        motion_cmds.append(r.fast(primary_cand, 42, r.out / "zero_ctx", zero=True))
+    return [r.a2c2(), cmd_fresh_train, cmd_stale_train, *motion_cmds]
+
+
 def benchmark(r, portfolio, include_csdw, track, sync, run, *, eval_deferred=False, eval_non_primary_pool="dev50"):
     portfolio = _norm_portfolio(portfolio)
     _soft_require_space(r.root, 20 if eval_deferred else (420 if r.rc else 100), primary=getattr(sync, "primary", True), hard_floor_gib=20 if eval_deferred else 40)
     run = CompletedCommands(r, run)
     primary_cand = primary_candidate_for(portfolio)
+    _, cmd_fresh_train, cmd_stale_train, *motion_cmds = _deferred_main_commands(r, portfolio)
+    if eval_deferred:
+        _require_deferred_files([r.a2c2(), cmd_fresh_train, cmd_stale_train, *motion_cmds], r.task)
+    a2_ready = run.ready(r.a2c2()) or (eval_deferred and _deferred_trained_ready(r.a2c2()))
+    cf_ready = run.ready(cmd_fresh_train) or (eval_deferred and _deferred_trained_ready(cmd_fresh_train))
+    cs_ready = run.ready(cmd_stale_train) or (eval_deferred and _deferred_trained_ready(cmd_stale_train))
+    pending_motion = [cmd for cmd in motion_cmds if not (run.ready(cmd) or (eval_deferred and _deferred_trained_ready(cmd)))]
+    if eval_deferred and (pending_motion or not (a2_ready and cf_ready and cs_ready)):
+        raise RuntimeError("Deferred evaluation cannot schedule training")
     final = r.out / "main"
     final.mkdir(parents=True, exist_ok=True)
     for kind in ("vla_motion", "vla_motion_track", "space_style", "vla_cmd", "spindle"):
@@ -1501,11 +1547,6 @@ def benchmark(r, portfolio, include_csdw, track, sync, run, *, eval_deferred=Fal
         run(r.evaluate(kind, final / f"{kind}.json", weights=fast, spindle_expected_mode=sp_mode, eval_seed=42))
     if not r.rc or include_csdw:
         run(r.evaluate("vla_cmd", final / "csdw.json", slow="csdw", eval_seed=42))
-    cmd_fresh_train = r.fast(primary_cand, 42, r.out / "cmd_fresh", kind="cmd")
-    cmd_stale_train = r.fast(primary_cand, 42, r.out / "cmd_stale_trained", kind="cmd", feedback_mode="stale")
-    a2_ready = run.ready(r.a2c2()) or (eval_deferred and _deferred_trained_ready(r.a2c2()))
-    cf_ready = run.ready(cmd_fresh_train) or (eval_deferred and _deferred_trained_ready(cmd_fresh_train))
-    cs_ready = run.ready(cmd_stale_train) or (eval_deferred and _deferred_trained_ready(cmd_stale_train))
     if not (a2_ready and cf_ready and cs_ready):
         for cmd in r.caches("cmd", 42, wrist=not (cf_ready and cs_ready)):
             run(cmd)
@@ -1555,16 +1596,6 @@ def benchmark(r, portfolio, include_csdw, track, sync, run, *, eval_deferred=Fal
     sync.archive(r.out / "cmd_fresh")
     sync.archive(r.out / "cmd_stale_trained")
     cleanup_features(r, "cmd", 42)
-    motion_cmds = [r.fast(name, 42, r.out / "cand" / name, peak=False) for name in portfolio]
-    motion_cmds.extend(
-        r.fast(primary_cand, s_extra, r.out / "cand" / f"{primary_cand}_s{s_extra}") for s_extra in (43, 44)
-    )
-    motion_cmds.append(r.fast(primary_cand, 42, r.out / "caf_stale_trained", feedback_mode="stale"))
-    motion_cmds.append(r.fast(primary_cand, 42, r.out / "no_wrist", no_wrist=True))
-    motion_cmds.append(r.fast(primary_cand, 42, r.out / "ungated", ungated=True))
-    if r.rc:
-        motion_cmds.append(r.fast(primary_cand, 42, r.out / "zero_ctx", zero=True))
-    pending_motion = [cmd for cmd in motion_cmds if not (run.ready(cmd) or (eval_deferred and _deferred_trained_ready(cmd)))]
     if pending_motion:
         for cmd in r.caches("motion", 42):
             run(cmd)
@@ -1611,7 +1642,9 @@ def benchmark(r, portfolio, include_csdw, track, sync, run, *, eval_deferred=Fal
     run(r.evaluate("caf_vla", final / "no_wrist.json", seed=42, weights=r.out / "no_wrist" / "fast_final.pt", eval_seed=42))
     run(r.evaluate("caf_vla", final / "ungated.json", seed=42, weights=r.out / "ungated" / "fast_final.pt", eval_seed=42))
     if not r.rc:
-        gt_raw = r.raw / "mimicgen_120d" / f"{r.task.lower()}.hdf5"
+        from caf_vla.build_pack import TASK_TO_HDF5
+
+        gt_raw = r.raw / "mimicgen_120d" / TASK_TO_HDF5[r.task]
         if eval_deferred and not gt_raw.is_file():
             print(f"[WARN] Skipping gt_state_action_diag for {r.task} (raw HDF5 absent in deferred eval: {gt_raw})", file=sys.stderr, flush=True)
         else:
@@ -2339,9 +2372,11 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
     if rc in tasks:
         if not args.train_only:
             rc_raw_dir = raw / "robocasa_v02_human_raw"
-            if args.eval_deferred and args.offline_assets and (not audit.is_file()) and (not rc_raw_dir.is_dir()):
+            if args.eval_deferred and args.offline_assets and not audit.is_file() and (
+                not rc_raw_dir.is_dir() or len([p for p in rc_raw_dir.glob("*/demo.hdf5") if p.is_file() and p.stat().st_size]) != 24
+            ):
                 print(
-                    f"[WARN] Skipping paired base replay audit in deferred offline eval (raw dir absent: {rc_raw_dir})",
+                    f"[WARN] Skipping paired base replay audit in deferred offline eval (raw directory missing or incomplete: {rc_raw_dir})",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -2490,6 +2525,15 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
                     width,
                     after=(lambda _: sync.request_sweep(queue, prune)) if sync.primary else None,
                 )
+    if args.eval_deferred:
+        missing = []
+        for r in recipes.values():
+            try:
+                _require_deferred_files(_deferred_main_commands(r, portfolio), r.task)
+            except FileNotFoundError as exc:
+                missing.append(str(exc))
+        if missing:
+            raise FileNotFoundError("\n".join(missing))
     groups = collections.defaultdict(list)
     for recipe in recipes.values():
         groups[recipe.robot].append(recipe)
@@ -2722,8 +2766,12 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
                     outs.extend(command_artifacts(c, r_rc.robot))
                 return outs
 
+            if args.eval_deferred:
+                _require_deferred_files([*cmd_cmds_map.values(), *m42_cmds.values()], r_rc.task)
             need_cmd_stage = not _stage_jobs_verified(("kitchen_train", "kitchen_cmd_train"), cmd_train_jobs, cmd_in_digests, cmd_cmds_map)
             need_m42_stage = not _stage_jobs_verified(("kitchen_train", "kitchen_motion_42_train"), m42_jobs, m42_in_digests, m42_cmds)
+            if args.eval_deferred and (need_cmd_stage or need_m42_stage):
+                raise RuntimeError("Deferred evaluation cannot schedule kitchen training")
             need_post_stage = bool(post_jobs) and (
                 need_m42_stage or (not _stage_jobs_verified("kitchen_post_train", post_jobs, post_in_digests, post_cmds_map))
             )
@@ -3798,7 +3846,7 @@ def main(argv=None):
                         outputs=lambda _: [r_pk.pack / "manifest.json" for r_pk in recipes.values()],
                     )
                     packs_prematerialized = _all_packs_prematerialized(recipes, eval_deferred=False)
-                raw = (data / "raw_datasets") if ((args.train_only or args.eval_deferred) and packs_prematerialized) else resolve_raw_dir(data)
+                raw = resolve_raw_dir(data)
                 allow_missing_rcpt = args.offline_assets and (os.environ.get("STRICT_MODEL_RECEIPT", "0").strip() != "1")
                 prov = build_assets_provenance(
                     data,
@@ -3839,7 +3887,7 @@ def main(argv=None):
             )
             if not packs_prematerialized and (args.train_only or args.eval_deferred):
                 packs_prematerialized = _all_packs_prematerialized(recipes, eval_deferred=args.eval_deferred)
-            raw = (data / "raw_datasets") if ((args.train_only or args.eval_deferred) and packs_prematerialized) else resolve_raw_dir(data)
+            raw = resolve_raw_dir(data)
             recipes = {t: dataclasses.replace(r, raw=raw) for t, r in recipes.items()}
             if not primary and not args.mg_only and (not args.train_only):
                 unpack_kitchen(raw, ROOT / "third_party/robocasa/robocasa/models/assets")
