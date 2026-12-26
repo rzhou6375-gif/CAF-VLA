@@ -876,7 +876,12 @@ class Stage2CachedFastDataset(Dataset):
         )
 
     def get_batch_from_ram(
-        self, anchor_indices: np.ndarray, device: str, rng: Optional[np.random.Generator] = None
+        self,
+        anchor_indices: np.ndarray,
+        device: str,
+        rng: Optional[np.random.Generator] = None,
+        *,
+        include_bt: bool = True,
     ) -> Dict[str, Optional[torch.Tensor]]:
         assert self._ram_loaded and self._ram_chunks is not None
         assert self._ram_ct is not None and self._ram_cv is not None
@@ -1002,7 +1007,9 @@ class Stage2CachedFastDataset(Dataset):
             else:
                 vis_t = _fetch_ds(g_obs)
                 vis_anc_t = vis_t if self.feedback_mode == "stale" else _fetch_ds(g_t0)
-        return {
+        step_h_t = torch.from_numpy(h).to(device=device, non_blocking=True)
+        obs_step_h_t = torch.zeros_like(step_h_t) if self.feedback_mode == "stale" else step_h_t
+        out_batch: Dict[str, Optional[torch.Tensor]] = {
             "vis_tokens": vis_t,
             "vis_anchor_tokens": vis_anc_t,
             "c_text": torch.from_numpy(np.ascontiguousarray(self._ram_ct[g_t0])).to(
@@ -1015,18 +1022,18 @@ class Stage2CachedFastDataset(Dataset):
             "plan_chunk_norm": torch.from_numpy(np.ascontiguousarray(plan_chunk)).to(
                 device=device, non_blocking=True
             ),
-            "step_h": torch.from_numpy(h).to(device=device, non_blocking=True),
-            "obs_step_h": torch.from_numpy(np.zeros_like(h) if self.feedback_mode == "stale" else h).to(
-                device=device, non_blocking=True
-            ),
+            "step_h": step_h_t,
+            "obs_step_h": obs_step_h_t,
             "robot_idx": torch.from_numpy(rids).to(device=device, non_blocking=True),
             "r_target_std": torch.from_numpy(r_tar_arr).to(device=device, non_blocking=True),
             "z_star": torch.from_numpy(z_arr).to(device=device, non_blocking=True),
             "g_demo": torch.from_numpy(g_demo_t).to(device=device, non_blocking=True),
             "g_valid": torch.from_numpy(g_valid_t).to(device=device, non_blocking=True),
             "w_valid": torch.from_numpy(self._flat_arm_active[g_t]).to(device=device, non_blocking=True),
-            "b_t": torch.from_numpy(b_t).to(device=device, non_blocking=True),
         }
+        if include_bt:
+            out_batch["b_t"] = torch.from_numpy(b_t).to(device=device, non_blocking=True)
+        return out_batch
 
     def __getstate__(self) -> dict:
         state = self.__dict__.copy()

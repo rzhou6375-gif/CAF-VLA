@@ -595,6 +595,34 @@ def require_space(root, gib):
         )
 
 
+def _read_tail_lines(path, max_lines=200, chunk_size=65536):
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return ""
+    if size == 0 or max_lines <= 0:
+        return ""
+    with path.open("rb") as fh:
+        pos = size
+        chunks = []
+        newline_count = 0
+        while pos > 0 and newline_count <= max_lines:
+            read_len = min(chunk_size, pos)
+            pos -= read_len
+            fh.seek(pos)
+            buf = fh.read(read_len)
+            chunks.append(buf)
+            newline_count += buf.count(b"\n")
+            chunk_size = min(chunk_size * 2, 1024 * 1024)
+    data = b"".join(reversed(chunks))
+    if pos > 0:
+        first_nl = data.find(b"\n")
+        if first_nl != -1:
+            data = data[first_nl + 1 :]
+    text = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    return "".join(text.splitlines(keepends=True)[-max_lines:])
+
+
 class ArtifactMismatch(IOError):
     pass
 
@@ -803,7 +831,7 @@ def verify_archived_slow_receipt(
 
 
 class HuggingFaceResultsSync:
-    def __init__(self, root, tag, enabled=True, primary=True, results_repo="", remote_prefix=""):
+    def __init__(self, root, tag, enabled=True, primary=True, results_repo="", remote_prefix="", warn_only_space=False):
         self.root = root
         self.tag = tag
         self.repo_id = _resolve_results_repo(results_repo) if enabled else ""
@@ -812,6 +840,7 @@ class HuggingFaceResultsSync:
         ).strip("/")
         self.enabled = bool(enabled and self.repo_id)
         self.primary = primary
+        self.warn_only_space = bool(warn_only_space)
         self.control = root / "cluster_queue"
         self.pending_dir = self.control / "pending"
         self.redacted = self.control / "redacted"
@@ -1009,8 +1038,7 @@ class HuggingFaceResultsSync:
             if path.is_symlink() or not path.resolve().is_relative_to(self.root.resolve()):
                 raise ValueError("External log path")
             rel = path.relative_to(self.root)
-            with path.open(encoding="utf-8", errors="replace") as source:
-                tail = "".join(collections.deque(source, maxlen=200))
+            tail = _read_tail_lines(path, max_lines=200)
             tails.append(f"--- {rel.as_posix()} ---\n{tail}\n")
             job = self.control / path.relative_to(self.root / "logs")
             if final or job.with_suffix(".done").is_file() or path.with_suffix(".finished").is_file():

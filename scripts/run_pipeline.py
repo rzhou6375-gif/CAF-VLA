@@ -763,16 +763,18 @@ def _kitchen_weight_paths(r_rc, include_csdw, track=False, portfolio=PORTFOLIO_C
     return paths
 
 
-def _soft_require_space(root, rec_gib, *, primary=True, hard_floor_gib=30):
+def _soft_require_space(root, rec_gib, *, primary=True, hard_floor_gib=30, warn_only=False):
     if not primary:
         return
     floor_gib = min(int(rec_gib), int(hard_floor_gib))
-    require_space(root, floor_gib)
+    explicit_enforce = os.environ.get("CAF_SKIP_DISK_CHECK", "").strip() == "0"
+    if (not warn_only) or explicit_enforce:
+        require_space(root, floor_gib)
     try:
         free_gb = shutil.disk_usage(root).free / (1024**3)
         if free_gb < float(rec_gib):
             print(
-                f"[WARN] Free disk {free_gb:.1f} GiB < recommended {rec_gib} GiB for {root}; continuing above {floor_gib} GiB safety floor.",
+                f"[WARN] Free disk {free_gb:.1f} GiB < recommended {rec_gib} GiB for {root}; continuing.",
                 file=sys.stderr,
                 flush=True,
             )
@@ -1306,6 +1308,10 @@ def train_slow(r, kind, seed, sync, run):
     folder = r.slow_dir(kind, seed)
     path = r.ckpt(kind, seed)
     if not path.exists() and path.with_suffix(".archived.json").is_file():
+        if not getattr(sync, "enabled", False):
+            raise FileNotFoundError(
+                f"Slow checkpoint {path} was archived and removed locally, and remote restore is disabled in local/offline mode."
+            )
         restore_slow(path, r.root, tag=sync.tag, remote_prefix=sync.remote_prefix, results_repo=sync.repo_id)
     if not (folder / "TRAINING_COMPLETE.json").exists():
         if r.smoke:
@@ -1316,7 +1322,13 @@ def train_slow(r, kind, seed, sync, run):
                 raise RuntimeError("Smoke run failed to publish a resume slot")
             run(resume)
         else:
-            _soft_require_space(r.root, 132, primary=True, hard_floor_gib=20)
+            _soft_require_space(
+                r.root,
+                132,
+                primary=True,
+                hard_floor_gib=20,
+                warn_only=bool(getattr(sync, "warn_only_space", False)),
+            )
             run(r.slow(kind, seed))
     if not (folder / "TRAINING_COMPLETE.json").is_file() or not r.ckpt(kind, seed).is_file():
         raise RuntimeError(f"Missing final slow export in {folder}")
@@ -1437,7 +1449,13 @@ def lock_winner(root):
 
 def benchmark_train(r, portfolio, include_csdw, track, sync, run):
     portfolio = _norm_portfolio(portfolio)
-    _soft_require_space(r.root, 420 if r.rc else 100, primary=getattr(sync, "primary", True), hard_floor_gib=30)
+    _soft_require_space(
+        r.root,
+        420 if r.rc else 100,
+        primary=getattr(sync, "primary", True),
+        hard_floor_gib=30,
+        warn_only=bool(getattr(sync, "warn_only_space", False)),
+    )
     run = CompletedCommands(r, run)
     primary_cand = primary_candidate_for(portfolio)
     a2_cmd = r.a2c2(peak=True)
@@ -2374,16 +2392,41 @@ def _fast_schedule_env_enabled():
     return os.environ.get("CAF_FAST_SCHEDULE", "1").strip().lower() not in ("0", "false", "off", "no")
 
 
-def _resolve_train_only_schedule(args, root, recipes, local_gpus):
+def _valid_done_marker(path):
+    if not path.is_file():
+        return False
+    try:
+        doc = read_json(path)
+    except (OSError, ValueError, TypeError):
+        return False
+    return isinstance(doc, dict) and isinstance(doc.get("outputs"), dict)
+
+
+def _largest_fitting_width(preferred, local_gpus):
+    cap = min(int(preferred), int(local_gpus))
+    for w_cand in (8, 4, 2, 1):
+        if w_cand <= cap and (local_gpus % w_cand == 0):
+            return w_cand
+    return 1
+
+
+def _resolve_train_only_schedule(args, root, recipes, local_gpus, *, adopt_launch=True):
     ctrl = root / "cluster_queue"
     fast_env = _fast_schedule_env_enabled()
     launch_fast = None
+    launch_widths = None
     launch_p = ctrl / "launch.json"
-    if launch_p.is_file():
+    if adopt_launch and launch_p.is_file():
         try:
             ldoc = read_json(launch_p)
             if isinstance(ldoc.get("fast_schedule"), bool):
                 launch_fast = ldoc["fast_schedule"]
+            raw_w = ldoc.get("rc_job_widths")
+            if isinstance(raw_w, dict) and all(
+                k in raw_w and isinstance(raw_w[k], int) and (not isinstance(raw_w[k], bool)) and raw_w[k] in (2, 4, 8)
+                for k in ("motion", "cmd", "csdw")
+            ):
+                launch_widths = {k: int(raw_w[k]) for k in ("motion", "cmd", "csdw")}
         except (OSError, ValueError, TypeError):
             pass
     topo_ok = bool(
@@ -2401,6 +2444,15 @@ def _resolve_train_only_schedule(args, root, recipes, local_gpus):
     if rc_keys and (not args.smoke) and (not args.eval_deferred):
         rc_t = rc_keys[0]
         r_rc = recipes[rc_t]
+        if launch_widths is not None:
+            for k, ws in launch_widths.items():
+                if ws > local_gpus or (local_gpus % ws != 0):
+                    raise ValueError(
+                        f"Cluster launch rc_job_widths[{k!r}]={ws} is incompatible with local_gpus={local_gpus}"
+                    )
+            rc_job_widths = dict(launch_widths)
+            recipes[rc_t] = dataclasses.replace(r_rc, width=rc_job_widths["motion"])
+            return fast_schedule, rc_job_widths
         pinned = {}
         for k in ("motion", "cmd", "csdw"):
             rm_p = r_rc.slow_dir(k, 42) / "resume_state" / "resume_meta.json"
@@ -2422,7 +2474,7 @@ def _resolve_train_only_schedule(args, root, recipes, local_gpus):
             for w_cand in (8, 4, 2):
                 if w_cand > local_gpus or (local_gpus % w_cand != 0):
                     continue
-                if any((ctrl / st / f"{rc_t}_{k}_42.done").is_file() for st in (f"slow_{w_cand}", f"slow_csdw_{w_cand}")):
+                if any(_valid_done_marker(ctrl / st / f"{rc_t}_{k}_42.done") for st in (f"slow_{w_cand}", f"slow_csdw_{w_cand}")):
                     done_widths[k] = w_cand
                     break
         has_slow8 = any(w == 8 for w in done_widths.values())
@@ -2431,14 +2483,14 @@ def _resolve_train_only_schedule(args, root, recipes, local_gpus):
             default_w = max(pinned.values())
         elif has_slow8 and local_gpus >= 8 and (local_gpus % 8 == 0):
             default_w = 8
-        elif has_slow4:
+        elif has_slow4 and local_gpus >= 4 and (local_gpus % 4 == 0):
             default_w = 4
         elif fast_schedule:
             default_w = 8
         else:
-            default_w = r_rc.width
+            default_w = _largest_fitting_width(r_rc.width, local_gpus)
         if default_w > local_gpus or (local_gpus % default_w != 0):
-            default_w = r_rc.width
+            default_w = _largest_fitting_width(r_rc.width, local_gpus)
         recipes[rc_t] = dataclasses.replace(r_rc, width=default_w)
         for k in ("motion", "cmd", "csdw"):
             rc_job_widths[k] = pinned.get(k, done_widths.get(k, default_w))
@@ -2654,7 +2706,13 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
                     incomplete = sum(not (queue.control / f"slow_{width}" / (key + ".done")).exists() for key in work)
                     if incomplete:
                         reserve = min(incomplete, slots) * 60 + min(incomplete, args.gpus // 8) * 60 + 128
-                        _soft_require_space(root, reserve, primary=sync.primary, hard_floor_gib=30)
+                        _soft_require_space(
+                            root,
+                            reserve,
+                            primary=sync.primary,
+                            hard_floor_gib=30,
+                            warn_only=bool(args.train_only and not args.smoke),
+                        )
                     queue.run(
                         f"slow_{width}",
                         work,
@@ -2896,12 +2954,10 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
                 rc_diags = [p for p in (r_rc.out / "qfixed.json", r_rc.out / "diag_parity.json") if p.is_file()]
                 if rc_diags:
                     sync.send_many(rc_diags)
-            if sync.primary:
-                with queue.rank_lease.fence() if queue.rank_lease else contextlib.nullcontext():
-                    if need_cmd_stage:
-                        cleanup_features(r_rc, "cmd", 42)
-                    if need_m42_stage or need_post_stage:
-                        cleanup_features(r_rc, "motion", 42)
+        if sync.primary:
+            with queue.rank_lease.fence() if queue.rank_lease else contextlib.nullcontext():
+                cleanup_features(r_rc, "cmd", 42)
+                cleanup_features(r_rc, "motion", 42)
         stage2_fast_handled = True
 
     if (not stage2_fast_handled) and args.train_only:
@@ -2939,7 +2995,13 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
                 },
             )
     if (not stage2_fast_handled) and (not (queue.control / "summary/main.done").exists()):
-        _soft_require_space(root, 20 if args.eval_deferred else 420, primary=sync.primary, hard_floor_gib=20 if args.eval_deferred else 50)
+        _soft_require_space(
+            root,
+            20 if args.eval_deferred else 420,
+            primary=sync.primary,
+            hard_floor_gib=20 if args.eval_deferred else 50,
+            warn_only=bool(args.train_only and not args.smoke),
+        )
     if (not stage2_fast_handled) and args.train_only:
         queue.run(
             "benchmark_train",
@@ -3143,7 +3205,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
             )
             if args.train_only:
                 if need_cmd_stage or need_m42_stage or need_post_stage:
-                    _soft_require_space(root, 360, primary=sync.primary, hard_floor_gib=30)
+                    _soft_require_space(root, 360, primary=sync.primary, hard_floor_gib=30, warn_only=not args.smoke)
                     cache_jobs = {}
                     train_jobs = {}
                     train_digests = {}
@@ -3165,12 +3227,10 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
                             rc_diags = [p for p in (r_rc.out / "qfixed.json", r_rc.out / "diag_parity.json") if p.is_file()]
                             if rc_diags:
                                 sync.send_many(rc_diags)
-                    if sync.primary:
-                        with queue.rank_lease.fence() if queue.rank_lease else contextlib.nullcontext():
-                            if need_cmd_stage:
-                                cleanup_features(r_rc, "cmd", 42)
-                            if need_m42_stage or need_post_stage:
-                                cleanup_features(r_rc, "motion", 42)
+                if sync.primary:
+                    with queue.rank_lease.fence() if queue.rank_lease else contextlib.nullcontext():
+                        cleanup_features(r_rc, "cmd", 42)
+                        cleanup_features(r_rc, "motion", 42)
             else:
                 if need_cmd_stage:
                     _soft_require_space(root, 20 if args.eval_deferred else 360, primary=sync.primary, hard_floor_gib=20 if args.eval_deferred else 50)
@@ -3476,7 +3536,13 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
                     incomplete = sum(not (queue.control / f"slow_csdw_{width}" / (key + ".done")).exists() for key in work_csdw)
                     if incomplete:
                         reserve = min(incomplete, slots) * 60 + min(incomplete, args.gpus // 8) * 60 + 128
-                        _soft_require_space(root, reserve, primary=sync.primary, hard_floor_gib=30)
+                        _soft_require_space(
+                            root,
+                            reserve,
+                            primary=sync.primary,
+                            hard_floor_gib=30,
+                            warn_only=bool(args.train_only and not args.smoke),
+                        )
                     queue.run(
                         f"slow_csdw_{width}",
                         work_csdw,
@@ -3491,6 +3557,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None):
                 "wave_order": "core_stage1_then_stage2_then_csdw",
                 "fast_schedule": bool(fast_schedule),
                 "rc_slow_width": int(recipes[rc].width) if rc in recipes else None,
+                "rc_job_widths": {k: int(v) for k, v in rc_job_widths.items()} if rc_job_widths else {},
                 "pilot_trained": False,
                 "spindle_offline_trained": bool(args.include_offline_calib_ablation),
                 "zero_ctx_trained": bool(rc in tasks),
@@ -3624,7 +3691,7 @@ def parse_args(argv=None):
     parser.add_argument("--rc-mode", choices=("rc24", "rc10"), default="rc24")
     parser.add_argument("--rc-action-mode", choices=("7d", "12d"), default="12d")
     parser.add_argument("--rc-include-csdw", action=argparse.BooleanOptionalAction, default=None)
-    parser.add_argument("--include-offline-calib-ablation", action="store_true")
+    parser.add_argument("--include-offline-calib-ablation", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--mg-only", action="store_true")
     parser.add_argument("--track-c", action="store_true")
     parser.add_argument("--work-dir", type=Path, default=ROOT / "work_gpu")
@@ -3678,8 +3745,8 @@ def parse_args(argv=None):
         or ((args.gpus not in valid_train_gpus) and (not args.smoke) and (not args.eval_deferred))
     ):
         parser.error("Use 1/2/4/6 GPUs only for smoke (1 GPU) or --eval-deferred runs and a positive kitchen budget")
-    if args.train_only and not args.include_offline_calib_ablation:
-        args.include_offline_calib_ablation = True
+    if args.include_offline_calib_ablation is None:
+        args.include_offline_calib_ablation = bool(args.train_only)
     if args.eval_deferred and args.track_c and (args.gpus < 4 or args.gpus % 4 != 0):
         parser.error("Track C requires a positive multiple of 4 GPUs")
     if args.smoke and (args.track_c or args.mg_only or args.rc_include_csdw is True or args.prune_archived_slow or args.train_only):
@@ -3744,22 +3811,23 @@ def fingerprint(args):
 
 
 def _current_job_id():
-    return next(
-        (
-            os.environ.get(k, "").strip()
-            for k in (
-                "CAF_ATTEMPT_ID",
-                "ARNOLD_TRIAL_ID",
-                "ARNOLD_JOB_ID",
-                "BYTED_JOB_ID",
-                "MLP_TASK_ID",
-                "SLURM_JOB_ID",
-                "VOLCANO_JOB_NAME",
-            )
-            if os.environ.get(k, "").strip()
-        ),
-        "",
-    )
+    for k in (
+        "CAF_ATTEMPT_ID",
+        "ARNOLD_TRIAL_ID",
+        "ARNOLD_JOB_ID",
+        "BYTED_JOB_ID",
+        "MLP_TASK_ID",
+        "SLURM_JOB_ID",
+        "VOLCANO_JOB_NAME",
+    ):
+        val = os.environ.get(k, "").strip()
+        if val:
+            if k == "SLURM_JOB_ID":
+                rcnt = os.environ.get("SLURM_RESTART_COUNT", "").strip()
+                if rcnt:
+                    return f"{val}_r{rcnt}"
+            return val
+    return ""
 
 
 def _primary_claim_is_dead(control, active):
@@ -4124,11 +4192,19 @@ def main(argv=None):
             print(f"Smoke on GPU 1, tasks {list(recipes)}, two updates with resume, smoke pool only")
         else:
             plan_cands = list(parse_candidates_spec(args.candidates, args.champion))
-            plan_rc_w = (
-                8
-                if (args.train_only and (not args.mg_only) and _fast_schedule_env_enabled() and args.gpus in (8, 16, 32))
-                else rc.width
-            )
+            try:
+                import torch
+
+                plan_local = torch.cuda.device_count() if torch.cuda.is_available() else min(args.gpus, 8)
+            except Exception:
+                plan_local = min(args.gpus, 8)
+            if plan_local < 1 or plan_local > args.gpus:
+                plan_local = min(args.gpus, 8)
+            try:
+                _, plan_rc_widths = _resolve_train_only_schedule(args, root, dict(recipes), plan_local)
+                plan_rc_w = plan_rc_widths.get("motion", rc.width)
+            except ValueError:
+                plan_rc_w = rc.width
             print(f"GPUs {args.gpus}, MG12 width 2, kitchen width {plan_rc_w}, kitchen steps {rc.steps}, "
                   f"candidates {plan_cands}")
         return
@@ -4141,6 +4217,7 @@ def main(argv=None):
         primary=primary,
         results_repo=args.results_hf_repo,
         remote_prefix=(args.results_prefix.strip() or f"runs/{tag}"),
+        warn_only_space=bool(args.train_only and not args.smoke),
     )
     contract = fingerprint(args)
     contract_path = root / "contract.json"
@@ -4193,19 +4270,18 @@ def main(argv=None):
                 raise ValueError("Run contract differs. Choose a new run tag.")
             if not contract_path.exists() and not args.smoke:
                 init_reserve = 20 if args.eval_deferred else (700 if packs_prematerialized else (1900 if args.gpus == 32 else 1450))
-                _soft_require_space(root, init_reserve, primary=True, hard_floor_gib=20 if args.eval_deferred else 50)
+                _soft_require_space(
+                    root,
+                    init_reserve,
+                    primary=True,
+                    hard_floor_gib=20 if args.eval_deferred else 50,
+                    warn_only=bool(args.train_only and not args.smoke),
+                )
             write_json(contract_path, contract)
             queue.run_uuid = uuid.uuid4().hex
             cur_job = _current_job_id()
-            launch_fast = bool(
-                args.train_only
-                and (not args.smoke)
-                and (not args.eval_deferred)
-                and (not args.mg_only)
-                and _fast_schedule_env_enabled()
-                and args.gpus in (8, 16, 32)
-                and len(queue.ids) >= 8
-                and (len(queue.ids) % 8 == 0)
+            launch_fast, launch_rc_widths = _resolve_train_only_schedule(
+                args, root, dict(recipes), len(queue.ids), adopt_launch=False
             )
             write_json(
                 control / "launch.json",
@@ -4214,6 +4290,7 @@ def main(argv=None):
                     contract_sha=queue.contract_sha,
                     launch_mode=cur_launch_mode,
                     fast_schedule=launch_fast,
+                    rc_job_widths={k: int(v) for k, v in launch_rc_widths.items()},
                     selected_candidate=args.candidates,
                     include_offline_calib=bool(args.include_offline_calib_ablation),
                     eval_non_primary_pool=str(args.eval_non_primary_pool),

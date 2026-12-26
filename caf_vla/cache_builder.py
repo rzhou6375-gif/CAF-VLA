@@ -253,13 +253,13 @@ def build_anchor_cache_and_run_c1_audit(
             frame_start = int(offsets[ep_i])
             lang = manifest["fit_episode_langs"][ep_i]
             st11 = grp["state_11d"][:]
-            gt_act = grp["actions_cmd_7d" if target_type == "cmd" else "actions_motion_7d"][:, :6]
-            z_ep = grp["z_star"][:]
             n = len(st11)
             assert n == int(offsets[ep_i + 1]) - frame_start
             t_cnt = fit_ep_count_by_task.get(task, 0)
             include_in_c1 = run_c1_audit and t_cnt < c1_fit_ep_per_task
             fit_ep_count_by_task[task] = t_cnt + 1
+            gt_act = grp["actions_cmd_7d" if target_type == "cmd" else "actions_motion_7d"][:, :6] if include_in_c1 else None
+            z_ep = grp["z_star"][:] if include_in_c1 else None
             for s in range(0, n, batch_size):
                 e = min(s + batch_size, n)
                 bundle = _anchor_batch(

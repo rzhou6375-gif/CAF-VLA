@@ -762,24 +762,44 @@ def download_assets(data_dir, include_sam3=False, skip_rua=False, offline=False,
     data = Path(data_dir)
     data.mkdir(parents=True, exist_ok=True)
     parent_data = Path(__file__).resolve().parents[1] / "DATA"
-    if parent_data.is_dir() and parent_data.resolve() != data.resolve():
-        for shared_name in (QWEN, f".verified_model_sha256.{QWEN}.json", "VLAct_Qwen3_Pretrain", RUA, RESNET, "CAF-VLA", "CAF-VLA_delta", "sam3"):
-            dst_link = data / shared_name
-            src_shared = parent_data / shared_name
-            if dst_link.is_symlink():
-                if not dst_link.exists():
-                    dst_link.unlink(missing_ok=True)
-                elif src_shared.exists():
-                    try:
-                        if dst_link.resolve() != src_shared.resolve():
-                            dst_link.unlink(missing_ok=True)
-                    except OSError:
-                        dst_link.unlink(missing_ok=True)
-            if (not dst_link.exists()) and src_shared.exists():
+    shared_roots = []
+    seen_roots = set()
+
+    def _add_shared_root(cand_root):
+        try:
+            res = cand_root.resolve()
+        except OSError:
+            return
+        if res.is_dir() and res != data.resolve() and res not in seen_roots:
+            seen_roots.add(res)
+            shared_roots.append(res)
+
+    _add_shared_root(parent_data)
+    for ds_probe in (parent_data / "CAF-VLA", data / "CAF-VLA"):
+        if ds_probe.exists():
+            try:
+                ds_res = ds_probe.resolve()
+                _add_shared_root(ds_res.parent)
+                _add_shared_root(ds_res.parent.parent)
+            except OSError:
+                pass
+    for shared_name in (QWEN, f".verified_model_sha256.{QWEN}.json", "VLAct_Qwen3_Pretrain", RUA, RESNET, "CAF-VLA", "CAF-VLA_delta", "sam3", "packs_v63", "packs"):
+        dst_link = data / shared_name
+        src_shared = next((r_dir / shared_name for r_dir in shared_roots if (r_dir / shared_name).exists()), None)
+        if dst_link.is_symlink():
+            if not dst_link.exists():
+                dst_link.unlink(missing_ok=True)
+            elif src_shared is not None:
                 try:
-                    dst_link.symlink_to(src_shared.resolve(), target_is_directory=src_shared.is_dir())
+                    if dst_link.resolve() != src_shared.resolve():
+                        dst_link.unlink(missing_ok=True)
                 except OSError:
-                    pass
+                    dst_link.unlink(missing_ok=True)
+        if (not dst_link.exists()) and src_shared is not None:
+            try:
+                dst_link.symlink_to(src_shared.resolve(), target_is_directory=src_shared.is_dir())
+            except OSError:
+                pass
     dataset = dataset_root(data)
     pre_mount_man = dataset / "raw_datasets/manifest_sha256.json"
     pre_mount_sha = sha256_file(pre_mount_man) if pre_mount_man.is_file() else ""

@@ -1167,7 +1167,7 @@ def train_fast_compensator(
 
                 def _prefetched_batches():
                     with ThreadPoolExecutor(max_workers=1) as ex:
-                        fut = ex.submit(ds.get_batch_from_ram, ep_idx[0:batch_size], device, hk_rng)
+                        fut = ex.submit(ds.get_batch_from_ram, ep_idx[0:batch_size], device, hk_rng, include_bt=False)
                         for b in range(steps_per_epoch):
                             cur = fut.result()
                             if b + 1 < steps_per_epoch:
@@ -1176,6 +1176,7 @@ def train_fast_compensator(
                                     ep_idx[(b + 1) * batch_size : (b + 2) * batch_size],
                                     device,
                                     hk_rng,
+                                    include_bt=False,
                                 )
                             yield cur
 

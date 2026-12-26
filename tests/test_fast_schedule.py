@@ -541,3 +541,61 @@ def test_snapshot_concurrent_request_sweep_and_backoff_and_launch_adoption(tmp_p
     assert claim_calls["n"] == 2
 
 
+def test_codex_p0_p1_p2_guards(tmp_path, monkeypatch):
+    rd_lock = tmp_path / "rc_widths_lock"
+    write_json(
+        rd_lock / "cluster_queue" / "launch.json",
+        {"fast_schedule": True, "rc_job_widths": {"motion": 4, "cmd": 4, "csdw": 4}},
+    )
+    args16 = SimpleNamespace(train_only=True, smoke=False, eval_deferred=False, mg_only=False, gpus=16)
+    recs_lock = {
+        "Stack_D1": pipeline.Recipe(rd_lock, rd_lock / "raw", "Stack_D1", 6000, "7d", 2, "Panda"),
+        "rc24": pipeline.Recipe(rd_lock, rd_lock / "raw", "rc24", 75000, "12d", 4, "PandaOmron"),
+    }
+    fast_l, widths_l = pipeline._resolve_train_only_schedule(args16, rd_lock, recs_lock, 8)
+    assert fast_l is True
+    assert widths_l == {"motion": 4, "cmd": 4, "csdw": 4}
+    assert recs_lock["rc24"].width == 4
+
+    rd_non8 = tmp_path / "topo_4x2"
+    args_4x2 = SimpleNamespace(train_only=True, smoke=False, eval_deferred=False, mg_only=False, gpus=8)
+    recs_4x2 = {
+        "Stack_D1": pipeline.Recipe(rd_non8, rd_non8 / "raw", "Stack_D1", 6000, "7d", 2, "Panda"),
+        "rc24": pipeline.Recipe(rd_non8, rd_non8 / "raw", "rc24", 75000, "12d", 4, "PandaOmron"),
+    }
+    fast_4x2, widths_4x2 = pipeline._resolve_train_only_schedule(args_4x2, rd_non8, recs_4x2, 2)
+    assert fast_4x2 is False
+    assert widths_4x2 == {"motion": 2, "cmd": 2, "csdw": 2}
+    assert recs_4x2["rc24"].width == 2
+
+    monkeypatch.delenv("CAF_SKIP_DISK_CHECK", raising=False)
+    monkeypatch.setattr(pipeline, "require_space", lambda *a: (_ for _ in ()).throw(RuntimeError("low disk")))
+    pipeline._soft_require_space(tmp_path, 500, primary=True, hard_floor_gib=50, warn_only=True)
+    with pytest.raises(RuntimeError, match="low disk"):
+        pipeline._soft_require_space(tmp_path, 500, primary=True, hard_floor_gib=50, warn_only=False)
+
+    r_off = pipeline.Recipe(tmp_path / "off_rest", tmp_path / "raw", "Stack_D1", 6000, "7d", 2, "Panda")
+    arch_p = r_off.ckpt("motion", 42).with_suffix(".archived.json")
+    write_json(arch_p, {"sha256": "0" * 64, "remote": "x"})
+    sync_off = cluster.HuggingFaceResultsSync(r_off.root, "off", enabled=False, primary=True, warn_only_space=True)
+    with pytest.raises(FileNotFoundError, match="remote restore is disabled"):
+        pipeline.train_slow(r_off, "motion", 42, sync_off, lambda c: None)
+
+    for k in ("CAF_ATTEMPT_ID", "ARNOLD_TRIAL_ID", "ARNOLD_JOB_ID", "BYTED_JOB_ID", "MLP_TASK_ID", "VOLCANO_JOB_NAME"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("SLURM_JOB_ID", "99123")
+    monkeypatch.setenv("SLURM_RESTART_COUNT", "2")
+    assert pipeline._current_job_id() == "99123_r2"
+
+    a_off = pipeline.parse_args(["--gpus", "8", "--train-only", "--no-include-offline-calib-ablation"])
+    assert a_off.include_offline_calib_ablation is False
+    a_on = pipeline.parse_args(["--gpus", "8", "--train-only"])
+    assert a_on.include_offline_calib_ablation is True
+
+    big_log = tmp_path / "big.log"
+    lines = [f"line-{i:06d}-" + ("x" * 120) + "\n" for i in range(1500)]
+    big_log.write_text("".join(lines), encoding="utf-8")
+    assert cluster._read_tail_lines(big_log, max_lines=200, chunk_size=4096) == "".join(lines[-200:])
+
+
+

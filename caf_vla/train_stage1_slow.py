@@ -774,7 +774,11 @@ def main() -> None:
         qwen_groot.action_model.load_state_dict(head_sd, strict=True)
         if accelerator.is_main_process:
             print(f"[Stage-1 InitHead] Loaded verified DiT-B init from {init_head_p}", flush=True)
-    shared_backbone_sha = compute_module_state_sha256(qwen_groot.qwen_vl_interface)
+    shared_backbone_sha = (
+        vlact_audit["shared_backbone_sha256"]
+        if (isinstance(vlact_audit, dict) and vlact_audit.get("shared_backbone_sha256"))
+        else compute_module_state_sha256(qwen_groot.qwen_vl_interface)
+    )
     action_head_init_sha = compute_module_state_sha256(qwen_groot.action_model)
     if args.init_action_head_ckpt and got_meta["state_sha256"] != action_head_init_sha:
         raise RuntimeError("Action initialization module SHA mismatch")
