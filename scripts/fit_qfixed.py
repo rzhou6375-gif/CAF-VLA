@@ -210,7 +210,11 @@ def main() -> None:
     Er = np.concatenate(er_all, axis=0)
     arm_mask = np.concatenate(arm_all, axis=0)
     expected_n = sum(
-        (max(0, int(n) - 1) for n, task in zip(ds.ep_lengths, ds.ep_tasks, strict=True) if task == args.task)
+        (
+            max(0, int(n) - 1)
+            for n, task in zip(ds.ep_lengths, ds.ep_tasks, strict=True)
+            if args.task == "all" or task == args.task
+        )
     )
     assert (
         len(Q) == expected_n and expected_n > 0
