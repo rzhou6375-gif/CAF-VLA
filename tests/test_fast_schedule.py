@@ -106,6 +106,8 @@ def test_resolve_train_only_schedule_topologies_and_fallbacks(tmp_path, monkeypa
     assert widths == {"motion": 4, "cmd": 4, "csdw": 4}
 
     rd_done4 = tmp_path / "done_w4"
+    rd_done4.mkdir(parents=True, exist_ok=True)
+    (rd_done4 / "slow.pt").write_bytes(b"x")
     write_json(rd_done4 / "cluster_queue" / "slow_4" / "rc24_motion_42.done", {"outputs": {"slow.pt": 1}})
     (fast, widths), recs = _mk(16, 8, root_dir=rd_done4)
     assert fast is True
@@ -505,6 +507,8 @@ def test_snapshot_concurrent_request_sweep_and_backoff_and_launch_adoption(tmp_p
     assert fast is True and widths == {"motion": 8, "cmd": 8, "csdw": 8}
 
     rd_mix = tmp_path / "mixed_done"
+    rd_mix.mkdir(parents=True, exist_ok=True)
+    (rd_mix / "slow.pt").write_bytes(b"x")
     write_json(rd_mix / "cluster_queue" / "slow_4" / "rc24_motion_42.done", {"outputs": {"slow.pt": 1}})
     write_json(rd_mix / "slow" / "rc24" / "cmd_42" / "resume_state" / "resume_meta.json", {"world_size": 8})
     monkeypatch.delenv("CAF_FAST_SCHEDULE", raising=False)
@@ -649,6 +653,8 @@ def test_codex_p0_p1_p2_guards(tmp_path, monkeypatch):
     assert pipeline._valid_done_marker(empty_done) is False
     nonempty_done = tmp_path / "ok.done"
     write_json(nonempty_done, {"outputs": {"a.pt": 1}})
+    assert pipeline._valid_done_marker(nonempty_done) is False
+    (tmp_path / "a.pt").write_bytes(b"x")
     assert pipeline._valid_done_marker(nonempty_done) is True
 
     p_root = tmp_path / "packs_priority"
@@ -657,8 +663,111 @@ def test_codex_p0_p1_p2_guards(tmp_path, monkeypatch):
     (p_root / "packs_v63" / "v63_hw_egl_256" / "mg12").mkdir(parents=True)
     (p_root / "packs_v63" / "v63_hw_egl_256" / "rc24_shards").mkdir(parents=True)
     monkeypatch.delenv("CAF_PACKS_ARCHIVE_DIR", raising=False)
-    assert pipeline._find_packs_archive_dir(data_d, require_rc=True) == p_root / "packs_v63"
+    assert pipeline._find_packs_archive_dir(data_d, require_rc=True) == p_root / "packs_v63" / "v63_hw_egl_256"
     assert pipeline._find_packs_archive_dir(data_d, require_rc=False) == data_d / "packs_v63"
+
+
+def test_v27_multinode_nas_schedule_and_done_guards(tmp_path, monkeypatch):
+    from scripts import assemble_packs
+
+    q = _make_queue(tmp_path / "barrier_retry", ["0"], run_uuid="old")
+    write_json(
+        q.control / "launch.json",
+        {
+            "run_uuid": "new_u",
+            "contract_sha": q.contract_sha,
+            "launch_mode": "train_only",
+            "fast_schedule": False,
+            "rc_job_widths": {"motion": 4, "cmd": 4, "csdw": 4},
+            "selected_candidate": "all",
+            "include_offline_calib": False,
+            "eval_non_primary_pool": "dev50",
+        },
+    )
+    orig_read = pipeline.read_json
+    calls = {"n": 0}
+
+    def flaky_read(p):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise OSError(5, "transient NAS error")
+        if calls["n"] == 3:
+            return []
+        return orig_read(p)
+
+    monkeypatch.setattr(pipeline, "read_json", flaky_read)
+    def _write_ready_soon():
+        time.sleep(0.15)
+        j = q.control / "join_1.json"
+        for _ in range(160):
+            if j.is_file():
+                jd = orig_read(j)
+                write_json(
+                    q.control / "ready.json",
+                    {
+                        "run_uuid": "new_u",
+                        "contract_sha": q.contract_sha,
+                        "launch_mode": "train_only",
+                        "selected_candidate": "all",
+                        "include_offline_calib": False,
+                        "eval_non_primary_pool": "dev50",
+                        "assets_verified": True,
+                        "participants": {"1": jd["nonce"]},
+                    },
+                )
+                return
+            time.sleep(0.05)
+
+    t_rdy = threading.Thread(target=_write_ready_soon, daemon=True)
+    t_rdy.start()
+    active_doc = pipeline.generation_barrier(
+        q, 1, 2, timeout=8, launch_mode="train_only", selected_candidate="all"
+    )
+    t_rdy.join(timeout=2)
+    assert isinstance(active_doc, dict) and active_doc["rc_job_widths"] == {"motion": 4, "cmd": 4, "csdw": 4}
+
+    args = SimpleNamespace(train_only=True, smoke=False, eval_deferred=False, mg_only=False, gpus=16)
+    recs = {"rc24": pipeline.Recipe(tmp_path / "barrier_retry", tmp_path / "raw", "rc24", 75000, "12d", 4, "PandaOmron")}
+    monkeypatch.setenv("CAF_FAST_SCHEDULE", "1")
+    monkeypatch.setattr(pipeline, "read_json", lambda *a, **kw: (_ for _ in ()).throw(OSError(5, "nas down")))
+    with pytest.raises(RuntimeError, match="Failed to read verified cluster launch schedule"):
+        pipeline._resolve_train_only_schedule(args, tmp_path / "barrier_retry", dict(recs), 8)
+    fast_v, widths_v = pipeline._resolve_train_only_schedule(
+        args, tmp_path / "barrier_retry", dict(recs), 8, verified_launch=active_doc, expected_run_uuid="new_u"
+    )
+    assert fast_v is False and widths_v == {"motion": 4, "cmd": 4, "csdw": 4}
+
+    monkeypatch.setattr(pipeline, "read_json", orig_read)
+    rm_conflict = tmp_path / "barrier_retry" / "slow" / "rc24" / "motion_42" / "resume_state" / "resume_meta.json"
+    write_json(rm_conflict, {"world_size": 8})
+    with pytest.raises(ValueError, match="conflicting with cluster launch"):
+        pipeline._resolve_train_only_schedule(
+            args, tmp_path / "barrier_retry", dict(recs), 8, verified_launch=active_doc, expected_run_uuid="new_u"
+        )
+
+    class _Clk:
+        now = 0.0
+        def is_set(self): return self.now > 700.0
+        def wait(self, dt): self.now += float(dt); return False
+
+    q_bad_done = _make_queue(tmp_path / "bad_done_watch", ["0"], run_uuid="u_bad")
+    write_json(q_bad_done.control / "launch.json", {})
+    (q_bad_done.control / "done_u_bad.json").write_text("{truncated", encoding="utf-8")
+    clk2 = _Clk()
+    monkeypatch.setattr(pipeline.time, "monotonic", lambda: clk2.now)
+    monkeypatch.setattr(pipeline, "read_json", lambda *a, **kw: (_ for _ in ()).throw(OSError(5, "nas err")))
+    pipeline.watch_cancellation(q_bad_done, clk2, is_helper=True)
+    assert q_bad_done.stop.is_set() and 600.0 < clk2.now <= 605.0
+
+    monkeypatch.undo()
+    nested = tmp_path / "nested_packs"
+    (nested / "packs_v63" / "mg12").mkdir(parents=True)
+    (nested / "packs_v63" / "v63_hw_egl_256" / "mg12").mkdir(parents=True)
+    (nested / "packs_v63" / "v63_hw_egl_256" / "rc24_shards").mkdir(parents=True)
+    picked = pipeline._find_packs_archive_dir(nested, require_rc=True)
+    assert picked == nested / "packs_v63" / "v63_hw_egl_256"
+    assert assemble_packs._resolve_archive_root(nested / "packs_v63") == nested / "packs_v63" / "v63_hw_egl_256"
+
 
 
 

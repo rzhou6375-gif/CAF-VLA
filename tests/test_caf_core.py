@@ -984,6 +984,106 @@ def test_interrupted_resume_retirement_only_owned_slots(tmp_path):
     assert not (tmp_path / ".resume-pending").exists()
     assert (tmp_path / ".resume-other" / "shard.pt").read_bytes() == b"unpublished"
 
+
+def test_v27_resume_protection_and_discovery(tmp_path, monkeypatch):
+    def _mk_slot(parent, name, *, with_meta=True, with_marker=True, complete_files=True, world_size=2):
+        slot = parent / name
+        slot.mkdir(parents=True, exist_ok=True)
+        if with_marker:
+            (slot / ".caf_staging").write_text(name, encoding="utf-8")
+        files = []
+        if complete_files:
+            for rel in (
+                "custom_checkpoint_0.pkl",
+                "pytorch_model/mp_rank_00_model_states.pt",
+                *[f"pytorch_model/bf16_zero_pp_rank_{i}_mp_rank_00_optim_states.pt" for i in range(world_size)],
+                *[f"random_states_{i}.pkl" for i in range(world_size)],
+            ):
+                p = slot / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"x")
+                files.append(rel)
+        if with_meta:
+            meta = {
+                "successful_steps": 2000,
+                "attempted_steps": 2000,
+                "skipped_steps": 0,
+                "world_size": world_size,
+                "slot_files": files if complete_files else ["missing.pt"],
+            }
+            (slot / "resume_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+        return slot
+
+    d_fresh = tmp_path / "fresh"
+    d_fresh.mkdir()
+    assert train_stage1_slow.discover_resume_state(d_fresh, resume_save_every_steps=2000) is None
+
+    d_early = tmp_path / "early"
+    d_early.mkdir()
+    (d_early / "train_log.jsonl").write_text('{"step": 150}\n', encoding="utf-8")
+    assert train_stage1_slow.discover_resume_state(d_early, resume_save_every_steps=2000) is None
+
+    d_hist = tmp_path / "hist_missing"
+    d_hist.mkdir()
+    (d_hist / "train_log.jsonl").write_text('{"step": 3950}\n', encoding="utf-8")
+    with pytest.raises(RuntimeError, match="train_log.jsonl"):
+        train_stage1_slow.discover_resume_state(d_hist, resume_save_every_steps=2000)
+
+    d_miss = tmp_path / "missing_link"
+    s_good = _mk_slot(d_miss, ".resume-good", with_meta=True, with_marker=True)
+    train_stage1_slow.retire_interrupted_saves(d_miss)
+    assert (s_good / "resume_meta.json").is_file()
+    with pytest.raises(RuntimeError, match="recoverable or unknown"):
+        train_stage1_slow.discover_resume_state(d_miss, resume_save_every_steps=2000)
+
+    d_multi = tmp_path / "multi_cands"
+    s_a = _mk_slot(d_multi, ".resume-a", with_meta=True, with_marker=True)
+    s_b = _mk_slot(d_multi, ".resume-b", with_meta=True, with_marker=True)
+    train_stage1_slow.retire_interrupted_saves(d_multi)
+    assert (s_a / "resume_meta.json").is_file() and (s_b / "resume_meta.json").is_file()
+    with pytest.raises(RuntimeError, match="recoverable or unknown"):
+        train_stage1_slow.discover_resume_state(d_multi, resume_save_every_steps=2000)
+
+    d_trunc = tmp_path / "truncated_meta"
+    s_t = _mk_slot(d_trunc, ".resume-trunc", with_meta=True, with_marker=True, complete_files=False)
+    train_stage1_slow.retire_interrupted_saves(d_trunc)
+    assert (s_t / "resume_meta.json").is_file()
+    with pytest.raises(RuntimeError, match="recoverable or unknown"):
+        train_stage1_slow.discover_resume_state(d_trunc, resume_save_every_steps=2000)
+    with pytest.raises(FileNotFoundError):
+        train_stage1_slow._validate_resume_slot_files(
+            s_t, json.loads((s_t / "resume_meta.json").read_text(encoding="utf-8")), expected_world_size=2
+        )
+
+    d_ok = tmp_path / "valid_slot"
+    s_ok = _mk_slot(d_ok, ".resume-valid", with_meta=True, with_marker=True, complete_files=True, world_size=2)
+    train_stage1_slow._validate_resume_slot_files(
+        s_ok, json.loads((s_ok / "resume_meta.json").read_text(encoding="utf-8")), expected_world_size=2
+    )
+    with pytest.raises(RuntimeError, match="optim_states.pt|RNG"):
+        train_stage1_slow._validate_resume_slot_files(
+            s_ok, json.loads((s_ok / "resume_meta.json").read_text(encoding="utf-8")), expected_world_size=8
+        )
+
+    from contextlib import contextmanager
+    import scripts.cluster as cluster_mod
+
+    @contextmanager
+    def _lost_fence():
+        raise RuntimeError("lease lost")
+        yield
+
+    d_lease = tmp_path / "lease_lost"
+    d_lease.mkdir()
+    monkeypatch.setattr(cluster_mod, "job_fence", _lost_fence)
+    with pytest.raises(RuntimeError, match="lease lost"):
+        train_stage1_slow.save_resume(
+            SimpleNamespace(is_main_process=True, wait_for_everyone=lambda: None, save_state=lambda p: None),
+            d_lease,
+            {"successful_steps": 2000},
+        )
+    assert list(d_lease.glob(".resume-*")) == []
+
 @pytest.mark.parametrize("aged", [False, True])
 def test_live_cache_pin_blocks_both_lru_passes(tmp_path, monkeypatch, aged):
     from caf_vla import ckpt_io

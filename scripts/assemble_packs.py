@@ -113,12 +113,25 @@ def _mark_readonly_posix(path):
         os.chmod(path, 0o444)
 
 
-def _resolve_archive_root(archive_root):
+def _resolve_archive_root(archive_root, *, require_rc=False):
     root = Path(archive_root)
-    if (root / "mg12").is_dir() or (root / "rc24_shards").is_dir():
-        return root
     sub = root / "v63_hw_egl_256"
-    if (sub / "mg12").is_dir() or (sub / "rc24_shards").is_dir():
+    root_mg = (root / "mg12").is_dir()
+    root_rc = (root / "rc24_shards").is_dir()
+    sub_mg = (sub / "mg12").is_dir()
+    sub_rc = (sub / "rc24_shards").is_dir()
+    if root_mg and root_rc:
+        return root
+    if sub_mg and sub_rc:
+        return sub
+    if require_rc:
+        if root_rc:
+            return root
+        if sub_rc:
+            return sub
+    if root_mg or root_rc:
+        return root
+    if sub_mg or sub_rc:
         return sub
     return root
 
