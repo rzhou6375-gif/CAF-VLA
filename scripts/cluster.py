@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import collections
 import contextlib
+import errno
 import hashlib
 import json
 import math
@@ -24,7 +25,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from email.utils import parsedate_to_datetime
 from functools import lru_cache
-from itertools import chain
+from itertools import chain, islice
 from pathlib import Path
 from urllib.parse import quote
 
@@ -84,32 +85,73 @@ def _cancel_is_active_or_unknown(cancel_check):
     return bool(res)
 
 
-def _atomic_text(path, text, lease=None):
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _is_transient_control_io(exc):
+    return exc.errno in {errno.EIO, errno.ESTALE, errno.ETIMEDOUT, errno.EAGAIN}
+
+
+def _retry_control_io(operation, *, stop=None):
+    for attempt in range(5):
+        try:
+            return operation()
+        except OSError as exc:
+            if attempt == 4 or not _is_transient_control_io(exc):
+                raise
+            delay = 0.2 * (attempt + 1)
+            if stop is None:
+                time.sleep(delay)
+            elif stop.wait(delay):
+                raise InterruptedError("Cancelled during NAS I/O retry") from exc
+
+
+def _atomic_text(path, text, lease=None, *, fence=None):
+    _retry_control_io(lambda: path.parent.mkdir(parents=True, exist_ok=True))
     attempt = f"{lease.attempt_id}.{uuid.uuid4().hex[:10]}" if lease else uuid.uuid4().hex
     tmp = path.with_name(f".{attempt}.tmp")
+    replaced = False
     try:
-        tmp.write_text(text, encoding="utf-8", newline="\n")
-        with lease.fence() if lease else contextlib.nullcontext():
-            for retry in range(6):
-                try:
-                    os.replace(tmp, path)
-                    break
-                except PermissionError:
-                    if os.name != "nt" or retry == 5:
-                        raise
-                    time.sleep(0.02 * (retry + 1))
-    finally:
-        tmp.unlink(missing_ok=True)
+        _retry_control_io(lambda: tmp.write_text(text, encoding="utf-8", newline="\n"))
+        guarded = fence is not None
+        if fence is None:
+            fence = lease.fence if lease else contextlib.nullcontext
+        for publication in range(2):
+            with fence():
+                for retry in range(6):
+                    try:
+                        os.replace(tmp, path)
+                        replaced = True
+                        return
+                    except PermissionError:
+                        if os.name != "nt" or retry == 5:
+                            raise
+                        time.sleep(0.02 * (retry + 1))
+                    except OSError as exc:
+                        if not _is_transient_control_io(exc):
+                            raise
+                        try:
+                            _retry_control_io(tmp.stat)
+                        except FileNotFoundError:
+                            if _retry_control_io(path.read_bytes) == text.encode("utf-8"):
+                                replaced = True
+                                return
+                            raise exc
+                        if not guarded or publication or _retry_control_io(tmp.read_bytes) != text.encode("utf-8"):
+                            raise
+                        break
+            time.sleep(0.1)
+    except BaseException:
+        if not replaced:
+            with contextlib.suppress(OSError):
+                _retry_control_io(lambda: tmp.unlink(missing_ok=True))
+        raise
 
 
 def write_text(path, text):
     _atomic_text(path, redact(text))
 
 
-def write_json(path, data, *, lease=None):
+def write_json(path, data, *, lease=None, fence=None):
     text = json.dumps(data, sort_keys=True, indent=2, allow_nan=False) + "\n"
-    _atomic_text(path, text, lease or _job_lease.get())
+    _atomic_text(path, text, lease or _job_lease.get(), fence=fence)
 
 
 def read_json(path):
@@ -1579,7 +1621,6 @@ def prune_slow(path, root, requested, api=None, *, commit_guard=None, tag=None, 
 
 def run_streaming(command, env, log, cancelled):
     check_cli(command)
-    log.parent.mkdir(parents=True, exist_ok=True)
     if command.module != "scripts.download_assets":
         env = {
             k: v
@@ -1600,10 +1641,17 @@ def run_streaming(command, env, log, cancelled):
         env["TRANSFORMERS_OFFLINE"] = "1"
         env["HF_DATASETS_OFFLINE"] = "1"
     env = dict(env, PATH=str(ROOT / f".venv_{command.venv}" / "bin") + os.pathsep + env.get("PATH", ""))
-    if cancelled.is_set():
-        raise InterruptedError(command.module)
-    out = log.open("a", encoding="utf-8", newline="\n")
+
+    def open_log():
+        if cancelled.is_set():
+            raise InterruptedError(command.module)
+        log.parent.mkdir(parents=True, exist_ok=True)
+        return log.open("a", encoding="utf-8", newline="\n")
+
+    out = _retry_control_io(open_log, stop=cancelled)
     try:
+        if cancelled.is_set():
+            raise InterruptedError(command.module)
         proc = subprocess.Popen(
             command.argv(env),
             env=env,
@@ -1693,12 +1741,21 @@ _LEASE_GUARD_LOCKS = {}
 _LEASE_GUARD_LOCAL = threading.local()
 
 
+def _guard_key(path):
+    key = os.path.normcase(str(path.parent.resolve()))
+    if os.name == "nt":
+        if key.startswith("\\\\?\\unc\\"):
+            return "\\\\" + key[8:]
+        key = key.removeprefix("\\\\?\\")
+    return key
+
+
 @contextlib.contextmanager
 def _lease_guard(path):
     guard_dir = path.parent / ".lease_guards"
     guard_dir.mkdir(parents=True, exist_ok=True)
-    guard_path = (guard_dir / "dir.guard").resolve()
-    key = str(guard_path)
+    guard_path = guard_dir / "dir.guard"
+    key = _guard_key(path)
     held = getattr(_LEASE_GUARD_LOCAL, "held", None)
     if held is None:
         held = set()
@@ -1769,7 +1826,7 @@ class Lease:
     @contextlib.contextmanager
     def fence(self):
         with _lease_guard(self.path):
-            self.check()
+            _retry_control_io(self.check)
             yield
 
 
@@ -1821,13 +1878,45 @@ def _create_lease(path, stale_after, token):
                     original = path.stat()
                 except FileNotFoundError:
                     continue
-            else:
-                with os.fdopen(fd, "wb") as stream:
-                    stream.write(token.encode("ascii"))
+            except OSError as exc:
+                if not _is_transient_control_io(exc):
+                    raise
                 try:
-                    ino = path.stat().st_ino
+                    owner = _retry_control_io(lambda: path.read_text(encoding="ascii"))
+                except FileNotFoundError:
+                    raise exc from None
+                except (OSError, UnicodeError) as check_err:
+                    raise RuntimeError(f"Cannot verify failed lease creation for {path.name}") from check_err
+                if owner and owner != token:
+                    return None
+                raise RuntimeError(f"Uncertain lease creation for {path.name}") from exc
+            else:
+                write_err = None
+                try:
+                    with os.fdopen(fd, "wb", buffering=0) as stream:
+                        payload = token.encode("ascii")
+                        try:
+                            if stream.write(payload) != len(payload):
+                                raise OSError(errno.EIO, "Short lease token write")
+                        except OSError as exc:
+                            if not _is_transient_control_io(exc):
+                                raise
+                            write_err = exc
+                            stream.seek(0)
+                            if stream.write(payload) != len(payload):
+                                raise OSError(errno.EIO, "Short lease token rewrite")
+                except OSError as exc:
+                    if not _is_transient_control_io(exc):
+                        raise
+                    write_err = exc
+                try:
+                    ino = _retry_control_io(path.stat).st_ino
+                    if write_err is not None and not _retry_control_io(lambda: _owns_inode(path, ino, token)):
+                        raise RuntimeError(f"Cannot verify the lease token for {path.name}") from write_err
                 except FileNotFoundError:
                     continue
+                except OSError as exc:
+                    raise RuntimeError(f"Cannot verify created lease for {path.name}") from exc
                 return Lease(path, ino, token, threading.Event())
         if attempt >= 4 or time.time() - original.st_mtime <= stale_after or not _remove_lease(path, original, stale_after):
             break
@@ -1840,6 +1929,8 @@ def _try_claim_soft(path, **kw):
     try:
         acquired = cm.__enter__()
     except OSError as exc:
+        if not _is_transient_control_io(exc):
+            raise
         yield (None, exc)
         return
     exc_info = (None, None, None)
@@ -1853,9 +1944,16 @@ def _try_claim_soft(path, **kw):
 
 
 @contextlib.contextmanager
-def claim(path, stale_after=600, interval=30, on_lost=None, token=None):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lease = _create_lease(path, stale_after, token or uuid.uuid4().hex)
+def claim(path, stale_after=600, interval=30, on_lost=None, token=None, *, acquire_stop=None):
+    attempt_id = token or uuid.uuid4().hex
+
+    def acquire():
+        if acquire_stop is not None and acquire_stop.is_set():
+            raise InterruptedError(f"Cancelled before acquiring {path.name}")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return _create_lease(path, stale_after, attempt_id)
+
+    lease = acquire() if acquire_stop is None else _retry_control_io(acquire, stop=acquire_stop)
     if lease is None:
         yield False
         return
@@ -1910,16 +2008,20 @@ def claim(path, stale_after=600, interval=30, on_lost=None, token=None):
 
     thread = threading.Thread(target=renew, daemon=True)
     thread.start()
-    try:
-        yield lease
-        lease.check()
-    finally:
-        stop.set()
-        thread.join()
+
+    def release():
         with contextlib.suppress(FileNotFoundError):
             original = path.stat()
             if original.st_ino == lease.inode:
                 _remove_lease(path, original, stale_after, lease.attempt_id)
+
+    try:
+        yield lease
+        _retry_control_io(lease.check)
+    finally:
+        stop.set()
+        thread.join()
+        _retry_control_io(release)
 
 
 def output_sizes(root, paths):
@@ -1988,6 +2090,7 @@ def verify_job_outputs(done, expected_contract=None, inputs_sha=None, *, raise_o
 def job_fence():
     leases = []
     seen = set()
+    stop = current_stop_event()
     primary = _job_lease.get()
     if primary is None and (identity := os.environ.get("CAF_JOB_LEASE")):
         primary = Lease.from_identity(identity)
@@ -1996,36 +2099,55 @@ def job_fence():
         aux = Lease.from_identity(aux_identity)
     for item in (primary, aux):
         if item is not None:
-            key = (str(item.path.resolve()), item.inode, item.attempt_id)
+            path = _retry_control_io(item.path.resolve, stop=stop)
+            key = (str(path), item.inode, item.attempt_id)
             if key not in seen:
                 seen.add(key)
                 leases.append(item)
-    guard_paths = {str((item.path.parent / ".lease_guards" / "dir.guard").resolve()): item.path for item in leases}
-    cancel_p = current_cancel_file()
-    if cancel_p is not None:
-        gkey = str((cancel_p.parent / ".lease_guards" / "dir.guard").resolve())
-        guard_paths.setdefault(gkey, cancel_p)
+    with _publication_fence(leases, current_cancel_file(), stop):
+        yield
+
+
+@contextlib.contextmanager
+def _publication_fence(leases, cancel_path, stop):
+    leases = [lease for lease in leases if lease is not None]
+    paths = [lease.path for lease in leases]
+    if cancel_path is not None:
+        paths.append(cancel_path)
+    guard_paths = _retry_control_io(
+        lambda: {_guard_key(p): p for p in paths},
+        stop=stop,
+    )
     with contextlib.ExitStack() as stack:
         for gkey in sorted(guard_paths):
-            stack.enter_context(_lease_guard(guard_paths[gkey]))
-        for item in leases:
-            item.check()
+            _retry_control_io(lambda: stack.enter_context(_lease_guard(guard_paths[gkey])), stop=stop)
+        for lease in leases:
+            _retry_control_io(lease.check, stop=stop)
+        if cancel_path is not None:
+            try:
+                _retry_control_io(cancel_path.stat, stop=stop)
+            except FileNotFoundError:
+                pass
+            else:
+                raise InterruptedError(f"Cancelled before publication: {cancel_path.name}")
+        if stop is not None and stop.is_set():
+            raise InterruptedError("Cancelled before publication")
         yield
 
 
 def _run_attempt(cmd, env, log, stop, lease):
-    lease.check()
+    _retry_control_io(lease.check, stop=stop)
     aux = _aux_job_lease.get()
     if aux is not None:
-        aux.check()
+        _retry_control_io(aux.check, stop=stop)
         env = dict(env, CAF_SLOW_LEASE=aux.identity())
     args = list(cmd.args)
     flag = next((f for f in ("--out_json", "--out_h5", "--out_pt", "--output_dir") if f in args), None)
     if not flag or cmd.module == "caf_vla.train_stage1_slow":
         run_streaming(cmd, env, log, stop)
-        lease.check()
+        _retry_control_io(lease.check, stop=stop)
         if aux is not None:
-            aux.check()
+            _retry_control_io(aux.check, stop=stop)
         return
     pos = args.index(flag) + 1
     target = Path(args[pos])
@@ -2065,12 +2187,16 @@ def _run_attempt(cmd, env, log, stop, lease):
             target.mkdir(parents=True, exist_ok=True)
             files = sorted(temp.iterdir(), key=lambda p: p.name == "STAGE2_COMPLETE.json")
             pairs = [(path, target / path.name) for path in files]
-        with lease.fence():
-            if failures and traces.is_dir():
-                failures.mkdir(parents=True, exist_ok=True)
-                for trace in traces.iterdir():
-                    os.replace(trace, failures / trace.name)
-                traces.rmdir()
+        cancel_path = current_cancel_file()
+        if failures and traces.is_dir():
+            trace_paths = iter(traces.iterdir())
+            while batch := list(islice(trace_paths, 8)):
+                with _publication_fence((lease, aux), cancel_path, stop):
+                    failures.mkdir(parents=True, exist_ok=True)
+                    for trace in batch:
+                        os.replace(trace, failures / trace.name)
+            traces.rmdir()
+        with _publication_fence((lease, aux), cancel_path, stop):
             for src, dst in pairs:
                 if src.is_file():
                     os.replace(src, dst)
@@ -2115,8 +2241,16 @@ class Queue:
     def cancel(self):
         self.stop.set()
         if self.run_uuid:
+            cancel_path = self.control / f"cancel_{self.run_uuid}.json"
+            fence = self.rank_lease.fence if self.rank_lease else lambda: _lease_guard(cancel_path)
             with contextlib.suppress(LeaseLost):
-                write_json(self.control / f"cancel_{self.run_uuid}.json", {"cancelled": True}, lease=self.rank_lease)
+                write_json(cancel_path, {"cancelled": True}, lease=self.rank_lease, fence=fence)
+
+    def _publish_done(self, done, record, lease, cancel_path):
+        write_json(
+            done, record, lease=lease,
+            fence=lambda: _publication_fence((lease,), cancel_path, self.stop),
+        )
 
     def run(self, name, work, width=1, *, outputs=None, after=None, refresh=False, inputs_digest=None):
         jobs = list(work.items())
@@ -2209,12 +2343,15 @@ class Queue:
                             if self.stop.is_set():
                                 raise InterruptedError(name)
                             paths = outputs(key) if outputs else result
-                            sizes = output_sizes(self.root, paths or [])
+                            paths = tuple(paths or ())
+                            sizes = _retry_control_io(lambda: output_sizes(self.root, paths), stop=self.stop)
                             if not sizes:
                                 raise ValueError(f"No job output for {name}/{key}")
                             if inputs_sha is not None and _digest_for(key) != inputs_sha:
                                 raise RuntimeError(f"Inputs changed during {name}/{key}")
-                            out_shas = output_shas(self.root, (self.root / rel for rel in sizes))
+                            out_shas = _retry_control_io(
+                                lambda: output_shas(self.root, (self.root / rel for rel in sizes)), stop=self.stop,
+                            )
                             record = dict(finished=time.time(), host=socket.gethostname(), slot=slot,
                                           contract_sha=self.contract_sha, run_uuid=generation,
                                           attempt_id=acquired.attempt_id, outputs=sizes)
@@ -2222,9 +2359,9 @@ class Queue:
                                 record["output_sha256"] = out_shas
                             if inputs_sha is not None:
                                 record["inputs_sha"] = inputs_sha
-                            write_json(done, record, lease=acquired)
+                            self._publish_done(done, record, acquired, cancel_path)
                         except BaseException:
-                            self.cancel()
+                            self.stop.set()
                             raise
                     if after:
                         after(key)
@@ -2234,8 +2371,16 @@ class Queue:
 
         if width > len(self.ids) or len(self.ids) % width:
             raise ValueError("Requested slot does not fit this node")
+
+        def run_worker(slot):
+            try:
+                worker(slot)
+            except BaseException:
+                self.cancel()
+                raise
+
         with ThreadPoolExecutor(len(self.ids) // width) as pool:
-            futures = [pool.submit(worker, slot) for slot in range(0, len(self.ids), width)]
+            futures = [pool.submit(run_worker, slot) for slot in range(0, len(self.ids), width)]
             for future in futures:
                 future.result()
         if self.stop.is_set():
@@ -2419,12 +2564,15 @@ class Queue:
                     if self.stop.is_set():
                         raise InterruptedError(it.stage)
                     paths = it.outputs(it.key) if callable(it.outputs) else (it.outputs if it.outputs is not None else result)
-                    sizes = output_sizes(self.root, paths or [])
+                    paths = tuple(paths or ())
+                    sizes = _retry_control_io(lambda: output_sizes(self.root, paths), stop=self.stop)
                     if not sizes:
                         raise ValueError(f"No job output for {it.stage}/{it.key}")
                     if inputs_sha is not None and _digest_for(it) != inputs_sha:
                         raise RuntimeError(f"Inputs changed during {it.stage}/{it.key}")
-                    out_shas = output_shas(self.root, (self.root / rel for rel in sizes))
+                    out_shas = _retry_control_io(
+                        lambda: output_shas(self.root, (self.root / rel for rel in sizes)), stop=self.stop,
+                    )
                     record = dict(
                         finished=time.time(),
                         host=socket.gethostname(),
@@ -2438,7 +2586,7 @@ class Queue:
                         record["output_sha256"] = out_shas
                     if inputs_sha is not None:
                         record["inputs_sha"] = inputs_sha
-                    write_json(done, record, lease=acquired)
+                    self._publish_done(done, record, acquired, cancel_path)
                 with cond:
                     done_ids.add(ident)
                     claim_backoff.pop(ident, None)

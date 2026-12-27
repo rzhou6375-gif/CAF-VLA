@@ -1525,7 +1525,7 @@ def _parallel_eval_worker(job: dict) -> List[dict]:
         if f_ckpt.get("slow_ckpt_sha256"):
             assert (
                 f_ckpt["slow_ckpt_sha256"] == slow_ckpt_sha
-            ), "Fast ckpt slow_ckpt_sha256 mismatch — fast head paired with wrong slow backbone checkpoint!"
+            ), "Fast ckpt slow_ckpt_sha256 mismatch -- fast head paired with wrong slow backbone checkpoint!"
         online_n_steps = int(slow_wrapper.base.action_model.num_inference_timesteps)
         online_act_dtype = str(next(slow_wrapper.base.action_model.parameters()).dtype)
         ev_cfg_online = slow_wrapper.base.config.get("eval", None)

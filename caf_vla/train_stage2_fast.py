@@ -1,5 +1,6 @@
 from __future__ import annotations
 import argparse
+import errno
 import gc
 import json
 import math
@@ -551,8 +552,9 @@ def apply_training_plan_noise(
 
 def _append_jsonl_resilient(path: Path, rec: dict, pending: list, *, max_pending: int = 200) -> None:
     line = json.dumps(rec) + "\n"
-    if len(pending) >= max_pending:
-        del pending[: len(pending) - max_pending + 1]
+    first_record = int(pending[:1] == ["\n"])
+    if len(pending) - first_record >= max_pending:
+        del pending[first_record : len(pending) - max_pending + 1]
     pending.append(line)
     payload = "".join(pending)
     fh = None
@@ -562,13 +564,14 @@ def _append_jsonl_resilient(path: Path, rec: dict, pending: list, *, max_pending
         print(f"[LOG WARN] Transient error opening {path.name} (training continues): {exc}", file=sys.stderr, flush=True)
         return
     try:
-        fh.write(payload)
+        if fh.write(payload) != len(payload):
+            raise OSError(errno.EIO, "Short training log write")
         fh.flush()
         fh.close()
         fh = None
         pending.clear()
     except OSError as exc:
-        pending.clear()
+        pending[:] = ["\n"]
         print(f"[LOG WARN] Transient error writing {path.name} (training continues): {exc}", file=sys.stderr, flush=True)
     finally:
         if fh is not None:

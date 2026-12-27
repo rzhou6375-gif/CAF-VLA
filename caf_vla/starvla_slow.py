@@ -633,7 +633,7 @@ class QwenGR00TCAFSlow(nn.Module):
             expected_total = 64 * self.expected_num_views
             assert torch.all(
                 n_vis_per_sample == expected_total
-            ), f"Expected {expected_total} visual tokens ({self.expected_num_views}x64 @ 256²), got {n_vis_per_sample.tolist()}! Check obs_image_size=[256, 256]!"
+            ), f"Expected {expected_total} visual tokens ({self.expected_num_views}x64 @ 256^2), got {n_vis_per_sample.tolist()}! Check obs_image_size=[256, 256]!"
             self._checked_vis_tokens = True
         vlm_root = self.base.qwen_vl_interface.model
         inner_vlm = getattr(vlm_root, "model", None)

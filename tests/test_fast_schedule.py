@@ -1215,26 +1215,51 @@ def test_r3_same_trial_restart_schedule_ws_validation_and_pack_matrix(tmp_path, 
     os.utime(c_old, (old_t, old_t))
     os.utime(d_old, (old_t, old_t))
 
-    def _restart_p():
-        time.sleep(0.15)
-        write_json(
-            q_re.control / "launch.json",
-            dict(run_uuid="u_new2", contract_sha=q_re.contract_sha, job_id="trial_777", primary_inode=1, primary_attempt="live"),
-        )
-        j1 = q_re.control / "join_1.json"
-        dl = time.monotonic() + 5.0
-        while not j1.is_file() and time.monotonic() < dl:
-            time.sleep(0.05)
-        jd = read_json(j1)
-        write_json(
-            q_re.control / "ready.json",
-            dict(run_uuid="u_new2", contract_sha=q_re.contract_sha, assets_verified=True, participants={"1": jd["nonce"]}),
-        )
+    from concurrent.futures import ThreadPoolExecutor
 
-    th_r = threading.Thread(target=_restart_p, daemon=True)
-    th_r.start()
-    pipeline.generation_barrier(q_re, 1, 2, timeout=8)
-    th_r.join(timeout=3)
+    def _restart_p():
+        try:
+            time.sleep(0.15)
+            write_json(
+                q_re.control / "launch.json",
+                dict(run_uuid="u_new2", contract_sha=q_re.contract_sha, job_id="trial_777", primary_inode=1, primary_attempt="live"),
+            )
+            j1 = q_re.control / "join_1.json"
+            dl = time.monotonic() + 5.0
+            last_read_error = None
+            while time.monotonic() < dl:
+                try:
+                    jd = read_json(j1)
+                except FileNotFoundError:
+                    time.sleep(0.05)
+                    continue
+                except OSError as exc:
+                    if not pipeline._is_barrier_json_read_transient(exc):
+                        raise
+                    last_read_error = exc
+                    time.sleep(0.05)
+                    continue
+                assert jd["run_uuid"] == "u_new2"
+                write_json(
+                    q_re.control / "ready.json",
+                    dict(run_uuid="u_new2", contract_sha=q_re.contract_sha, assets_verified=True, participants={"1": jd["nonce"]}),
+                )
+                return
+            if last_read_error is not None:
+                raise last_read_error
+            raise TimeoutError("Fixture primary timed out reading the helper's join")
+        except BaseException:
+            q_re.stop.set()
+            raise
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        restarted = executor.submit(_restart_p)
+        try:
+            pipeline.generation_barrier(q_re, 1, 2, timeout=8)
+        except (InterruptedError, TimeoutError):
+            restarted.result(timeout=3)
+            raise
+        restarted.result(timeout=3)
     assert q_re.run_uuid == "u_new2"
 
     rd_bad_ws = tmp_path / "bad_ws_str"

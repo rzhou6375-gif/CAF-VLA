@@ -538,6 +538,14 @@ def _pin_cache_hit(cache_root: Path, key: str) -> None:
     _touch_last_used(cache_root / "meta", key)
 
 
+def _checkpoint_file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(8 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _stage(path: Union[str, Path], *, force: bool = False) -> Path:
     src_in = Path(path).expanduser()
     if src_in.is_symlink() and not src_in.exists():
@@ -554,13 +562,6 @@ def _stage(path: Union[str, Path], *, force: bool = False) -> Path:
     )
     require_nastk = os.environ.get("CAF_REQUIRE_NASTK", "0").strip() == "1"
     mode = os.environ.get("CAF_STAGE_CKPT", "auto").strip().lower()
-    if (not force) and mode in ("0", "off", "false", "no"):
-        if require_nastk and on_nas:
-            raise CkptStageError(
-                f"Refusing CAF_STAGE_CKPT={mode!r} while CAF_REQUIRE_NASTK=1 on NAS path {src_real}"
-            )
-        return src_real
-
     configured = os.environ.get("CAF_LOCAL_CKPT_DIR", "").strip() or DEFAULT_LOCAL_CKPT_DIR
     entries = Path(configured).expanduser().resolve() / "entries"
     if src_real.is_relative_to(entries) and src_real != entries:
@@ -569,10 +570,19 @@ def _stage(path: Union[str, Path], *, force: bool = False) -> Path:
             key = entry.rsplit("_", 1)[-1]
             root = _local_cache_root()
             with _key_lock(root / ".locks" / f"{key}.lock"):
+                if (root / "meta" / f"{key}.rejected.json").exists():
+                    raise CkptStageError(f"Rejected local checkpoint entry: {key}")
                 if not src_real.exists() or not (root / "meta" / f"{key}.ready.json").is_file():
                     raise CkptStageError("Incomplete local checkpoint entry")
                 _pin_cache_hit(root, key)
                 return src_real
+    if (not force) and mode in ("0", "off", "false", "no"):
+        if require_nastk and on_nas:
+            raise CkptStageError(
+                f"Refusing CAF_STAGE_CKPT={mode!r} while CAF_REQUIRE_NASTK=1 on NAS path {src_real}"
+            )
+        return src_real
+
     needs_stage = bool(force) or mode in ("1", "always", "true", "yes") or on_nas
     if not needs_stage:
         return src_real
@@ -606,10 +616,14 @@ def _stage(path: Union[str, Path], *, force: bool = False) -> Path:
     target_dir = cache_root / "entries" / f"{safe_name}_{key}"
     result_path = target_dir if is_dir else (target_dir / src_in.name)
     ready_p = meta_root / f"{key}.ready.json"
+    rejected_p = meta_root / f"{key}.rejected.json"
     lock_p = cache_root / ".locks" / f"{key}.lock"
 
     with _key_lock(lock_p):
-        if ready_p.is_file() and not target_dir.is_symlink():
+        if rejected_p.is_symlink():
+            raise CkptStageError(f"Unexpected local resume entry metadata link: {rejected_p}")
+        rebuild_rejected = rejected_p.exists()
+        if not rebuild_rejected and ready_p.is_file() and not target_dir.is_symlink():
             try:
                 ready_doc = json.loads(ready_p.read_text(encoding="utf-8"))
                 method_ok = (not require_nastk) or bool(ready_doc.get("used_nastk", False))
@@ -632,14 +646,29 @@ def _stage(path: Union[str, Path], *, force: bool = False) -> Path:
                 return result_path
         if _has_live_pin(meta_root, key):
             raise CkptStageError(f"Cannot replace active checkpoint entry: {key}")
+        if rebuild_rejected:
+            rejected_doc = json.loads(rejected_p.read_text(encoding="utf-8"))
+            if (
+                not isinstance(rejected_doc, dict)
+                or rejected_doc.get("key") != key
+                or rejected_doc.get("src") != str(src_real)
+                or rejected_doc.get("is_dir") is not True
+                or rejected_doc.get("files") != manifest_rows
+            ):
+                raise CkptStageError(f"Rejected resume cache entry does not match the source: {target_dir}")
         ready_p.unlink(missing_ok=True)
 
         total_bytes = sum(sz for _rel, _f_real, _d, _i, sz, _mt, _ct in files)
         with _key_lock(cache_root / ".locks" / "allocation.lock"):
+            if rebuild_rejected and (
+                target_dir.is_symlink()
+                or (target_dir.exists() and (not target_dir.is_dir() or target_dir.resolve(strict=True) != target_dir))
+            ):
+                raise CkptStageError(f"Unsafe rejected cache entry: {target_dir}")
             if target_dir.is_symlink():
                 target_dir.unlink(missing_ok=True)
             elif target_dir.exists():
-                shutil.rmtree(target_dir, ignore_errors=True)
+                shutil.rmtree(target_dir, ignore_errors=not rebuild_rejected)
             _evict_lru_if_needed(cache_root, total_bytes, active_key=key)
             target_dir.mkdir(parents=True, exist_ok=False)
             nastk_bin = resolve_nastk_bin()
@@ -648,7 +677,13 @@ def _stage(path: Union[str, Path], *, force: bool = False) -> Path:
             for rel, f_real, dev, ino, sz, mt, ct in files:
                 dst_f = target_dir / rel
                 file_bin = nastk_bin if is_nas_path(f_real) else None
-                methods.add(_copy_one_file(f_real, dst_f, (dev, ino, sz, mt, ct), file_bin))
+                expected_sig = (dev, ino, sz, mt, ct)
+                methods.add(_copy_one_file(f_real, dst_f, expected_sig, file_bin))
+                if rebuild_rejected and (
+                    _checkpoint_file_sha256(dst_f) != _checkpoint_file_sha256(f_real)
+                    or _stat_sig(f_real) != expected_sig
+                ):
+                    raise CkptStageError(f"Rebuilt checkpoint differs from its source: {f_real}")
 
             nas_files = [f_real for _rel, f_real, _d, _i, _sz, _mt, _ct in files if is_nas_path(f_real)]
             used_nastk = (len(nas_files) == 0) or (
@@ -671,6 +706,8 @@ def _stage(path: Union[str, Path], *, force: bool = False) -> Path:
                 encoding="utf-8",
             )
             os.replace(str(ready_tmp), str(ready_p))
+            if rebuild_rejected:
+                rejected_p.unlink()
             _pin_entry_for_pid(meta_root, key)
         _touch_last_used(meta_root, key)
         dt = time.monotonic() - t0
@@ -712,6 +749,36 @@ def stage_ckpt_for_load(path: Union[str, Path], *, force: bool = False) -> Path:
         if fb is not None:
             return fb
         raise CkptStageError(f"Checkpoint staging failed for {path}: {type(exc).__name__}") from exc
+
+
+def reject_staged_resume(path: Path, source: Path) -> None:
+    cache_root = _local_cache_root()
+    meta_root = cache_root / "meta"
+    locks_root = cache_root / ".locks"
+    entries_root = cache_root / "entries"
+    if (
+        not is_nas_path(source)
+        or path.parent != entries_root
+        or not re.fullmatch(r".+_[0-9a-f]{20}", path.name)
+        or any(folder.is_symlink() for folder in (entries_root, meta_root, locks_root))
+    ):
+        raise CkptStageError(f"Refusing to reject an unmanaged local resume entry: {path}")
+    key = path.name.rsplit("_", 1)[-1]
+    ready = meta_root / f"{key}.ready.json"
+    rejected = meta_root / f"{key}.rejected.json"
+    with _key_lock(locks_root / f"{key}.lock"):
+        pin = meta_root / f"{key}.pid.{os.getpid()}"
+        if path.is_symlink() or not path.is_dir() or not pin.is_file():
+            raise CkptStageError(f"Cannot identify a pinned local resume entry: {path}")
+        rejected_already = rejected.exists()
+        record_path = rejected if rejected_already else ready
+        if record_path.is_symlink():
+            raise CkptStageError(f"Unexpected local resume entry metadata link: {record_path}")
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        if record.get("key") != key or record.get("src") != str(source) or record.get("is_dir") is not True:
+            raise CkptStageError(f"Local resume entry does not match source: {path}")
+        if not rejected_already:
+            os.replace(ready, rejected)
 
 
 def unpin_ckpt_for_pid(path: Union[str, Path]) -> bool:

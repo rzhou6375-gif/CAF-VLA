@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import sys
 import tempfile
 import threading
@@ -30,12 +31,13 @@ from scripts.cluster import (
     MixedJob,
     Queue,
     _aux_job_lease,
+    _is_transient_control_io,
     _lease_guard,
     _owns_inode,
     _resolve_results_repo,
+    _retry_control_io,
     check_cli,
     claim,
-    current_cancel_file,
     current_stop_event,
     detect_cluster,
     job_fence,
@@ -1308,10 +1310,29 @@ def restore_slow(path, root, tag=None, remote_prefix="", results_repo=""):
         temp.unlink(missing_ok=True)
 
 
+def _read_control_json(path):
+    return _retry_control_io(lambda: read_json(path))
+
+
+def _stat_if_present(path):
+    try:
+        return path.stat()
+    except FileNotFoundError:
+        return None
+
+
+def _control_stat(path):
+    return _retry_control_io(lambda: _stat_if_present(path))
+
+
 def train_slow(r, kind, seed, sync, run):
     slow_lock = r.root / "cluster_queue" / "slow_locks" / f"{r.task}_{kind}_{seed}.lock"
     stop_ev = current_stop_event()
-    with claim(slow_lock, on_lost=(stop_ev.set if stop_ev is not None else None)) as slow_lease:
+    with claim(
+        slow_lock,
+        on_lost=(stop_ev.set if stop_ev is not None else None),
+        acquire_stop=stop_ev if stop_ev is not None else threading.Event(),
+    ) as slow_lease:
         if not slow_lease:
             raise RuntimeError(f"Conflicting concurrent slow training lock held for {r.task}/{kind}_{seed}")
         aux_scope = _aux_job_lease.set(slow_lease)
@@ -1320,30 +1341,31 @@ def train_slow(r, kind, seed, sync, run):
             path = r.ckpt(kind, seed)
             rm_chk = folder / "resume_state" / "resume_meta.json"
             try:
-                has_rm_chk = rm_chk.is_file()
+                has_rm_chk = _control_stat(rm_chk) is not None
             except OSError as exc:
                 raise RuntimeError(f"Cannot inspect resume_meta.json inside slow lock for {r.task}/{kind}_{seed}: {exc}") from exc
             if has_rm_chk and (not r.smoke):
-                rm_doc = read_json(rm_chk)
+                rm_doc = _read_control_json(rm_chk)
                 ws_saved = rm_doc.get("world_size") if isinstance(rm_doc, dict) else None
                 if isinstance(ws_saved, int) and (not isinstance(ws_saved, bool)) and ws_saved != int(r.width):
                     raise ValueError(
                         f"Active resume_state in {folder} requires world_size={ws_saved}, refusing slow training with width={r.width}"
                     )
-            if (folder / "TRAINING_COMPLETE.json").is_file():
+            complete_path = folder / "TRAINING_COMPLETE.json"
+            if _control_stat(complete_path) is not None:
                 try:
-                    existing_rcpt = read_json(folder / "TRAINING_COMPLETE.json")
+                    existing_rcpt = _read_control_json(complete_path)
                 except OSError as exc:
                     raise RuntimeError(f"Cannot read existing TRAINING_COMPLETE.json inside slow lock for {r.task}/{kind}_{seed}: {exc}") from exc
                 if not r.smoke:
                     if not isinstance(existing_rcpt, dict):
                         raise ValueError(f"Invalid existing TRAINING_COMPLETE.json in {folder}")
                     pack_man = r.pack / "manifest.json"
-                    if not pack_man.is_file():
+                    if not _retry_control_io(pack_man.is_file):
                         raise FileNotFoundError(
                             f"Missing pack manifest {pack_man} while validating existing slow completion in {folder}"
                         )
-                    cur_man = read_json(pack_man)
+                    cur_man = _read_control_json(pack_man)
                     cur_msha = cur_man.get("manifest_sha256") if isinstance(cur_man, dict) else None
                     if (not isinstance(cur_msha, str)) or (not cur_msha):
                         raise ValueError(f"Pack manifest missing manifest_sha256 at {pack_man}")
@@ -1353,13 +1375,13 @@ def train_slow(r, kind, seed, sync, run):
                             f"{existing_rcpt.get('manifest_sha256')!r} != {cur_msha!r}"
                         )
                     stats_p = r.pack / "fit_stats_singletask.json"
-                    if not stats_p.is_file():
+                    if not _retry_control_io(stats_p.is_file):
                         raise FileNotFoundError(
                             f"Missing pack stats {stats_p} while validating existing slow completion in {folder}"
                         )
                     from caf_vla.data_pack import resolve_stats_bundle
 
-                    cur_stats = read_json(stats_p)
+                    cur_stats = _read_control_json(stats_p)
                     sb = resolve_stats_bundle(cur_stats, expected_manifest_sha256=cur_msha)
                     cur_nsha = str(sb["normalizer_sha256"])
                     if existing_rcpt.get("normalizer_sha256") != cur_nsha:
@@ -1367,13 +1389,13 @@ def train_slow(r, kind, seed, sync, run):
                             f"Existing slow TRAINING_COMPLETE.json normalizer_sha256 mismatch in {folder}: "
                             f"{existing_rcpt.get('normalizer_sha256')!r} != {cur_nsha!r}"
                         )
-            if not path.exists() and path.with_suffix(".archived.json").is_file():
+            if not _retry_control_io(path.exists) and _retry_control_io(path.with_suffix(".archived.json").is_file):
                 if not getattr(sync, "enabled", False):
                     raise FileNotFoundError(
                         f"Slow checkpoint {path} was archived and removed locally, and remote restore is disabled in local/offline mode."
                     )
                 restore_slow(path, r.root, tag=sync.tag, remote_prefix=sync.remote_prefix, results_repo=sync.repo_id)
-            if not (folder / "TRAINING_COMPLETE.json").exists():
+            if _control_stat(complete_path) is None:
                 if r.smoke:
                     start, resume = smoke_slow_commands(r, kind)
                     if not (folder / "resume_state").is_dir():
@@ -1390,11 +1412,11 @@ def train_slow(r, kind, seed, sync, run):
                         warn_only=bool(getattr(sync, "warn_only_space", False)),
                     )
                     run(r.slow(kind, seed))
-            if not (folder / "TRAINING_COMPLETE.json").is_file() or not r.ckpt(kind, seed).is_file():
+            if not _retry_control_io(complete_path.is_file) or not _retry_control_io(path.is_file):
                 raise RuntimeError(f"Missing final slow export in {folder}")
             from caf_vla.train_stage1_slow import discard_resume, retire_interrupted_saves
 
-            receipt = read_json(folder / "TRAINING_COMPLETE.json")
+            receipt = _read_control_json(complete_path)
             if (
                 receipt["successful_steps"] != r.steps
                 or receipt["max_steps"] != r.steps
@@ -1403,23 +1425,13 @@ def train_slow(r, kind, seed, sync, run):
                 or receipt["allow_tf32"] is not False
                 or receipt.get("use_csdw_weights") is not (kind == "csdw")
                 or receipt.get("smoke_run") is not r.smoke
-                or receipt.get("final_ckpt_sha256") != sha256_file(path)
-                or not r.ckpt(kind, seed).stat().st_size
+                or receipt.get("final_ckpt_sha256") != _retry_control_io(lambda: sha256_file(path))
+                or not _retry_control_io(path.stat).st_size
             ):
                 raise ValueError("Unexpected slow completion metadata")
             with job_fence():
-                can_cleanup = True
-                if stop_ev is not None and stop_ev.is_set():
-                    can_cleanup = False
-                cancel_p = current_cancel_file()
-                if can_cleanup and cancel_p is not None:
-                    try:
-                        can_cleanup = not cancel_p.exists()
-                    except OSError:
-                        can_cleanup = False
-                if can_cleanup:
-                    discard_resume(folder)
-                    retire_interrupted_saves(folder)
+                discard_resume(folder, after_completion=True)
+                retire_interrupted_saves(folder, after_completion=True)
             return [folder / "TRAINING_COMPLETE.json", path]
         finally:
             _aux_job_lease.reset(aux_scope)
@@ -2554,7 +2566,7 @@ def _resolve_train_only_schedule(
         else:
             launch_present = False
             try:
-                launch_present = launch_p.is_file()
+                launch_present = _retry_control_io(launch_p.is_file)
             except OSError as exc:
                 raise RuntimeError(f"Failed to stat cluster launch schedule at {launch_p}: {exc}") from exc
             if launch_present or require_launch:
@@ -2615,7 +2627,7 @@ def _resolve_train_only_schedule(
             has_rm = False
             for _lk in range(3):
                 try:
-                    has_rm = rm_p.is_file()
+                    has_rm = _control_stat(rm_p) is not None
                     if has_rm:
                         break
                     if _lk < 2:
@@ -2678,16 +2690,16 @@ def _resolve_train_only_schedule(
             has_cp = False
             has_pp = False
             try:
-                has_cp = c_p.is_file()
-                has_pp = p_p.is_file()
+                has_cp = _control_stat(c_p) is not None
+                has_pp = _control_stat(p_p) is not None
             except OSError as exc:
                 raise RuntimeError(f"Cannot inspect contract/provenance files in {root}: {exc}") from exc
             if (not has_cp) and (not has_pp):
                 allow_unverified_done_scan = True
             elif has_cp and has_pp:
                 try:
-                    c_doc = read_json(c_p)
-                    p_doc = read_json(p_p)
+                    c_doc = _read_control_json(c_p)
+                    p_doc = _read_control_json(p_p)
                 except OSError as exc:
                     raise RuntimeError(f"Cannot read contract/provenance files in {root}: {exc}") from exc
                 except (ValueError, TypeError):
@@ -4092,7 +4104,7 @@ def _check_cancel_state(control, run_uuid, *, stop_ev=None, retries=5, delay=0.2
     return "unknown"
 
 
-def _done_file_state(done_p):
+def _done_file_state(done_p, *, raise_on_io=False):
     try:
         if not done_p.is_file():
             return "missing", None
@@ -4100,6 +4112,8 @@ def _done_file_state(done_p):
     except FileNotFoundError:
         return "missing", None
     except OSError:
+        if raise_on_io:
+            raise
         return "io_error", None
     except (ValueError, TypeError):
         return "corrupt", None
@@ -4108,20 +4122,27 @@ def _done_file_state(done_p):
     return ("complete" if doc["complete"] is True else "incomplete"), doc
 
 
-def _primary_claim_is_dead(control, active):
+def _read_primary_claim_dead(control, active):
     primary_claim = control / "primary.claim"
+    holder = _stat_if_present(primary_claim)
+    if holder is None or not stat.S_ISREG(holder.st_mode) or time.time() - holder.st_mtime > 600.0:
+        return True
+    inode = active.get("primary_inode")
+    if not inode:
+        return False
+    if holder.st_ino != inode:
+        return True
     try:
-        if not primary_claim.is_file():
-            return True
-        if time.time() - primary_claim.stat().st_mtime > 600.0:
-            return True
-        if active.get("primary_inode") and not _owns_inode(
-            primary_claim, active.get("primary_inode"), active.get("primary_attempt")
-        ):
-            return True
+        return primary_claim.read_text(encoding="ascii") != active.get("primary_attempt")
+    except (FileNotFoundError, UnicodeError):
+        return True
+
+
+def _primary_claim_is_dead(control, active):
+    try:
+        return _read_primary_claim_dead(control, active)
     except OSError:
         return True
-    return False
 
 
 def _wait_for_stale_rank_lock(
@@ -4162,19 +4183,19 @@ def _wait_for_stale_rank_lock(
                     active_job = str(active.get("job_id", "") or "")
                     different_job = bool(my_job) and bool(active_job) and active_job != my_job
                     same_job = bool(my_job) and bool(active_job) and active_job == my_job
-                    primary_alive = not _primary_claim_is_dead(control, active)
                     if (
                         cur_uid
                         and active.get("contract_sha") == contract_sha
                         and (launch_mode is None or active.get("launch_mode") == launch_mode)
                         and not different_job
-                        and (same_job or primary_alive)
+                        and (same_job or not _read_primary_claim_dead(control, active))
                     ):
                         cs = control / f"cancel_{cur_uid}.json"
                         ds = control / f"done_{cur_uid}.json"
                         ds_state, _ = _done_file_state(ds)
-                        if cs.is_file():
-                            c_mtime = cs.stat().st_mtime
+                        cs_stat = _stat_if_present(cs)
+                        if cs_stat is not None and stat.S_ISREG(cs_stat.st_mode):
+                            c_mtime = cs_stat.st_mtime
                             if c_mtime >= (st.st_mtime - 5.0) and c_mtime > wait_wall_start:
                                 raise InterruptedError("Primary cancelled before helper rejoin")
                         ready_p = control / "ready.json"
@@ -4199,6 +4220,20 @@ def _wait_for_stale_rank_lock(
     return None
 
 
+def _is_barrier_json_read_transient(exc):
+    return _is_transient_control_io(exc) or (
+        os.name == "nt" and isinstance(exc, PermissionError) and exc.errno == errno.EACCES
+    )
+
+
+class _BarrierReadError(Exception):
+    pass
+
+
+class _BarrierStateUnknownError(TimeoutError):
+    pass
+
+
 def generation_barrier(
     queue,
     rank,
@@ -4216,26 +4251,94 @@ def generation_barrier(
     deadline = time.monotonic() + timeout
     marker = control / "ready.json"
     launch = control / "launch.json"
+    joined_dead_since = None
+
+    def check_stop():
+        if queue.stop.is_set():
+            raise InterruptedError("Cluster aborted during generation barrier")
+
+    def observe(operation, *args, is_transient=_is_transient_control_io, **kwargs):
+        try:
+            return operation(*args, **kwargs)
+        except OSError as exc:
+            if not is_transient(exc):
+                raise
+            raise _BarrierReadError from exc
+
+    def poll(check, message):
+        nonlocal joined_dead_since
+        while True:
+            check_stop()
+            try:
+                result = check()
+                if result is not None:
+                    check_stop()
+                    return result
+            except _BarrierReadError as exc:
+                unknown = exc.__cause__
+                joined_dead_since = None
+            else:
+                unknown = None
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                queue.stop.wait(min(1.0, remaining))
+                check_stop()
+                if time.monotonic() < deadline:
+                    continue
+                if queue.run_uuid:
+                    try:
+                        if cancel_stat(queue.run_uuid) is not None:
+                            raise InterruptedError("Cluster aborted during generation barrier")
+                    except _BarrierReadError as exc:
+                        unknown = exc.__cause__
+            if unknown is not None:
+                raise _BarrierStateUnknownError(f"{message}: generation state could not be verified") from unknown
+            raise TimeoutError(message)
 
     def _safe_read_dict(p):
         try:
-            if not p.is_file():
-                return None
-            doc = read_json(p)
+            doc = observe(read_json, p, is_transient=_is_barrier_json_read_transient)
             return doc if isinstance(doc, dict) else None
-        except (OSError, ValueError, TypeError):
+        except (FileNotFoundError, ValueError, TypeError):
             return None
 
-    def _safe_exists(p):
+    def cancel_stat(run_uuid):
+        return observe(_stat_if_present, control / f"cancel_{run_uuid}.json")
+
+    unsettled = set()
+
+    @contextlib.contextmanager
+    def publish_fence(run_uuid):
+        guard = _lease_guard(rank_lease.path) if rank_lease else job_fence()
+        with guard:
+            if rank_lease:
+                rank_lease.check()
+            check_stop()
+            if cancel_stat(run_uuid) is not None:
+                raise InterruptedError("Cluster aborted during generation barrier publication")
+            if timeout > 0 and time.monotonic() >= deadline:
+                raise TimeoutError("Waiting for generation barrier publication")
+            yield
+
+    def publish(path, payload):
+        if path in unsettled:
+            with publish_fence(payload["run_uuid"]):
+                if _safe_read_dict(path) == payload:
+                    unsettled.discard(path)
+                    return
         try:
-            return p.exists()
-        except OSError:
-            return False
+            write_json(path, payload, lease=rank_lease, fence=lambda: publish_fence(payload["run_uuid"]))
+        except OSError as exc:
+            if _is_transient_control_io(exc):
+                unsettled.add(path)
+            raise
+        unsettled.discard(path)
 
     if rank == 0:
         participants = {}
-        while len(participants) < nodes - 1:
-            if _safe_exists(control / f"cancel_{queue.run_uuid}.json") or queue.stop.is_set():
+
+        def collect_helpers():
+            if cancel_stat(queue.run_uuid) is not None:
                 raise InterruptedError("Cluster aborted during generation barrier")
             for i in range(1, nodes):
                 request = control / f"join_{i}.json"
@@ -4253,140 +4356,174 @@ def generation_barrier(
                         raise ValueError("Cluster eval_non_primary_pool differs across nodes")
                     if row.get("nonce"):
                         participants[str(i)] = row["nonce"]
-            if len(participants) < nodes - 1 and (time.monotonic() > deadline or queue.stop.wait(1)):
-                raise TimeoutError("Waiting for helper nodes")
-        ready_doc = dict(
-            run_uuid=queue.run_uuid,
-            contract_sha=queue.contract_sha,
-            launch_mode=launch_mode,
-            selected_candidate=selected_candidate,
-            include_offline_calib=bool(include_offline_calib),
-            eval_non_primary_pool=str(eval_non_primary_pool),
-            assets_verified=True,
-            participants=participants,
-        )
-        if assets_provenance_sha:
-            ready_doc["assets_provenance_sha"] = assets_provenance_sha
-        write_json(marker, ready_doc, lease=rank_lease)
-        return _safe_read_dict(launch)
+            if len(participants) < nodes - 1:
+                return None
+            check_stop()
+            if cancel_stat(queue.run_uuid) is not None:
+                raise InterruptedError("Cluster aborted during generation barrier")
+            ready_doc = dict(
+                run_uuid=queue.run_uuid,
+                contract_sha=queue.contract_sha,
+                launch_mode=launch_mode,
+                selected_candidate=selected_candidate,
+                include_offline_calib=bool(include_offline_calib),
+                eval_non_primary_pool=str(eval_non_primary_pool),
+                assets_verified=True,
+                participants=participants,
+            )
+            if assets_provenance_sha:
+                ready_doc["assets_provenance_sha"] = assets_provenance_sha
+            observe(publish, marker, ready_doc)
+            return participants
+
+        poll(collect_helpers, "Waiting for helper nodes")
+        try:
+            return _safe_read_dict(launch)
+        except _BarrierReadError:
+            return None
+
     nonce = uuid.uuid4().hex
     barrier_start_wall = time.time()
     raw_grace_s = max(1.0, float(os.environ.get("CAF_RELAUNCH_GRACE_S", "660.0")))
     relaunch_grace_s = min(raw_grace_s, max(0.5, 0.4 * float(timeout)))
     same_job_cancel_seen = {}
     my_job = _current_job_id()
-    joined_dead_since = None
-    while True:
-        active = _safe_read_dict(launch)
-        if active is not None and isinstance(active.get("run_uuid"), str) and active["run_uuid"]:
-            current = active["run_uuid"]
-            active_job = str(active.get("job_id", "") or "")
-            if bool(my_job) and bool(active_job) and active_job != my_job and current != queue.run_uuid:
-                if time.monotonic() > deadline or queue.stop.wait(1):
-                    raise TimeoutError("Waiting for the current primary asset check")
-                continue
-            cancel_p = control / f"cancel_{current}.json"
-            done_p = control / f"done_{current}.json"
-            done_st, _ = _done_file_state(done_p)
-            if _safe_exists(cancel_p):
-                prior_primary_dead = bool(active.get("primary_inode")) and _primary_claim_is_dead(control, active)
-                try:
-                    c_mtime = cancel_p.stat().st_mtime
-                except OSError:
-                    c_mtime = barrier_start_wall
-                if bool(my_job) and bool(active_job):
-                    if current != queue.run_uuid and active_job != my_job:
-                        is_stale_prior = True
-                    elif (
-                        current != queue.run_uuid
-                        and c_mtime < (barrier_start_wall - 2.0)
-                    ):
-                        first_seen = same_job_cancel_seen.setdefault(current, time.monotonic())
-                        is_stale_prior = (time.monotonic() - first_seen) < relaunch_grace_s
-                    else:
-                        is_stale_prior = False
-                else:
-                    is_stale_prior = (
-                        current != queue.run_uuid
-                        and prior_primary_dead
-                        and (done_st in ("complete", "incomplete") or c_mtime < barrier_start_wall)
-                    )
-                if not is_stale_prior:
+
+    def is_prior_cancel(active, current, active_job, c_mtime, done_p):
+        if my_job and active_job:
+            if current == queue.run_uuid or c_mtime >= barrier_start_wall - 2.0:
+                return False
+            first_seen = same_job_cancel_seen.setdefault(current, time.monotonic())
+            if time.monotonic() - first_seen < relaunch_grace_s:
+                return True
+            primary_lock = control / "primary.claim"
+            holder = observe(_stat_if_present, primary_lock) if active.get("primary_attempt") else None
+            if (
+                holder is None or not stat.S_ISREG(holder.st_mode)
+                or holder.st_mtime < barrier_start_wall or time.time() - holder.st_mtime >= 600
+            ):
+                return False
+            try:
+                token = observe(primary_lock.read_text, encoding="ascii")
+            except (FileNotFoundError, UnicodeError):
+                return False
+            return bool(re.fullmatch("[0-9a-f]{32}", token)) and token != active["primary_attempt"]
+        if current == queue.run_uuid or not active.get("primary_inode"):
+            return False
+        if not observe(_read_primary_claim_dead, control, active):
+            return False
+        if c_mtime < barrier_start_wall:
+            return True
+        done_st, _ = observe(_done_file_state, done_p, raise_on_io=True)
+        return done_st in ("complete", "incomplete")
+
+    def verify_ready(active, ready, current, done_p, fresh_nonce):
+        try:
+            with _lease_guard(rank_lease.path):
+                rank_lease.check()
+                if _safe_read_dict(launch) != active or _safe_read_dict(marker) != ready:
+                    return None
+                if cancel_stat(current) is not None:
                     raise InterruptedError("Primary aborted before generation barrier")
-                if time.monotonic() > deadline or queue.stop.wait(1):
-                    raise TimeoutError("Waiting for the current primary asset check")
-                continue
-            if done_st in ("complete", "incomplete"):
-                if current == queue.run_uuid:
-                    raise RuntimeError("Primary finished before helper exited generation barrier")
-                if time.monotonic() > deadline or queue.stop.wait(1):
-                    raise TimeoutError("Waiting for the current primary asset check")
-                continue
-            if current != queue.run_uuid:
+                if not fresh_nonce:
+                    done_st, _ = observe(_done_file_state, done_p, raise_on_io=True)
+                    if done_st in ("complete", "incomplete"):
+                        return None
+                if (not fresh_nonce or active.get("primary_inode")) and observe(_read_primary_claim_dead, control, active):
+                    return None
+                return active
+        except (FileNotFoundError, ValueError):
+            return None
+        except OSError as exc:
+            if not _is_transient_control_io(exc):
+                raise
+            raise _BarrierReadError from exc
+
+    def join_primary():
+        nonlocal joined_dead_since
+        active = _safe_read_dict(launch)
+        if active is None or not isinstance(active.get("run_uuid"), str) or not active["run_uuid"]:
+            return None
+        current = active["run_uuid"]
+        active_job = str(active.get("job_id", "") or "")
+        if my_job and active_job and active_job != my_job and current != queue.run_uuid:
+            return None
+        cancelled = cancel_stat(current)
+        done_p = control / f"done_{current}.json"
+        if cancelled is not None:
+            if not is_prior_cancel(active, current, active_job, cancelled.st_mtime, done_p):
+                raise InterruptedError("Primary aborted before generation barrier")
+            return None
+        done_st, _ = observe(_done_file_state, done_p, raise_on_io=True)
+        if done_st in ("complete", "incomplete"):
+            if current == queue.run_uuid:
+                raise RuntimeError("Primary finished before helper exited generation barrier")
+            return None
+        if current != queue.run_uuid:
+            def abort(message):
                 queue.run_uuid = current
-                if active.get("launch_mode", "full") != launch_mode:
-                    queue.cancel()
-                    raise ValueError("Cluster launch execution mode differs across nodes")
-                if active.get("selected_candidate") != selected_candidate:
-                    queue.cancel()
-                    raise ValueError("Cluster launch candidate differs across nodes")
-                if bool(active.get("include_offline_calib", False)) != bool(include_offline_calib):
-                    queue.cancel()
-                    raise ValueError("Cluster offline calibration ablation flag differs across nodes")
-                if active.get("eval_non_primary_pool", "dev50") != str(eval_non_primary_pool):
-                    queue.cancel()
-                    raise ValueError("Cluster eval_non_primary_pool differs across nodes")
-                joined_dead_since = None
-                write_json(
-                    control / f"join_{rank}.json",
-                    dict(
-                        run_uuid=current,
-                        nonce=nonce,
-                        contract_sha=queue.contract_sha,
-                        launch_mode=launch_mode,
-                        selected_candidate=selected_candidate,
-                        include_offline_calib=bool(include_offline_calib),
-                        eval_non_primary_pool=str(eval_non_primary_pool),
-                    ),
-                    lease=rank_lease,
-                )
-            ready = _safe_read_dict(marker)
-            if ready is not None:
-                parts = ready.get("participants")
-                if (
-                    ready.get("run_uuid") == current
-                    and ready.get("assets_verified") is True
-                    and ready.get("contract_sha") == queue.contract_sha
-                    and ready.get("launch_mode", "full") == launch_mode
-                    and ready.get("selected_candidate") == selected_candidate
-                    and bool(ready.get("include_offline_calib", False)) == bool(include_offline_calib)
-                    and ready.get("eval_non_primary_pool", "dev50") == str(eval_non_primary_pool)
-                    and isinstance(parts, dict)
+                queue.cancel()
+                raise ValueError(message)
+
+            if active.get("launch_mode", "full") != launch_mode:
+                abort("Cluster launch execution mode differs across nodes")
+            if active.get("selected_candidate") != selected_candidate:
+                abort("Cluster launch candidate differs across nodes")
+            if bool(active.get("include_offline_calib", False)) != bool(include_offline_calib):
+                abort("Cluster offline calibration ablation flag differs across nodes")
+            if active.get("eval_non_primary_pool", "dev50") != str(eval_non_primary_pool):
+                abort("Cluster eval_non_primary_pool differs across nodes")
+            check_stop()
+            observe(
+                publish,
+                control / f"join_{rank}.json",
+                dict(
+                    run_uuid=current,
+                    nonce=nonce,
+                    contract_sha=queue.contract_sha,
+                    launch_mode=launch_mode,
+                    selected_candidate=selected_candidate,
+                    include_offline_calib=bool(include_offline_calib),
+                    eval_non_primary_pool=str(eval_non_primary_pool),
+                ),
+            )
+            queue.run_uuid = current
+            joined_dead_since = None
+        ready = _safe_read_dict(marker)
+        if ready is not None:
+            parts = ready.get("participants")
+            if (
+                ready.get("run_uuid") == current
+                and ready.get("assets_verified") is True
+                and ready.get("contract_sha") == queue.contract_sha
+                and ready.get("launch_mode", "full") == launch_mode
+                and ready.get("selected_candidate") == selected_candidate
+                and bool(ready.get("include_offline_calib", False)) == bool(include_offline_calib)
+                and ready.get("eval_non_primary_pool", "dev50") == str(eval_non_primary_pool)
+                and isinstance(parts, dict)
+            ):
+                fresh_nonce = parts.get(str(rank)) == nonce
+                if fresh_nonce and rank_lease is None:
+                    return active
+                if fresh_nonce or (
+                    rank_lease and rank_lease.path == control / f"helper_{rank}.claim"
+                    and active.get("contract_sha") == queue.contract_sha
+                    and str(rank) in parts
                 ):
-                    if parts.get(str(rank)) == nonce:
-                        return active
-                    done_cur_st, _ = _done_file_state(done_p)
-                    if (rank_lease and rank_lease.path == control / f"helper_{rank}.claim"
-                            and active.get("contract_sha") == queue.contract_sha
-                            and str(rank) in parts
-                            and not _safe_exists(control / f"cancel_{current}.json")
-                            and done_cur_st not in ("complete", "incomplete")):
-                        with contextlib.suppress(FileNotFoundError, OSError, ValueError):
-                            with rank_lease.fence():
-                                if (not queue.stop.is_set() and _safe_read_dict(launch) == active
-                                        and _safe_read_dict(marker) == ready
-                                        and not _primary_claim_is_dead(control, active)):
-                                    return active
-            if current == queue.run_uuid and active.get("primary_inode"):
-                if _primary_claim_is_dead(control, active):
-                    if joined_dead_since is None:
-                        joined_dead_since = time.monotonic()
-                    elif time.monotonic() - joined_dead_since > 120.0:
-                        raise RuntimeError("Primary lease disappeared before generation barrier")
-                else:
-                    joined_dead_since = None
-        if time.monotonic() > deadline or queue.stop.wait(1):
-            raise TimeoutError("Waiting for the current primary asset check")
+                    verified = verify_ready(active, ready, current, done_p, fresh_nonce)
+                    if verified is not None:
+                        return verified
+        if active.get("primary_inode"):
+            if observe(_read_primary_claim_dead, control, active):
+                if joined_dead_since is None:
+                    joined_dead_since = time.monotonic()
+                elif time.monotonic() - joined_dead_since > 120.0:
+                    raise RuntimeError("Primary lease disappeared before generation barrier")
+            else:
+                joined_dead_since = None
+        return None
+
+    return poll(join_primary, "Waiting for the current primary asset check")
 
 
 def watch_cancellation(queue, finished, *, is_helper=False):
@@ -4611,12 +4748,13 @@ def main(argv=None):
     )
     contract = fingerprint(args)
     contract_path = root / "contract.json"
-    if args.eval_deferred and not contract_path.is_file():
+    has_contract = _control_stat(contract_path) is not None
+    if args.eval_deferred and not has_contract:
         raise FileNotFoundError(
             f"Deferred evaluation requires existing contract.json from --train-only at {contract_path}"
         )
-    if contract_path.is_file():
-        saved_c = read_json(contract_path)
+    if has_contract:
+        saved_c = _read_control_json(contract_path)
         strict_code = os.environ.get("STRICT_CODE_CONTRACT", "0").strip() == "1"
         check_keys = (
             "smoke",
@@ -4648,7 +4786,7 @@ def main(argv=None):
         control, lock, primary=primary, rank=rank, contract_sha=base_contract_sha, launch_mode=cur_launch_mode
     ) == "done":
         return
-    with claim(lock, on_lost=queue.stop.set) as acquired:
+    with claim(lock, on_lost=queue.stop.set, acquire_stop=queue.stop) as acquired:
         if not acquired:
             raise RuntimeError("This node rank is already running")
         queue.rank_lease = acquired
@@ -4656,9 +4794,10 @@ def main(argv=None):
             signal.signal(signum, lambda *_: queue.stop.set())
         contract_path = root / "contract.json"
         if primary:
-            if contract_path.exists() and read_json(contract_path) != contract:
+            has_contract = _control_stat(contract_path) is not None
+            if has_contract and _read_control_json(contract_path) != contract:
                 raise ValueError("Run contract differs. Choose a new run tag.")
-            if not contract_path.exists() and not args.smoke:
+            if not has_contract and not args.smoke:
                 init_reserve = 20 if args.eval_deferred else (700 if packs_prematerialized else (1900 if args.gpus == 32 else 1450))
                 _soft_require_space(
                     root,
@@ -4780,7 +4919,7 @@ def main(argv=None):
                         out_pm[t_pk] = ent
                     return out_pm
 
-                old_prov = read_json(prov_path) if prov_path.exists() else None
+                old_prov = _read_control_json(prov_path) if _control_stat(prov_path) is not None else None
                 if packs_prematerialized or (isinstance(old_prov, dict) and "packs_manifest_sha256" in old_prov):
                     prov["packs_manifest_sha256"] = _packs_prov_map()
                 if old_prov is not None:
@@ -5020,9 +5159,6 @@ def main(argv=None):
             )
             watcher.start()
 
-            def _is_cancelled_safe():
-                return _check_cancel_state(control, queue.run_uuid, stop_ev=queue.stop) != "clear"
-
             pre_cancel_st = _check_cancel_with_grace(min(unknown_grace_s, 15.0))
             if pre_cancel_st == "cancelled":
                 raise InterruptedError("Cluster aborted before starting work")
@@ -5042,7 +5178,7 @@ def main(argv=None):
         except BaseException as exc:
             if isinstance(exc, PermissionError):
                 sync.fatal = exc
-            if not isinstance(exc, _CancelStateUnknownError):
+            if not isinstance(exc, (_CancelStateUnknownError, _BarrierStateUnknownError)):
                 queue.cancel()
             raise
         finally:
