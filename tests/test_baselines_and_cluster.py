@@ -900,7 +900,25 @@ def test_episode_summary_and_companion_flow(tmp_path, monkeypatch):
 
 
 def test_completed_slow_retires_interrupted_slot(tmp_path):
+    import numpy as np
+    from caf_vla import geometry as geom
+
     recipe = pipeline.Recipe(tmp_path, tmp_path, "Stack_D1", 6000, "7d", 2, "Panda")
+    msha = "b" * 64
+    cluster.write_json(recipe.pack / "manifest.json", {"manifest_sha256": msha})
+    stats_doc = {
+        "schema_version": 63,
+        "manifest_sha256": msha,
+        "robot_names": ["Panda"],
+        "include_robot_id": True,
+        "state_dim": 12,
+        "u6_norm": geom.ZScoreNormalizer.fit(np.zeros((8, 6), dtype=np.float32)).to_dict(),
+        "dm6_norm": geom.ZScoreNormalizer.fit(np.ones((8, 6), dtype=np.float32)).to_dict(),
+        "eef_pos_norm": geom.ZScoreNormalizer.fit(np.zeros((8, 3), dtype=np.float32)).to_dict(),
+        "grip_norm_by_robot": {"Panda": geom.ZScoreNormalizer.fit(np.zeros((8, 2), dtype=np.float32)).to_dict()},
+    }
+    stats_doc["normalizer_sha256"] = geom.compute_normalizer_sha256(stats_doc)
+    cluster.write_json(recipe.pack / "fit_stats_singletask.json", stats_doc)
     folder = recipe.slow_dir("cmd")
     slot = folder / ".resume-partial"
     slot.mkdir(parents=True)
@@ -912,7 +930,9 @@ def test_completed_slow_retires_interrupted_slot(tmp_path):
     cluster.write_json(
         folder / "TRAINING_COMPLETE.json",
         dict(successful_steps=6000, max_steps=6000, target_type="cmd", seed=42, allow_tf32=False,
-             use_csdw_weights=False, smoke_run=False, final_ckpt_sha256=download_assets.sha256_file(ckpt)),
+             use_csdw_weights=False, smoke_run=False, manifest_sha256=msha,
+             normalizer_sha256=stats_doc["normalizer_sha256"],
+             final_ckpt_sha256=download_assets.sha256_file(ckpt)),
     )
     sync = cluster.HuggingFaceResultsSync(tmp_path, "trial", enabled=False)
     pipeline.train_slow(recipe, "cmd", 42, sync, lambda _: pytest.fail("Unexpected retraining"))

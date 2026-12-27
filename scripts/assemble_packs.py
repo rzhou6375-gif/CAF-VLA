@@ -34,13 +34,21 @@ def _sha256(path):
     return h.hexdigest()
 
 
-def _verify_archive_sidecar(archive_path):
+def _verify_archive_sidecar(archive_path, *, strict_sidecar: bool = False, require_sidecar: bool = False):
     sidecar = archive_path.with_name(archive_path.name.removesuffix(".tar.zst") + ".sha256.json")
-    if sidecar.is_file():
-        meta = json.loads(sidecar.read_text(encoding="utf-8"))
-        exp = str(meta.get("archive_sha256") or "")
-        if exp and _sha256(archive_path) != exp:
-            raise ValueError(f"Archive SHA-256 mismatch for {archive_path.name}")
+    if not sidecar.is_file():
+        if require_sidecar:
+            raise FileNotFoundError(f"Missing required archive SHA-256 sidecar: {sidecar.name}")
+        return
+    meta = json.loads(sidecar.read_text(encoding="utf-8"))
+    if not isinstance(meta, dict):
+        raise ValueError(f"Invalid sidecar JSON for {archive_path.name}")
+    exp = meta.get("archive_sha256")
+    if not isinstance(exp, str) or len(exp) != 64 or any(c not in "0123456789abcdefABCDEF" for c in exp):
+        if strict_sidecar or (not exp):
+            raise ValueError(f"Missing or invalid archive_sha256 in {sidecar.name}")
+    if _sha256(archive_path).lower() != str(exp).lower():
+        raise ValueError(f"Archive SHA-256 mismatch for {archive_path.name}")
 
 
 def _extract_tar_zst(archive_path, dest_dir):
@@ -113,9 +121,141 @@ def _mark_readonly_posix(path):
         os.chmod(path, 0o444)
 
 
-def _resolve_archive_root(archive_root, *, require_rc=False):
+def _valid_zstd_tar_stream(archive_path):
+    ap = Path(archive_path)
+    try:
+        import zstandard as zstd
+
+        class _TrackReader:
+            def __init__(self, inner):
+                self._inner = inner
+                self.total = 0
+                self.last_nonzero_pos = -1
+
+            def read(self, n=-1):
+                b = self._inner.read(n)
+                if b:
+                    stripped = b.rstrip(b"\x00")
+                    if stripped:
+                        self.last_nonzero_pos = self.total + len(stripped)
+                    self.total += len(b)
+                return b
+
+        with ap.open("rb") as fh:
+            dctx = zstd.ZstdDecompressor()
+            with dctx.stream_reader(fh, read_across_frames=True) as raw_r:
+                tr = _TrackReader(raw_r)
+                with tarfile.open(fileobj=tr, mode="r|*") as tf:
+                    count = 0
+                    last_end = 0
+                    for _member in tf:
+                        count += 1
+                        last_end = _member.offset_data + ((_member.size + 511) // 512) * 512
+                    if count == 0:
+                        return False
+                while tr.read(65536):
+                    pass
+                if tr.total % 512 != 0 or tr.total < last_end or tr.last_nonzero_pos > last_end:
+                    return False
+        return True
+    except ImportError:
+        if shutil.which("zstd") and shutil.which("tar"):
+            p1 = subprocess.Popen(["zstd", "-dc", str(ap)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            p2 = subprocess.Popen(["tar", "-tf", "-"], stdin=p1.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            assert p1.stdout is not None
+            p1.stdout.close()
+            out, _ = p2.communicate()
+            rc1 = p1.wait()
+            return rc1 == 0 and p2.returncode == 0 and bool(out.strip())
+        return False
+    except Exception:
+        return False
+
+
+def _archive_candidate_valid(archive_path, *, verify_sidecar=True):
+    ap = Path(archive_path)
+    try:
+        if not ap.is_file():
+            return False
+        if ap.stat().st_size < 16:
+            return False
+        with ap.open("rb") as fh:
+            magic = fh.read(4)
+        if magic != b"\x28\xb5\x2f\xfd":
+            return False
+        if verify_sidecar:
+            _verify_archive_sidecar(ap, strict_sidecar=True, require_sidecar=True)
+        return _valid_zstd_tar_stream(ap)
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def archive_dir_covers(
+    sub,
+    *,
+    missing_mg_tasks=(),
+    need_rc=False,
+    rc_mode="rc24",
+    require_mg=False,
+    require_files=False,
+):
+    sub = Path(sub)
+    mg_dir = sub / "mg12"
+    rc_dir = sub / "rc24_shards"
+    need_mg = bool(require_mg or missing_mg_tasks)
+    if need_mg:
+        if not mg_dir.is_dir():
+            return False
+        if require_files:
+            if missing_mg_tasks:
+                if not all(_archive_candidate_valid(mg_dir / f"{t}.tar.zst") for t in missing_mg_tasks):
+                    return False
+            elif not any(_archive_candidate_valid(p) for p in mg_dir.glob("*.tar.zst")):
+                return False
+    if need_rc:
+        if not rc_dir.is_dir():
+            return False
+        if require_files:
+            rc_tasks = list(tasks_for_mode(rc_mode))
+            if not all(_archive_candidate_valid(rc_dir / f"{t}.tar.zst") for t in rc_tasks):
+                return False
+    if not need_mg and not need_rc:
+        has_mg = mg_dir.is_dir() and ((not require_files) or any(_archive_candidate_valid(p) for p in mg_dir.glob("*.tar.zst")))
+        has_rc = rc_dir.is_dir() and ((not require_files) or any(_archive_candidate_valid(p) for p in rc_dir.glob("*.tar.zst")))
+        return bool(has_mg or has_rc)
+    return True
+
+
+def _resolve_archive_root(
+    archive_root,
+    *,
+    require_rc=False,
+    require_mg=False,
+    missing_mg_tasks=(),
+    rc_mode="rc24",
+    require_files=False,
+):
     root = Path(archive_root)
     sub = root / "v63_hw_egl_256"
+    if missing_mg_tasks or require_files or require_mg:
+        if archive_dir_covers(
+            root,
+            missing_mg_tasks=missing_mg_tasks,
+            need_rc=require_rc,
+            rc_mode=rc_mode,
+            require_mg=require_mg,
+            require_files=require_files,
+        ):
+            return root
+        if archive_dir_covers(
+            sub,
+            missing_mg_tasks=missing_mg_tasks,
+            need_rc=require_rc,
+            rc_mode=rc_mode,
+            require_mg=require_mg,
+            require_files=require_files,
+        ):
+            return sub
     root_mg = (root / "mg12").is_dir()
     root_rc = (root / "rc24_shards").is_dir()
     sub_mg = (sub / "mg12").is_dir()
@@ -353,16 +493,40 @@ def main(argv=None):
     parser.add_argument("--rc-mode", choices=("rc24", "rc10"), default="rc24")
     parser.add_argument("--rc-action-mode", choices=("7d", "12d"), default="12d")
     parser.add_argument("--mg-only", action="store_true")
+    parser.add_argument("--rc-only", action="store_true")
+    parser.add_argument("--mg-tasks", type=str, default="")
     parser.add_argument("--skip-sha", action="store_true")
     args = parser.parse_args(argv)
-    archive_root = _resolve_archive_root(args.archive_root, require_rc=not args.mg_only)
+    if args.mg_only and args.rc_only:
+        raise ValueError("Cannot specify both --mg-only and --rc-only")
+    req_mg_tasks = tuple(t.strip() for t in str(args.mg_tasks or "").split(",") if t.strip())
+    archive_root = _resolve_archive_root(
+        args.archive_root,
+        require_rc=not args.mg_only,
+        require_mg=bool(req_mg_tasks) or (args.mg_only and not args.rc_only),
+        missing_mg_tasks=req_mg_tasks,
+        rc_mode=args.rc_mode,
+        require_files=bool(req_mg_tasks or args.rc_only),
+    )
     mg_dir = archive_root / "mg12"
     rc_dir = archive_root / "rc24_shards"
     did_work = False
-    if mg_dir.is_dir():
-        for ap in sorted(mg_dir.glob("*.tar.zst")):
-            unpack_mg12_archive(ap, args.out_root, verify_sha=not args.skip_sha)
-            did_work = True
+    if not args.rc_only:
+        if req_mg_tasks:
+            if not mg_dir.is_dir():
+                raise FileNotFoundError(f"Missing mg12/ under {archive_root}")
+            for task_name in req_mg_tasks:
+                ap = mg_dir / f"{task_name}.tar.zst"
+                if not ap.is_file():
+                    raise FileNotFoundError(f"Missing MG12 archive: {ap}")
+                unpack_mg12_archive(ap, args.out_root, verify_sha=not args.skip_sha)
+                did_work = True
+        elif mg_dir.is_dir():
+            for ap in sorted(mg_dir.glob("*.tar.zst")):
+                unpack_mg12_archive(ap, args.out_root, verify_sha=not args.skip_sha)
+                did_work = True
+        elif args.mg_only:
+            raise FileNotFoundError(f"Missing mg12/ under {archive_root}")
     if not args.mg_only:
         if not rc_dir.is_dir():
             raise FileNotFoundError(f"Missing rc24_shards/ under {archive_root}")

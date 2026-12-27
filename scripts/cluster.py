@@ -55,6 +55,33 @@ def redact(text):
 
 
 _job_lease = ContextVar("job_lease", default=None)
+_aux_job_lease = ContextVar("aux_job_lease", default=None)
+_job_cancel_file = ContextVar("job_cancel_file", default=None)
+_job_stop_event = ContextVar("job_stop_event", default=None)
+
+
+def current_stop_event():
+    return _job_stop_event.get()
+
+
+def current_cancel_file():
+    val = _job_cancel_file.get()
+    if val is not None:
+        return Path(val)
+    env_p = os.environ.get("CAF_CANCEL_FILE", "").strip()
+    return Path(env_p) if env_p else None
+
+
+def _cancel_is_active_or_unknown(cancel_check):
+    if cancel_check is None:
+        return False
+    try:
+        res = cancel_check()
+    except OSError:
+        return True
+    if isinstance(res, str):
+        return res != "clear"
+    return bool(res)
 
 
 def _atomic_text(path, text, lease=None):
@@ -763,12 +790,18 @@ def failure_archive(directory, published_only=False):
     return target
 
 
-def _committed_slow(path, digest=None):
+def _committed_slow(path, digest=None, *, raise_on_io=False):
     folder = path.parent.parent if path.parent.name == "checkpoints" else path.parent
     try:
         record = read_json(folder / "TRAINING_COMPLETE.json")
         return record.get("final_ckpt_sha256") == (digest or sha256_file(path))
-    except (OSError, ValueError, AttributeError):
+    except FileNotFoundError:
+        return False
+    except OSError:
+        if raise_on_io:
+            raise
+        return False
+    except (ValueError, AttributeError):
         return False
 
 
@@ -1250,7 +1283,7 @@ class HuggingFaceResultsSync:
             self.wait_for_sweep()
             if isinstance(self.fatal, PermissionError):
                 raise self.fatal
-            complete = complete and self.fatal is None and not (cancel_check and cancel_check())
+            complete = complete and self.fatal is None and (not _cancel_is_active_or_unknown(cancel_check))
             if complete:
                 slow_root = self.root / "slow"
                 if slow_root.is_dir():
@@ -1283,10 +1316,10 @@ class HuggingFaceResultsSync:
                     integrity_check()
             if self.enabled:
                 self.send_many(chain(paths, self._published(True)), drain=True)
-            complete = complete and self.fatal is None and not (cancel_check and cancel_check())
+            complete = complete and self.fatal is None and (not _cancel_is_active_or_unknown(cancel_check))
             if complete and pre_receipt_hook is not None:
                 pre_receipt_hook()
-            complete = complete and self.fatal is None and not (cancel_check and cancel_check())
+            complete = complete and self.fatal is None and (not _cancel_is_active_or_unknown(cancel_check))
             verified = self.control / "verified"
             files = []
             verified_by_rel = {}
@@ -1349,7 +1382,7 @@ class HuggingFaceResultsSync:
                                         raise ArtifactMismatch(f"Delivered SHA mismatch for {rel_out}")
                 if integrity_check is not None:
                     integrity_check()
-                complete = complete and self.fatal is None and not (cancel_check and cancel_check())
+                complete = complete and self.fatal is None and (not _cancel_is_active_or_unknown(cancel_check))
             pending = sorted(self.pending - {receipt.name})
             delivery_done = bool(complete and not pending)
             train_phase = None
@@ -1387,9 +1420,28 @@ class HuggingFaceResultsSync:
                 summary_sha256=summary_sha,
                 complete=eval_done,
             )
-            write_json(receipt, report, lease=lease)
+            with lease.fence() if lease else contextlib.nullcontext():
+                if _cancel_is_active_or_unknown(cancel_check):
+                    complete = False
+                    delivery_done = False
+                    eval_done = False
+                    slow_train_done = False
+                    train_done = False
+                    smoke_done = False
+                    summary_sha = None
+                    report.update(
+                        complete=False,
+                        slow_training_complete=False,
+                        training_complete=False,
+                        evaluation_complete=False,
+                        benchmark_complete=False,
+                        smoke_complete=False,
+                        delivery_complete=False,
+                        summary_sha256=None,
+                    )
+                write_json(receipt, report, lease=lease)
             self.send(receipt)
-            if cancel_check and cancel_check() and report.get("delivery_complete") is True:
+            if _cancel_is_active_or_unknown(cancel_check) and report.get("delivery_complete") is True:
                 report.update(
                     complete=False,
                     slow_training_complete=False,
@@ -1565,38 +1617,72 @@ def run_streaming(command, env, log, cancelled):
         )
         try:
 
+            last_io_t = [time.monotonic()]
+            reader_done = threading.Event()
+            reader_err = []
+            closing = threading.Event()
+
             def drain():
                 log_warned = False
-                for line in proc.stdout:
-                    txt = redact(line)
-                    try:
-                        out.write(txt)
-                        out.flush()
-                        log_warned = False
-                    except OSError as exc:
-                        if not log_warned:
-                            print(
-                                f"[LOG WARN] Transient error writing {log.name} (training continues): {exc}",
-                                file=sys.stderr,
-                                flush=True,
-                            )
-                            log_warned = True
-
-            with ThreadPoolExecutor(1) as reader:
-                stream = reader.submit(drain)
-                while proc.poll() is None:
-                    if cancelled.wait(1) or (stream.done() and stream.exception()):
-                        os.killpg(proc.pid, signal.SIGTERM)
+                try:
+                    for line in proc.stdout:
+                        last_io_t[0] = time.monotonic()
+                        txt = redact(line)
                         try:
-                            proc.wait(timeout=15)
-                        except subprocess.TimeoutExpired:
+                            out.write(txt)
+                            out.flush()
+                            log_warned = False
+                        except (OSError, ValueError) as exc:
+                            if closing.is_set():
+                                break
+                            if not log_warned:
+                                print(
+                                    f"[LOG WARN] Transient error writing {log.name} (training continues): {exc}",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                                log_warned = True
+                except (OSError, ValueError) as exc:
+                    if not closing.is_set():
+                        reader_err.append(exc)
+                except Exception as exc:
+                    reader_err.append(exc)
+                finally:
+                    reader_done.set()
+
+            stall_limit_s = float(os.environ.get("CAF_SUBPROC_STALL_S", "3600"))
+            stalled = False
+            reader_thread = threading.Thread(target=drain, daemon=True)
+            reader_thread.start()
+            while proc.poll() is None:
+                timed_out = stall_limit_s > 0.0 and (time.monotonic() - last_io_t[0]) >= stall_limit_s
+                if cancelled.wait(1) or timed_out or (reader_done.is_set() and reader_err):
+                    if timed_out:
+                        stalled = True
+                    with contextlib.suppress(ProcessLookupError, OSError, AttributeError):
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    try:
+                        proc.wait(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        with contextlib.suppress(ProcessLookupError, OSError, AttributeError):
                             os.killpg(proc.pid, signal.SIGKILL)
-                        break
-                stream.result()
+                    break
+            if not reader_done.wait(timeout=5.0):
+                closing.set()
+                with contextlib.suppress(ProcessLookupError, OSError, AttributeError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                reader_done.wait(timeout=0.5)
+            closing.set()
+            if reader_err and not stalled:
+                raise reader_err[0]
+            if stalled:
+                raise TimeoutError(f"{command.module} stalled with no output for >= {stall_limit_s:.0f}s. See {log}")
             if proc.wait() or cancelled.is_set():
                 raise RuntimeError(f"{command.module} failed. See {log}")
         finally:
-            proc.stdout.close()
+            if reader_done.is_set():
+                with contextlib.suppress(OSError, ValueError):
+                    proc.stdout.close()
     finally:
         with contextlib.suppress(OSError):
             out.close()
@@ -1640,14 +1726,9 @@ def _lease_guard(path):
                 with contextlib.suppress(OSError):
                     msvcrt.locking(guard.fileno(), msvcrt.LK_UNLCK, 1)
         else:
-            import errno
             import fcntl
 
-            try:
-                fcntl.flock(guard, fcntl.LOCK_EX)
-            except OSError as exc:
-                if exc.errno not in (errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOSYS):
-                    raise
+            fcntl.flock(guard, fcntl.LOCK_EX)
             held.add(key)
             try:
                 yield
@@ -1754,6 +1835,24 @@ def _create_lease(path, stale_after, token):
 
 
 @contextlib.contextmanager
+def _try_claim_soft(path, **kw):
+    cm = claim(path, **kw)
+    try:
+        acquired = cm.__enter__()
+    except OSError as exc:
+        yield (None, exc)
+        return
+    exc_info = (None, None, None)
+    try:
+        yield (acquired, None)
+    except BaseException:
+        exc_info = sys.exc_info()
+        raise
+    finally:
+        cm.__exit__(*exc_info)
+
+
+@contextlib.contextmanager
 def claim(path, stale_after=600, interval=30, on_lost=None, token=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     lease = _create_lease(path, stale_after, token or uuid.uuid4().hex)
@@ -1846,7 +1945,7 @@ def output_shas(root, paths):
     return shas
 
 
-def verify_job_outputs(done, expected_contract=None, inputs_sha=None):
+def verify_job_outputs(done, expected_contract=None, inputs_sha=None, *, raise_on_io=False):
     root = done.parents[2]
     try:
         record = read_json(done)
@@ -1872,27 +1971,61 @@ def verify_job_outputs(done, expected_contract=None, inputs_sha=None):
                 if actual_sha != expected_sha:
                     return False
                 if rel.startswith("slow/") and rel.endswith(".pt"):
-                    if not _committed_slow(root / rel, actual_sha):
+                    if not _committed_slow(root / rel, actual_sha, raise_on_io=raise_on_io):
                         return False
         return True
-    except (OSError, KeyError, TypeError, ValueError):
+    except FileNotFoundError:
+        return False
+    except OSError:
+        if raise_on_io:
+            raise
+        return False
+    except (KeyError, TypeError, ValueError):
         return False
 
 
+@contextlib.contextmanager
 def job_fence():
-    lease = _job_lease.get()
-    if lease is None and (identity := os.environ.get("CAF_JOB_LEASE")):
-        lease = Lease.from_identity(identity)
-    return lease.fence() if lease else contextlib.nullcontext()
+    leases = []
+    seen = set()
+    primary = _job_lease.get()
+    if primary is None and (identity := os.environ.get("CAF_JOB_LEASE")):
+        primary = Lease.from_identity(identity)
+    aux = _aux_job_lease.get()
+    if aux is None and (aux_identity := os.environ.get("CAF_SLOW_LEASE")):
+        aux = Lease.from_identity(aux_identity)
+    for item in (primary, aux):
+        if item is not None:
+            key = (str(item.path.resolve()), item.inode, item.attempt_id)
+            if key not in seen:
+                seen.add(key)
+                leases.append(item)
+    guard_paths = {str((item.path.parent / ".lease_guards" / "dir.guard").resolve()): item.path for item in leases}
+    cancel_p = current_cancel_file()
+    if cancel_p is not None:
+        gkey = str((cancel_p.parent / ".lease_guards" / "dir.guard").resolve())
+        guard_paths.setdefault(gkey, cancel_p)
+    with contextlib.ExitStack() as stack:
+        for gkey in sorted(guard_paths):
+            stack.enter_context(_lease_guard(guard_paths[gkey]))
+        for item in leases:
+            item.check()
+        yield
 
 
 def _run_attempt(cmd, env, log, stop, lease):
     lease.check()
+    aux = _aux_job_lease.get()
+    if aux is not None:
+        aux.check()
+        env = dict(env, CAF_SLOW_LEASE=aux.identity())
     args = list(cmd.args)
     flag = next((f for f in ("--out_json", "--out_h5", "--out_pt", "--output_dir") if f in args), None)
     if not flag or cmd.module == "caf_vla.train_stage1_slow":
         run_streaming(cmd, env, log, stop)
         lease.check()
+        if aux is not None:
+            aux.check()
         return
     pos = args.index(flag) + 1
     target = Path(args[pos])
@@ -2003,7 +2136,7 @@ class Queue:
             if not done.is_file():
                 return False
             digest = _digest_for(key)
-            if not verify_job_outputs(done, self.contract_sha, digest):
+            if not verify_job_outputs(done, self.contract_sha, digest, raise_on_io=True):
                 return False
             try:
                 return not refresh or read_json(done).get("run_uuid") == generation
@@ -2013,32 +2146,65 @@ class Queue:
         def worker(slot):
             ids = self.ids[slot : slot + width]
             pending = jobs.copy()
+            io_errs = 0
+            claim_errs = {}
             while pending and not self.stop.is_set():
                 waiting = []
                 for key, action in pending:
                     done = folder / (key + ".done")
                     if self.stop.is_set():
                         break
-                    if completed(done, key):
+                    try:
+                        is_done_pre = completed(done, key)
+                        io_errs = 0
+                    except OSError:
+                        io_errs += 1
+                        if io_errs >= 20:
+                            raise
+                        waiting.append((key, action))
+                        continue
+                    if is_done_pre:
                         continue
                     lock = folder / (key + ".lock")
-                    with claim(lock, on_lost=self.stop.set) as acquired:
+                    with _try_claim_soft(lock, on_lost=self.stop.set) as (acquired, claim_err):
+                        if claim_err is not None:
+                            claim_errs[key] = claim_errs.get(key, 0) + 1
+                            if claim_errs[key] >= 20:
+                                raise claim_err
+                            waiting.append((key, action))
+                            continue
                         if not acquired:
                             waiting.append((key, action))
                             continue
-                        if completed(done, key):
+                        claim_errs.pop(key, None)
+                        try:
+                            is_done_in = completed(done, key)
+                            io_errs = 0
+                        except OSError:
+                            io_errs += 1
+                            if io_errs >= 20:
+                                raise
+                            waiting.append((key, action))
+                            continue
+                        if is_done_in:
                             continue
                         with acquired.fence():
                             done.unlink(missing_ok=True)
                         inputs_sha = _digest_for(key)
                         env = slot_env(ids, slot, self.env)
                         env["CAF_JOB_LEASE"] = acquired.identity()
+                        cancel_path = self.control / f"cancel_{generation}.json"
+                        env["CAF_CANCEL_FILE"] = str(cancel_path)
                         log = self.root / "logs" / name / (key + ".log")
                         try:
                             scope = _job_lease.set(acquired)
+                            c_scope = _job_cancel_file.set(cancel_path)
+                            s_scope = _job_stop_event.set(self.stop)
                             try:
                                 result = action(lambda cmd: _run_attempt(cmd, env, log, self.stop, acquired))
                             finally:
+                                _job_stop_event.reset(s_scope)
+                                _job_cancel_file.reset(c_scope)
                                 _job_lease.reset(scope)
                             if self.stop.is_set():
                                 raise InterruptedError(name)
@@ -2114,6 +2280,7 @@ class Queue:
         done_ids = set()
         running_ids = set()
         claim_backoff = {}
+        claim_io_errs = {}
         errors = []
         threads = []
         state_epoch = 0
@@ -2123,7 +2290,7 @@ class Queue:
 
         def _ext_dep_done(st, k):
             done = self.control / st / f"{k}.done"
-            return done.is_file() and verify_job_outputs(done, self.contract_sha)
+            return done.is_file() and verify_job_outputs(done, self.contract_sha, raise_on_io=True)
 
         def _deps_ready(it):
             with cond:
@@ -2141,13 +2308,13 @@ class Queue:
             if not done.is_file():
                 return False
             digest = _digest_for(it)
-            if not verify_job_outputs(done, self.contract_sha, digest):
+            if not verify_job_outputs(done, self.contract_sha, digest, raise_on_io=True):
                 return False
             if not it.refresh:
                 return True
             try:
                 return read_json(done).get("run_uuid") == generation
-            except (FileNotFoundError, OSError, ValueError):
+            except (FileNotFoundError, ValueError):
                 return False
 
         def _lock_is_live(it):
@@ -2199,14 +2366,36 @@ class Queue:
                         cond.notify_all()
 
             try:
-                with claim(lock, on_lost=self.stop.set) as acquired:
+                with _try_claim_soft(lock, on_lost=self.stop.set) as (acquired, claim_err):
+                    if claim_err is not None:
+                        with cond:
+                            c_cnt = claim_io_errs.get(ident, 0) + 1
+                            claim_io_errs[ident] = c_cnt
+                            if c_cnt < 20:
+                                claim_backoff[ident] = time.monotonic() + min(15.0, 2.0 * c_cnt)
+                                return
+                        raise claim_err
                     if not acquired:
                         with cond:
                             claim_backoff[ident] = time.monotonic() + 2.0
                         return
+                    with cond:
+                        claim_io_errs.pop(ident, None)
                     if self.stop.is_set():
                         return
-                    if _check_completed(it):
+                    chk_ok = None
+                    for _ci in range(5):
+                        try:
+                            chk_ok = _check_completed(it)
+                            break
+                        except OSError:
+                            if _ci < 4:
+                                self.stop.wait(0.5)
+                            else:
+                                with cond:
+                                    claim_backoff[ident] = time.monotonic() + 2.0
+                                return
+                    if chk_ok:
                         with cond:
                             done_ids.add(ident)
                         return
@@ -2215,11 +2404,17 @@ class Queue:
                     inputs_sha = _digest_for(it)
                     env = slot_env(gpu_ids, slot_id, self.env)
                     env["CAF_JOB_LEASE"] = acquired.identity()
+                    cancel_path = self.control / f"cancel_{generation}.json"
+                    env["CAF_CANCEL_FILE"] = str(cancel_path)
                     log = self.root / "logs" / it.stage / f"{it.key}.log"
                     scope = _job_lease.set(acquired)
+                    c_scope = _job_cancel_file.set(cancel_path)
+                    s_scope = _job_stop_event.set(self.stop)
                     try:
                         result = it.action(lambda cmd: _run_attempt(cmd, env, log, self.stop, acquired))
                     finally:
+                        _job_stop_event.reset(s_scope)
+                        _job_cancel_file.reset(c_scope)
                         _job_lease.reset(scope)
                     if self.stop.is_set():
                         raise InterruptedError(it.stage)
@@ -2258,6 +2453,7 @@ class Queue:
                 _release_alloc()
 
         pending = list(items)
+        poll_io_errs = 0
         try:
             while pending and not self.stop.is_set():
                 threads = [t for t in threads if t.is_alive()]
@@ -2266,6 +2462,7 @@ class Queue:
                         break
                     ep_start = state_epoch
                 next_pending = []
+                iter_io_err = False
                 for it in pending:
                     ident = (it.stage, it.key)
                     with cond:
@@ -2273,11 +2470,23 @@ class Queue:
                         is_running = ident in running_ids
                     if is_done:
                         continue
-                    if (not is_running) and _deps_ready(it) and _check_completed(it):
-                        with cond:
-                            done_ids.add(ident)
-                        continue
+                    if not is_running:
+                        try:
+                            if _deps_ready(it) and _check_completed(it):
+                                with cond:
+                                    done_ids.add(ident)
+                                continue
+                        except OSError:
+                            iter_io_err = True
+                            next_pending.append(it)
+                            continue
                     next_pending.append(it)
+                if iter_io_err:
+                    poll_io_errs += 1
+                    if poll_io_errs >= 20:
+                        raise OSError("Persistent NAS I/O error verifying mixed queue job outputs")
+                else:
+                    poll_io_errs = 0
                 pending = next_pending
                 if not pending or self.stop.is_set():
                     break
@@ -2295,7 +2504,13 @@ class Queue:
                         n_free = len(free_slots)
                     if n_free == 0:
                         break
-                    if not _deps_ready(it):
+                    try:
+                        if not _deps_ready(it):
+                            continue
+                    except OSError:
+                        poll_io_errs += 1
+                        if poll_io_errs >= 20:
+                            raise
                         continue
                     if _lock_is_live(it):
                         continue

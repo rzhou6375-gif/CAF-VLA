@@ -355,6 +355,13 @@ class MimicGenStage1Dataset(Dataset):
         self.b1 = NominalMapB1.from_dict(stats["b1"])
         self.h5_path = str(self.pack_dir / f"{split}_256.hdf5")
         self._h5: Optional[h5py.File] = None
+        self._h5_pid: Optional[int] = None
+        self._lowdim_cache: Optional[Dict[str, Dict[str, np.ndarray]]] = None
+        self._lowdim_cache_key: Optional[tuple] = None
+        self._lowdim_cache_pid: Optional[int] = None
+        self._enable_lowdim_cache: bool = (
+            os.environ.get("CAF_SLOW_LOWDIM_CACHE", "0").strip().lower() in ("1", "true", "yes", "on")
+        )
         self.ep_keys: List[str] = list(self.manifest[f"{split}_episode_keys"])
         self.ep_tasks: List[str] = list(self.manifest[f"{split}_episode_tasks"])
         self.ep_lengths: List[int] = list(self.manifest[f"{split}_episode_lengths"])
@@ -398,13 +405,63 @@ class MimicGenStage1Dataset(Dataset):
 
     def __getstate__(self) -> dict:
         state = self.__dict__.copy()
-        state["_h5"] = state["_rgb"] = state["_rgb_offsets"] = None
+        state["_h5"] = state["_h5_pid"] = state["_rgb"] = state["_rgb_offsets"] = None
+        state["_lowdim_cache"] = state["_lowdim_cache_key"] = state["_lowdim_cache_pid"] = None
         return state
 
     def _ensure_open(self) -> h5py.File:
-        if self._h5 is None:
+        cur_pid = os.getpid()
+        if self._h5 is None or self._h5_pid != cur_pid:
             self._h5 = h5py.File(self.h5_path, "r")
+            self._h5_pid = cur_pid
+            self._lowdim_cache = None
+            self._lowdim_cache_key = None
+            self._lowdim_cache_pid = None
         return self._h5
+
+    def _ensure_lowdim_cache(self, h5: h5py.File) -> Dict[str, Dict[str, np.ndarray]]:
+        cur_pid = os.getpid()
+        try:
+            vfd = h5.id.get_vfd_handle()
+            st = os.fstat(int(vfd)) if isinstance(vfd, int) and vfd >= 0 else os.stat(self.h5_path)
+        except (OSError, TypeError, ValueError, AttributeError):
+            st = os.stat(self.h5_path)
+        cache_key = (
+            id(h5),
+            self.h5_path,
+            self.target_type,
+            int(self.action_dim),
+            str(self.manifest["manifest_sha256"]),
+            self.split,
+            int(st.st_dev),
+            int(st.st_ino),
+            int(st.st_size),
+            int(st.st_mtime_ns),
+        )
+        if (
+            self._lowdim_cache is not None
+            and self._lowdim_cache_pid == cur_pid
+            and self._lowdim_cache_key == cache_key
+        ):
+            return self._lowdim_cache
+        fields = ("state_11d", f"actions_{self.target_type}_7d") + (
+            ("base_action",) if self.action_dim == 12 else ()
+        )
+        eps_grp = h5["episodes"]
+        used_keys = {self.ep_keys[ep_i] for ep_i, _ in self.index_map}
+        built: Dict[str, Dict[str, np.ndarray]] = {}
+        for ep_key in sorted(used_keys):
+            g_ep = eps_grp[ep_key]
+            ep_arrays: Dict[str, np.ndarray] = {}
+            for field in fields:
+                arr = np.array(g_ep[field][:], copy=True)
+                arr.setflags(write=False)
+                ep_arrays[field] = arr
+            built[ep_key] = ep_arrays
+        self._lowdim_cache = built
+        self._lowdim_cache_key = cache_key
+        self._lowdim_cache_pid = cur_pid
+        return built
 
     def build_task_balanced_sample_weights(
         self, sampling_alpha: Optional[float] = None
@@ -424,7 +481,7 @@ class MimicGenStage1Dataset(Dataset):
         ep_key = self.ep_keys[ep_i]
         task = self.ep_tasks[ep_i]
         robot_name = self.robot_by_task.get(task, "Panda")
-        grp = h5["episodes"][ep_key]
+        grp = self._ensure_lowdim_cache(h5)[ep_key] if self._enable_lowdim_cache else h5["episodes"][ep_key]
         if self._rgb is None:
             self._rgb, self._rgb_offsets = load_rgb_frames(self.pack_dir, self.manifest)
         offset_index = ep_i + (len(self.manifest["fit_episode_keys"]) if self.split == "holdout" else 0)

@@ -4,6 +4,7 @@ import argparse
 import collections
 import contextlib
 import dataclasses
+import errno
 import hashlib
 import json
 import math
@@ -28,11 +29,14 @@ from scripts.cluster import (
     HuggingFaceResultsSync,
     MixedJob,
     Queue,
+    _aux_job_lease,
     _lease_guard,
     _owns_inode,
     _resolve_results_repo,
     check_cli,
     claim,
+    current_cancel_file,
+    current_stop_event,
     detect_cluster,
     job_fence,
     prune_slow,
@@ -1305,52 +1309,120 @@ def restore_slow(path, root, tag=None, remote_prefix="", results_repo=""):
 
 
 def train_slow(r, kind, seed, sync, run):
-    folder = r.slow_dir(kind, seed)
-    path = r.ckpt(kind, seed)
-    if not path.exists() and path.with_suffix(".archived.json").is_file():
-        if not getattr(sync, "enabled", False):
-            raise FileNotFoundError(
-                f"Slow checkpoint {path} was archived and removed locally, and remote restore is disabled in local/offline mode."
-            )
-        restore_slow(path, r.root, tag=sync.tag, remote_prefix=sync.remote_prefix, results_repo=sync.repo_id)
-    if not (folder / "TRAINING_COMPLETE.json").exists():
-        if r.smoke:
-            start, resume = smoke_slow_commands(r, kind)
-            if not (folder / "resume_state").is_dir():
-                run(start)
-            if not (folder / "resume_state").is_dir():
-                raise RuntimeError("Smoke run failed to publish a resume slot")
-            run(resume)
-        else:
-            _soft_require_space(
-                r.root,
-                132,
-                primary=True,
-                hard_floor_gib=20,
-                warn_only=bool(getattr(sync, "warn_only_space", False)),
-            )
-            run(r.slow(kind, seed))
-    if not (folder / "TRAINING_COMPLETE.json").is_file() or not r.ckpt(kind, seed).is_file():
-        raise RuntimeError(f"Missing final slow export in {folder}")
-    from caf_vla.train_stage1_slow import discard_resume, retire_interrupted_saves
+    slow_lock = r.root / "cluster_queue" / "slow_locks" / f"{r.task}_{kind}_{seed}.lock"
+    stop_ev = current_stop_event()
+    with claim(slow_lock, on_lost=(stop_ev.set if stop_ev is not None else None)) as slow_lease:
+        if not slow_lease:
+            raise RuntimeError(f"Conflicting concurrent slow training lock held for {r.task}/{kind}_{seed}")
+        aux_scope = _aux_job_lease.set(slow_lease)
+        try:
+            folder = r.slow_dir(kind, seed)
+            path = r.ckpt(kind, seed)
+            rm_chk = folder / "resume_state" / "resume_meta.json"
+            try:
+                has_rm_chk = rm_chk.is_file()
+            except OSError as exc:
+                raise RuntimeError(f"Cannot inspect resume_meta.json inside slow lock for {r.task}/{kind}_{seed}: {exc}") from exc
+            if has_rm_chk and (not r.smoke):
+                rm_doc = read_json(rm_chk)
+                ws_saved = rm_doc.get("world_size") if isinstance(rm_doc, dict) else None
+                if isinstance(ws_saved, int) and (not isinstance(ws_saved, bool)) and ws_saved != int(r.width):
+                    raise ValueError(
+                        f"Active resume_state in {folder} requires world_size={ws_saved}, refusing slow training with width={r.width}"
+                    )
+            if (folder / "TRAINING_COMPLETE.json").is_file():
+                try:
+                    existing_rcpt = read_json(folder / "TRAINING_COMPLETE.json")
+                except OSError as exc:
+                    raise RuntimeError(f"Cannot read existing TRAINING_COMPLETE.json inside slow lock for {r.task}/{kind}_{seed}: {exc}") from exc
+                if not r.smoke:
+                    if not isinstance(existing_rcpt, dict):
+                        raise ValueError(f"Invalid existing TRAINING_COMPLETE.json in {folder}")
+                    pack_man = r.pack / "manifest.json"
+                    if not pack_man.is_file():
+                        raise FileNotFoundError(
+                            f"Missing pack manifest {pack_man} while validating existing slow completion in {folder}"
+                        )
+                    cur_man = read_json(pack_man)
+                    cur_msha = cur_man.get("manifest_sha256") if isinstance(cur_man, dict) else None
+                    if (not isinstance(cur_msha, str)) or (not cur_msha):
+                        raise ValueError(f"Pack manifest missing manifest_sha256 at {pack_man}")
+                    if existing_rcpt.get("manifest_sha256") != cur_msha:
+                        raise ValueError(
+                            f"Existing slow TRAINING_COMPLETE.json manifest_sha256 mismatch in {folder}: "
+                            f"{existing_rcpt.get('manifest_sha256')!r} != {cur_msha!r}"
+                        )
+                    stats_p = r.pack / "fit_stats_singletask.json"
+                    if not stats_p.is_file():
+                        raise FileNotFoundError(
+                            f"Missing pack stats {stats_p} while validating existing slow completion in {folder}"
+                        )
+                    from caf_vla.data_pack import resolve_stats_bundle
 
-    receipt = read_json(folder / "TRAINING_COMPLETE.json")
-    if (
-        receipt["successful_steps"] != r.steps
-        or receipt["max_steps"] != r.steps
-        or receipt["seed"] != seed
-        or receipt["target_type"] != ("motion" if kind == "motion" else "cmd")
-        or receipt["allow_tf32"] is not False
-        or receipt.get("use_csdw_weights") is not (kind == "csdw")
-        or receipt.get("smoke_run") is not r.smoke
-        or receipt.get("final_ckpt_sha256") != sha256_file(path)
-        or not r.ckpt(kind, seed).stat().st_size
-    ):
-        raise ValueError("Unexpected slow completion metadata")
-    with job_fence():
-        discard_resume(folder)
-        retire_interrupted_saves(folder)
-    return [folder / "TRAINING_COMPLETE.json", path]
+                    cur_stats = read_json(stats_p)
+                    sb = resolve_stats_bundle(cur_stats, expected_manifest_sha256=cur_msha)
+                    cur_nsha = str(sb["normalizer_sha256"])
+                    if existing_rcpt.get("normalizer_sha256") != cur_nsha:
+                        raise ValueError(
+                            f"Existing slow TRAINING_COMPLETE.json normalizer_sha256 mismatch in {folder}: "
+                            f"{existing_rcpt.get('normalizer_sha256')!r} != {cur_nsha!r}"
+                        )
+            if not path.exists() and path.with_suffix(".archived.json").is_file():
+                if not getattr(sync, "enabled", False):
+                    raise FileNotFoundError(
+                        f"Slow checkpoint {path} was archived and removed locally, and remote restore is disabled in local/offline mode."
+                    )
+                restore_slow(path, r.root, tag=sync.tag, remote_prefix=sync.remote_prefix, results_repo=sync.repo_id)
+            if not (folder / "TRAINING_COMPLETE.json").exists():
+                if r.smoke:
+                    start, resume = smoke_slow_commands(r, kind)
+                    if not (folder / "resume_state").is_dir():
+                        run(start)
+                    if not (folder / "resume_state").is_dir():
+                        raise RuntimeError("Smoke run failed to publish a resume slot")
+                    run(resume)
+                else:
+                    _soft_require_space(
+                        r.root,
+                        132,
+                        primary=True,
+                        hard_floor_gib=20,
+                        warn_only=bool(getattr(sync, "warn_only_space", False)),
+                    )
+                    run(r.slow(kind, seed))
+            if not (folder / "TRAINING_COMPLETE.json").is_file() or not r.ckpt(kind, seed).is_file():
+                raise RuntimeError(f"Missing final slow export in {folder}")
+            from caf_vla.train_stage1_slow import discard_resume, retire_interrupted_saves
+
+            receipt = read_json(folder / "TRAINING_COMPLETE.json")
+            if (
+                receipt["successful_steps"] != r.steps
+                or receipt["max_steps"] != r.steps
+                or receipt["seed"] != seed
+                or receipt["target_type"] != ("motion" if kind == "motion" else "cmd")
+                or receipt["allow_tf32"] is not False
+                or receipt.get("use_csdw_weights") is not (kind == "csdw")
+                or receipt.get("smoke_run") is not r.smoke
+                or receipt.get("final_ckpt_sha256") != sha256_file(path)
+                or not r.ckpt(kind, seed).stat().st_size
+            ):
+                raise ValueError("Unexpected slow completion metadata")
+            with job_fence():
+                can_cleanup = True
+                if stop_ev is not None and stop_ev.is_set():
+                    can_cleanup = False
+                cancel_p = current_cancel_file()
+                if can_cleanup and cancel_p is not None:
+                    try:
+                        can_cleanup = not cancel_p.exists()
+                    except OSError:
+                        can_cleanup = False
+                if can_cleanup:
+                    discard_resume(folder)
+                    retire_interrupted_saves(folder)
+            return [folder / "TRAINING_COMPLETE.json", path]
+        finally:
+            _aux_job_lease.reset(aux_scope)
 
 
 def pilot_train(r, sync, run):
@@ -2344,18 +2416,21 @@ def prune_finished(args, recipes, queue, sync, task=None, data=None):
                     stack.enter_context(upload.fence())
                     for done in consumer_markers(r, queue, args.track_c, kind, seed, include_offline_calib=inc_off):
                         stack.enter_context(_lease_guard(done))
-                    yield consumers_finished(
-                        r,
-                        queue,
-                        args.track_c,
-                        kind,
-                        seed,
-                        args.rc_include_csdw,
-                        data=data,
-                        recipes=recipes,
-                        include_offline_calib=inc_off,
-                        portfolio=portfolio,
-                        eval_non_primary_pool=eval_pool,
+                    yield (
+                        _check_cancel_state(queue.control, queue.run_uuid, stop_ev=queue.stop) == "clear"
+                        and consumers_finished(
+                            r,
+                            queue,
+                            args.track_c,
+                            kind,
+                            seed,
+                            args.rc_include_csdw,
+                            data=data,
+                            recipes=recipes,
+                            include_offline_calib=inc_off,
+                            portfolio=portfolio,
+                            eval_non_primary_pool=eval_pool,
+                        )
                     )
 
             try:
@@ -2416,6 +2491,13 @@ def _valid_done_marker(path, *, root=None, expected_contract=None):
     else:
         parents = path.parents
         base_root = parents[2] if (len(parents) >= 3 and parents[1].name == "cluster_queue") else path.parent
+    if (
+        expected_contract is not None
+        and len(path.parents) >= 3
+        and path.parents[1].name == "cluster_queue"
+        and path.parents[2] == base_root
+    ):
+        return verify_job_outputs(path, expected_contract)
     for rel, expected_size in outputs.items():
         if not isinstance(rel, str) or not rel:
             return False
@@ -2430,6 +2512,11 @@ def _valid_done_marker(path, *, root=None, expected_contract=None):
                 return False
             if isinstance(target, Path) and target.stat().st_size != expected_size:
                 return False
+            out_shas = doc.get("output_sha256")
+            if isinstance(out_shas, dict) and rel in out_shas:
+                exp_sha = out_shas.get(rel)
+                if (not isinstance(exp_sha, str)) or sha256_file(target) != exp_sha:
+                    return False
         except OSError:
             return False
     return True
@@ -2523,11 +2610,24 @@ def _resolve_train_only_schedule(
         r_rc = recipes[rc_t]
         pinned = {}
         for k in ("motion", "cmd", "csdw"):
-            rm_p = r_rc.slow_dir(k, 42) / "resume_state" / "resume_meta.json"
-            try:
-                has_rm = rm_p.is_file()
-            except OSError as exc:
-                raise RuntimeError(f"Cannot inspect existing resume_meta.json for {rc_t}/{k}: {exc}") from exc
+            sdir = r_rc.slow_dir(k, 42)
+            rm_p = sdir / "resume_state" / "resume_meta.json"
+            has_rm = False
+            for _lk in range(3):
+                try:
+                    has_rm = rm_p.is_file()
+                    if has_rm:
+                        break
+                    if _lk < 2:
+                        if sdir.is_dir():
+                            os.listdir(str(sdir))
+                        time.sleep(0.05)
+                except FileNotFoundError:
+                    if _lk < 2:
+                        time.sleep(0.05)
+                    continue
+                except OSError as exc:
+                    raise RuntimeError(f"Cannot inspect existing resume_meta.json for {rc_t}/{k}: {exc}") from exc
             if has_rm:
                 rm_doc = None
                 rm_exc = None
@@ -2546,14 +2646,16 @@ def _resolve_train_only_schedule(
                     raise RuntimeError(
                         f"Failed to read existing resume_meta.json for {rc_t}/{k} at {rm_p}: {rm_exc}"
                     ) from rm_exc
-                ws = rm_doc.get("world_size", 0)
-                ws = int(ws) if (isinstance(ws, int) and not isinstance(ws, bool)) else 0
-                if ws in (2, 4, 8):
-                    if ws > local_gpus or (local_gpus % ws != 0):
-                        raise ValueError(
-                            f"Active resume_state for {rc_t}/{k} requires world_size={ws}, incompatible with local_gpus={local_gpus}"
-                        )
-                    pinned[k] = ws
+                ws = rm_doc.get("world_size")
+                if not (isinstance(ws, int) and (not isinstance(ws, bool)) and ws in (2, 4, 8)):
+                    raise ValueError(
+                        f"Invalid world_size={ws!r} in existing resume_meta.json for {rc_t}/{k} at {rm_p}"
+                    )
+                if ws > local_gpus or (local_gpus % ws != 0):
+                    raise ValueError(
+                        f"Active resume_state for {rc_t}/{k} requires world_size={ws}, incompatible with local_gpus={local_gpus}"
+                    )
+                pinned[k] = int(ws)
         if launch_widths is not None:
             for k, ws in launch_widths.items():
                 if ws > local_gpus or (local_gpus % ws != 0):
@@ -2568,19 +2670,47 @@ def _resolve_train_only_schedule(
             rc_job_widths = dict(launch_widths)
             recipes[rc_t] = dataclasses.replace(r_rc, width=rc_job_widths["motion"])
             return fast_schedule, rc_job_widths
+        eff_done_contract = expected_contract_sha
+        allow_unverified_done_scan = False
+        if eff_done_contract is None:
+            c_p = root / "contract.json"
+            p_p = root / "assets_provenance.json"
+            has_cp = False
+            has_pp = False
+            try:
+                has_cp = c_p.is_file()
+                has_pp = p_p.is_file()
+            except OSError as exc:
+                raise RuntimeError(f"Cannot inspect contract/provenance files in {root}: {exc}") from exc
+            if (not has_cp) and (not has_pp):
+                allow_unverified_done_scan = True
+            elif has_cp and has_pp:
+                try:
+                    c_doc = read_json(c_p)
+                    p_doc = read_json(p_p)
+                except OSError as exc:
+                    raise RuntimeError(f"Cannot read contract/provenance files in {root}: {exc}") from exc
+                except (ValueError, TypeError):
+                    c_doc = None
+                    p_doc = None
+                if isinstance(c_doc, dict) and isinstance(p_doc, dict):
+                    base_c = hashlib.sha256(json.dumps(c_doc, sort_keys=True).encode()).hexdigest()
+                    prov_c = _contract_provenance_sha(p_doc)
+                    eff_done_contract = hashlib.sha256(f"{base_c}:{prov_c}".encode()).hexdigest()
         done_widths = {}
-        for k in ("motion", "cmd", "csdw"):
-            if k in pinned:
-                continue
-            for w_cand in (8, 4, 2):
-                if w_cand > local_gpus or (local_gpus % w_cand != 0):
+        if eff_done_contract is not None or allow_unverified_done_scan:
+            for k in ("motion", "cmd", "csdw"):
+                if k in pinned:
                     continue
-                if any(
-                    _valid_done_marker(ctrl / st / f"{rc_t}_{k}_42.done", root=root)
-                    for st in (f"slow_{w_cand}", f"slow_csdw_{w_cand}")
-                ):
-                    done_widths[k] = w_cand
-                    break
+                for w_cand in (8, 4, 2):
+                    if w_cand > local_gpus or (local_gpus % w_cand != 0):
+                        continue
+                    if any(
+                        _valid_done_marker(ctrl / st / f"{rc_t}_{k}_42.done", root=root, expected_contract=eff_done_contract)
+                        for st in (f"slow_{w_cand}", f"slow_csdw_{w_cand}")
+                    ):
+                        done_widths[k] = w_cand
+                        break
         has_slow8 = any(w == 8 for w in done_widths.values())
         has_slow4 = any(w == 4 for w in done_widths.values())
         if pinned:
@@ -3938,8 +4068,44 @@ def _current_job_id():
                 rcnt = os.environ.get("SLURM_RESTART_COUNT", "").strip()
                 if rcnt:
                     return f"{val}_r{rcnt}"
+                return val
+            for ak in ("ARNOLD_ATTEMPT_ID", "ARNOLD_RETRY_COUNT", "ARNOLD_RESTART_COUNT", "BYTED_RETRY_COUNT", "MLP_RETRY_COUNT"):
+                aval = os.environ.get(ak, "").strip()
+                if aval:
+                    return f"{val}_a{aval}"
             return val
     return ""
+
+
+def _check_cancel_state(control, run_uuid, *, stop_ev=None, retries=5, delay=0.2):
+    if stop_ev is not None and stop_ev.is_set():
+        return "cancelled"
+    if not run_uuid:
+        return "clear"
+    p = control / f"cancel_{run_uuid}.json"
+    for idx in range(max(1, int(retries))):
+        try:
+            return "cancelled" if p.exists() else "clear"
+        except OSError:
+            if idx + 1 < max(1, int(retries)):
+                time.sleep(delay)
+    return "unknown"
+
+
+def _done_file_state(done_p):
+    try:
+        if not done_p.is_file():
+            return "missing", None
+        doc = read_json(done_p)
+    except FileNotFoundError:
+        return "missing", None
+    except OSError:
+        return "io_error", None
+    except (ValueError, TypeError):
+        return "corrupt", None
+    if not isinstance(doc, dict) or not isinstance(doc.get("complete"), bool):
+        return "corrupt", None
+    return ("complete" if doc["complete"] is True else "incomplete"), doc
 
 
 def _primary_claim_is_dead(control, active):
@@ -3961,55 +4127,70 @@ def _primary_claim_is_dead(control, active):
 def _wait_for_stale_rank_lock(
     control, lock, *, primary, rank, contract_sha, launch_mode=None, max_wait=660.0, poll=5.0
 ):
-    if not lock.is_file():
-        return None
+    try:
+        if not lock.is_file():
+            return None
+    except OSError:
+        pass
     wait_start = time.monotonic()
     wait_wall_start = time.time()
     last_mtime = None
     my_job = _current_job_id()
-    while lock.is_file() and (time.monotonic() - wait_start) < max_wait:
+    while (time.monotonic() - wait_start) < max_wait:
         try:
+            if not lock.is_file():
+                break
             st = lock.stat()
         except FileNotFoundError:
             break
+        except OSError:
+            time.sleep(poll)
+            continue
         if (time.time() - st.st_mtime) > 600.0:
             break
         cur_mtime = st.st_mtime_ns
         if last_mtime is not None and cur_mtime != last_mtime:
             raise RuntimeError("This node rank is already running")
         last_mtime = cur_mtime
-        if not primary and (control / "launch.json").is_file():
+        if not primary:
             try:
-                active = read_json(control / "launch.json")
-                cur_uid = active.get("run_uuid", "")
-                active_job = str(active.get("job_id", "") or "")
-                different_job = bool(my_job) and bool(active_job) and active_job != my_job
-                same_job = bool(my_job) and bool(active_job) and active_job == my_job
-                primary_alive = not _primary_claim_is_dead(control, active)
-                if (
-                    cur_uid
-                    and active.get("contract_sha") == contract_sha
-                    and (launch_mode is None or active.get("launch_mode") == launch_mode)
-                    and not different_job
-                    and (same_job or primary_alive)
-                ):
-                    cs = control / f"cancel_{cur_uid}.json"
-                    if cs.is_file() and cs.stat().st_mtime >= (st.st_mtime - 5.0):
-                        if same_job or cs.stat().st_mtime >= (wait_wall_start - 2.0):
-                            raise InterruptedError("Primary cancelled before helper rejoin")
-                    ds = control / f"done_{cur_uid}.json"
-                    ready_p = control / "ready.json"
-                    if ds.is_file() and ds.stat().st_mtime >= (st.st_mtime - 5.0) and ready_p.is_file():
-                        if same_job or ds.stat().st_mtime >= (wait_wall_start - 2.0):
-                            ready = read_json(ready_p)
-                            if (
-                                ready.get("run_uuid") == cur_uid
-                                and ready.get("contract_sha") == contract_sha
-                                and str(rank) in (ready.get("participants") or {})
-                            ):
-                                if read_json(ds).get("complete") is True:
-                                    return "done"
-                                raise RuntimeError("Primary exited incomplete before helper rejoin")
+                if (control / "launch.json").is_file():
+                    active = read_json(control / "launch.json")
+                    if not isinstance(active, dict):
+                        active = {}
+                    cur_uid = active.get("run_uuid", "")
+                    active_job = str(active.get("job_id", "") or "")
+                    different_job = bool(my_job) and bool(active_job) and active_job != my_job
+                    same_job = bool(my_job) and bool(active_job) and active_job == my_job
+                    primary_alive = not _primary_claim_is_dead(control, active)
+                    if (
+                        cur_uid
+                        and active.get("contract_sha") == contract_sha
+                        and (launch_mode is None or active.get("launch_mode") == launch_mode)
+                        and not different_job
+                        and (same_job or primary_alive)
+                    ):
+                        cs = control / f"cancel_{cur_uid}.json"
+                        ds = control / f"done_{cur_uid}.json"
+                        ds_state, _ = _done_file_state(ds)
+                        if cs.is_file():
+                            c_mtime = cs.stat().st_mtime
+                            if c_mtime >= (st.st_mtime - 5.0) and c_mtime > wait_wall_start:
+                                raise InterruptedError("Primary cancelled before helper rejoin")
+                        ready_p = control / "ready.json"
+                        if ds_state in ("complete", "incomplete") and ready_p.is_file():
+                            d_mtime = ds.stat().st_mtime
+                            if d_mtime >= (st.st_mtime - 5.0) and d_mtime > wait_wall_start:
+                                ready = read_json(ready_p)
+                                if (
+                                    isinstance(ready, dict)
+                                    and ready.get("run_uuid") == cur_uid
+                                    and ready.get("contract_sha") == contract_sha
+                                    and str(rank) in (ready.get("participants") or {})
+                                ):
+                                    if ds_state == "complete":
+                                        return "done"
+                                    raise RuntimeError("Primary exited incomplete before helper rejoin")
             except (InterruptedError, RuntimeError):
                 raise
             except Exception:
@@ -4090,6 +4271,9 @@ def generation_barrier(
         return _safe_read_dict(launch)
     nonce = uuid.uuid4().hex
     barrier_start_wall = time.time()
+    raw_grace_s = max(1.0, float(os.environ.get("CAF_RELAUNCH_GRACE_S", "660.0")))
+    relaunch_grace_s = min(raw_grace_s, max(0.5, 0.4 * float(timeout)))
+    same_job_cancel_seen = {}
     my_job = _current_job_id()
     joined_dead_since = None
     while True:
@@ -4103,27 +4287,36 @@ def generation_barrier(
                 continue
             cancel_p = control / f"cancel_{current}.json"
             done_p = control / f"done_{current}.json"
+            done_st, _ = _done_file_state(done_p)
             if _safe_exists(cancel_p):
                 prior_primary_dead = bool(active.get("primary_inode")) and _primary_claim_is_dead(control, active)
+                try:
+                    c_mtime = cancel_p.stat().st_mtime
+                except OSError:
+                    c_mtime = barrier_start_wall
                 if bool(my_job) and bool(active_job):
-                    is_stale_prior = (current != queue.run_uuid) and (active_job != my_job)
+                    if current != queue.run_uuid and active_job != my_job:
+                        is_stale_prior = True
+                    elif (
+                        current != queue.run_uuid
+                        and c_mtime < (barrier_start_wall - 2.0)
+                    ):
+                        first_seen = same_job_cancel_seen.setdefault(current, time.monotonic())
+                        is_stale_prior = (time.monotonic() - first_seen) < relaunch_grace_s
+                    else:
+                        is_stale_prior = False
                 else:
-                    try:
-                        c_mtime = cancel_p.stat().st_mtime
-                    except OSError:
-                        c_mtime = barrier_start_wall
                     is_stale_prior = (
                         current != queue.run_uuid
                         and prior_primary_dead
-                        and (_safe_exists(done_p) or c_mtime < barrier_start_wall)
+                        and (done_st in ("complete", "incomplete") or c_mtime < barrier_start_wall)
                     )
                 if not is_stale_prior:
                     raise InterruptedError("Primary aborted before generation barrier")
                 if time.monotonic() > deadline or queue.stop.wait(1):
                     raise TimeoutError("Waiting for the current primary asset check")
                 continue
-            done_doc_cur = _safe_read_dict(done_p)
-            if done_doc_cur is not None and isinstance(done_doc_cur.get("complete"), bool):
+            if done_st in ("complete", "incomplete"):
                 if current == queue.run_uuid:
                     raise RuntimeError("Primary finished before helper exited generation barrier")
                 if time.monotonic() > deadline or queue.stop.wait(1):
@@ -4172,12 +4365,12 @@ def generation_barrier(
                 ):
                     if parts.get(str(rank)) == nonce:
                         return active
-                    done_cur_r = _safe_read_dict(done_p)
+                    done_cur_st, _ = _done_file_state(done_p)
                     if (rank_lease and rank_lease.path == control / f"helper_{rank}.claim"
                             and active.get("contract_sha") == queue.contract_sha
                             and str(rank) in parts
                             and not _safe_exists(control / f"cancel_{current}.json")
-                            and not (done_cur_r is not None and isinstance(done_cur_r.get("complete"), bool))):
+                            and done_cur_st not in ("complete", "incomplete")):
                         with contextlib.suppress(FileNotFoundError, OSError, ValueError):
                             with rank_lease.fence():
                                 if (not queue.stop.is_set() and _safe_read_dict(launch) == active
@@ -4209,13 +4402,8 @@ def watch_cancellation(queue, finished, *, is_helper=False):
         except OSError:
             pass
         if is_helper:
-            done_now = False
-            try:
-                if done_path.is_file():
-                    done_doc = read_json(done_path)
-                    done_now = isinstance(done_doc, dict) and done_doc.get("complete") is True
-            except (OSError, ValueError, TypeError):
-                done_now = False
+            done_st_w, _ = _done_file_state(done_path)
+            done_now = done_st_w == "complete"
             if not done_now:
                 primary_ok = False
                 try:
@@ -4235,7 +4423,17 @@ def watch_cancellation(queue, finished, *, is_helper=False):
             return
 
 
-def _find_packs_archive_dir(data, *, require_rc=True, require_mg=True, require_files=False):
+def _find_packs_archive_dir(
+    data,
+    *,
+    require_rc=True,
+    require_mg=True,
+    missing_mg_tasks=(),
+    rc_mode="rc24",
+    require_files=False,
+):
+    from scripts.assemble_packs import archive_dir_covers
+
     cands = []
     env_arch = os.environ.get("CAF_PACKS_ARCHIVE_DIR", "").strip()
     if env_arch:
@@ -4263,13 +4461,28 @@ def _find_packs_archive_dir(data, *, require_rc=True, require_mg=True, require_f
         if not cand.is_dir():
             continue
         for sub in (cand, cand / "v63_hw_egl_256"):
-            mg_dir = sub / "mg12"
-            rc_dir = sub / "rc24_shards"
-            has_mg = mg_dir.is_dir() and ((not require_files) or any(mg_dir.glob("*.tar.zst")))
-            has_rc = rc_dir.is_dir() and ((not require_files) or any(rc_dir.glob("*.tar.zst")))
-            if (has_mg or has_rc) and ((not require_mg) or has_mg) and ((not require_rc) or has_rc):
+            if archive_dir_covers(
+                sub,
+                missing_mg_tasks=missing_mg_tasks,
+                need_rc=require_rc,
+                rc_mode=rc_mode,
+                require_mg=require_mg,
+                require_files=require_files,
+            ):
                 return sub
-            if has_mg and partial_match is None:
+            if (
+                not require_rc
+                and require_mg
+                and partial_match is None
+                and archive_dir_covers(
+                    sub,
+                    missing_mg_tasks=missing_mg_tasks,
+                    need_rc=False,
+                    rc_mode=rc_mode,
+                    require_mg=True,
+                    require_files=require_files,
+                )
+            ):
                 partial_match = sub
     return None if (require_rc or not require_mg) else partial_match
 
@@ -4327,10 +4540,12 @@ def main(argv=None):
         (args.train_only or args.eval_deferred)
         and _all_packs_prematerialized(recipes, eval_deferred=args.eval_deferred)
     )
-    need_mg_arch = any(
-        (not r_pk.rc) and (not _all_packs_prematerialized({t_pk: r_pk}, eval_deferred=False))
+    missing_mg_tasks = [
+        t_pk
         for t_pk, r_pk in recipes.items()
-    )
+        if (not r_pk.rc) and (not _all_packs_prematerialized({t_pk: r_pk}, eval_deferred=False))
+    ]
+    need_mg_arch = bool(missing_mg_tasks)
     need_rc_arch = any(
         r_pk.rc and (not _all_packs_prematerialized({t_pk: r_pk}, eval_deferred=False))
         for t_pk, r_pk in recipes.items()
@@ -4340,6 +4555,8 @@ def main(argv=None):
             data,
             require_rc=need_rc_arch,
             require_mg=need_mg_arch,
+            missing_mg_tasks=missing_mg_tasks,
+            rc_mode=args.rc_mode,
             require_files=True,
         )
         if (args.train_only and (not args.smoke) and (not packs_prematerialized))
@@ -4491,6 +4708,20 @@ def main(argv=None):
 
         complete = False
         reporter = watcher = None
+        unknown_grace_s = max(0.0, float(os.environ.get("CAF_CANCEL_UNKNOWN_GRACE_S", "30.0")))
+
+        class _CancelStateUnknownError(OSError):
+            pass
+
+        def _check_cancel_with_grace(grace_s):
+            st_c = _check_cancel_state(control, queue.run_uuid, stop_ev=queue.stop)
+            if st_c == "unknown" and grace_s > 0.0:
+                dl_c = time.monotonic() + grace_s
+                while st_c == "unknown" and time.monotonic() < dl_c:
+                    time.sleep(min(0.5, max(0.05, dl_c - time.monotonic())))
+                    st_c = _check_cancel_state(control, queue.run_uuid, stop_ev=queue.stop, retries=2, delay=0.1)
+            return st_c
+
         try:
             prov_path = root / "assets_provenance.json"
             prov_sha = ""
@@ -4515,6 +4746,10 @@ def main(argv=None):
                     ]
                     if args.mg_only or (not need_rc_arch):
                         asm_args.append("--mg-only")
+                    elif not need_mg_arch:
+                        asm_args.append("--rc-only")
+                    if missing_mg_tasks:
+                        asm_args.extend(["--mg-tasks", ",".join(missing_mg_tasks)])
                     asm_cmd = command("train", "scripts.assemble_packs", *asm_args)
                     check_cli(asm_cmd)
                     queue.run(
@@ -4786,27 +5021,29 @@ def main(argv=None):
             watcher.start()
 
             def _is_cancelled_safe():
-                for _ci in range(5):
-                    try:
-                        return bool(queue.run_uuid and (control / f"cancel_{queue.run_uuid}.json").exists())
-                    except OSError:
-                        if _ci < 4:
-                            time.sleep(0.2)
-                return False
+                return _check_cancel_state(control, queue.run_uuid, stop_ev=queue.stop) != "clear"
 
-            if _is_cancelled_safe() or queue.stop.is_set():
+            pre_cancel_st = _check_cancel_with_grace(min(unknown_grace_s, 15.0))
+            if pre_cancel_st == "cancelled":
                 raise InterruptedError("Cluster aborted before starting work")
+            if pre_cancel_st == "unknown":
+                raise _CancelStateUnknownError(errno.EIO, "Unable to verify cluster cancel state before starting work")
             if not args.train_only:
                 with ThreadPoolExecutor(len(queue.ids)) as pool:
                     list(pool.map(probe, queue.ids))
             run_experiment(args, recipes, queue, sync, data, recipes_ready=recipes_ready, verified_launch=verified_launch)
-            complete = (not queue.stop.is_set()) and (not _is_cancelled_safe())
-            if not complete:
+            post_cancel_st = _check_cancel_with_grace(unknown_grace_s)
+            if post_cancel_st == "unknown":
+                raise _CancelStateUnknownError(errno.EIO, "Unable to verify cluster cancel state after work")
+            if post_cancel_st == "cancelled" or queue.stop.is_set():
                 queue.cancel()
+                raise InterruptedError("Cluster cancelled during execution")
+            complete = True
         except BaseException as exc:
             if isinstance(exc, PermissionError):
                 sync.fatal = exc
-            queue.cancel()
+            if not isinstance(exc, _CancelStateUnknownError):
+                queue.cancel()
             raise
         finally:
             finished.set()
@@ -4818,17 +5055,7 @@ def main(argv=None):
                 delivery_ok = False
 
                 def cancel_fn():
-                    if queue.stop.is_set():
-                        return True
-                    if not queue.run_uuid:
-                        return False
-                    for _ci in range(5):
-                        try:
-                            return (control / f"cancel_{queue.run_uuid}.json").exists()
-                        except OSError:
-                            if _ci < 4:
-                                time.sleep(0.2)
-                    return False
+                    return _check_cancel_with_grace(unknown_grace_s) != "clear"
 
                 final_ok = bool(complete and not in_exception and not cancel_fn() and sync.fatal is None)
 
@@ -5031,14 +5258,51 @@ def main(argv=None):
                     delivery_ok = True
                 finally:
                     if queue.run_uuid:
-                        final_done_ok = bool(committed_complete and delivery_ok and sync.fatal is None)
                         try:
-                            write_json(
-                                control / f"done_{queue.run_uuid}.json",
-                                {"complete": final_done_ok, "finished": time.time()},
-                                lease=acquired,
-                            )
+                            while True:
+                                need_receipt_retract = False
+                                with acquired.fence():
+                                    final_done_ok = bool(
+                                        committed_complete
+                                        and delivery_ok
+                                        and sync.fatal is None
+                                        and (not queue.stop.is_set())
+                                        and (not cancel_fn())
+                                    )
+                                    if committed_complete and (not final_done_ok):
+                                        receipt_p = root / "DELIVERY_RECEIPT.json"
+                                        if receipt_p.is_file():
+                                            rep_cur = read_json(receipt_p)
+                                            if isinstance(rep_cur, dict) and rep_cur.get("delivery_complete") is True:
+                                                rep_cur.update(
+                                                    complete=False,
+                                                    slow_training_complete=False,
+                                                    training_complete=False,
+                                                    evaluation_complete=False,
+                                                    benchmark_complete=False,
+                                                    smoke_complete=False,
+                                                    delivery_complete=False,
+                                                    summary_sha256=None,
+                                                )
+                                                write_json(receipt_p, rep_cur, lease=acquired)
+                                                need_receipt_retract = True
+                                    if not final_done_ok:
+                                        committed_complete = False
+                                    pending_receipt = bool(sync.enabled and ("DELIVERY_RECEIPT.json" in sync.pending))
+                                    if not ((need_receipt_retract and sync.enabled) or pending_receipt):
+                                        write_json(
+                                            control / f"done_{queue.run_uuid}.json",
+                                            {"complete": final_done_ok, "finished": time.time()},
+                                            lease=acquired,
+                                        )
+                                        break
+                                sync.send(root / "DELIVERY_RECEIPT.json")
+                                if "DELIVERY_RECEIPT.json" in sync.pending:
+                                    raise RuntimeError(
+                                        "Cancelled before final done; failed to deliver retracted DELIVERY_RECEIPT.json"
+                                    )
                         except Exception as exc:
+                            committed_complete = False
                             done_err = exc
                     if sync.fatal:
                         raise sync.fatal
@@ -5060,14 +5324,10 @@ def main(argv=None):
                             break
                     except OSError:
                         pass
-                    try:
-                        if done_sig.is_file():
-                            cand_done = read_json(done_sig)
-                            if isinstance(cand_done, dict) and isinstance(cand_done.get("complete"), bool):
-                                done_doc_final = cand_done
-                                break
-                    except (OSError, ValueError, TypeError):
-                        pass
+                    ds_fin, d_doc_cand = _done_file_state(done_sig)
+                    if ds_fin in ("complete", "incomplete"):
+                        done_doc_final = d_doc_cand
+                        break
                     primary_dead = False
                     try:
                         if not primary_claim.is_file():
@@ -5092,12 +5352,11 @@ def main(argv=None):
                     else:
                         primary_missing_since = None
                     queue.stop.wait(2)
-                try:
-                    cancel_seen = cancel_sig.is_file()
-                except OSError:
-                    cancel_seen = False
-                if cancel_seen or queue.stop.is_set():
+                end_cancel_st = _check_cancel_with_grace(unknown_grace_s)
+                if end_cancel_st == "cancelled":
                     raise InterruptedError("Primary cancelled before final exit")
+                if end_cancel_st == "unknown":
+                    raise _CancelStateUnknownError(errno.EIO, "Unable to verify cancel state before helper exit")
                 if done_doc_final is None:
                     raise TimeoutError("Timed out waiting for primary finalization")
                 if done_doc_final.get("complete") is not True:

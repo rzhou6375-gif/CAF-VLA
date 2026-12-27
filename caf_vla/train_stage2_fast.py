@@ -5,6 +5,7 @@ import json
 import math
 import os
 import random
+import sys
 import time
 import uuid
 from contextlib import contextmanager
@@ -548,6 +549,35 @@ def apply_training_plan_noise(
     return (cond_out, pchunk)
 
 
+def _append_jsonl_resilient(path: Path, rec: dict, pending: list, *, max_pending: int = 200) -> None:
+    line = json.dumps(rec) + "\n"
+    if len(pending) >= max_pending:
+        del pending[: len(pending) - max_pending + 1]
+    pending.append(line)
+    payload = "".join(pending)
+    fh = None
+    try:
+        fh = open(path, "a", encoding="utf-8")
+    except OSError as exc:
+        print(f"[LOG WARN] Transient error opening {path.name} (training continues): {exc}", file=sys.stderr, flush=True)
+        return
+    try:
+        fh.write(payload)
+        fh.flush()
+        fh.close()
+        fh = None
+        pending.clear()
+    except OSError as exc:
+        pending.clear()
+        print(f"[LOG WARN] Transient error writing {path.name} (training continues): {exc}", file=sys.stderr, flush=True)
+    finally:
+        if fh is not None:
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+
 def train_fast_compensator(
     pack_dir: str,
     anchor_cache_h5: str,
@@ -929,6 +959,30 @@ def train_fast_compensator(
             exp_v = ds.manifest["manifest_sha256"] if req_k == "manifest_sha256" else getattr(ds, req_k)
             assert str(ref_ckpt_obj.get(req_k)) == str(exp_v), f"reference_fast mismatch on {req_k}!"
     model = FastCompensator(cfg).to(device=device, dtype=torch.float32)
+    _use_diag_cache = os.environ.get("CAF_FAST_DIAG_CACHE", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    _diag_has_blocks = hasattr(model, "blocks") and len(model.blocks) > 0
+    _diag_paired_params = (
+        tuple(p for b in model.blocks for n_p, p in b.named_parameters() if "paired_gain" in n_p)
+        if (_use_diag_cache and _diag_has_blocks)
+        else ()
+    )
+    _diag_plan_params = (
+        tuple(p for b in model.blocks for n_p, p in b.named_parameters() if "plan_gain" in n_p)
+        if (_use_diag_cache and _diag_has_blocks)
+        else ()
+    )
+    _diag_alpha_params = ()
+    if _use_diag_cache and _diag_has_blocks:
+        if hasattr(model.blocks[0], "paired_gain_logit"):
+            _diag_alpha_params = tuple(b.paired_gain_logit for b in model.blocks)
+        elif hasattr(model.blocks[0], "paired_gain_bias"):
+            _diag_alpha_params = tuple(b.paired_gain_bias for b in model.blocks)
+    _jsonl_pending = []
     n_params = sum((p.numel() for p in model.parameters()))
     print(
         f"[Stage-2] tier={tier} mode={mode} target={residual_target_mode} fb={feedback_mode} train_H={train_horizon} alpha={sampling_alpha} vis=({ds.num_vis_tokens}x{ds.vis_dim},tap={ds.visual_tap}) cond={ds.cond_in_dim} ctx_direct={ctx_direct_proj} per_robot={use_per_robot} fast(vis_rank={vis_bottleneck_rank},vis_mode={visual_readout_mode},role_mask={role_attn_mask},bound_r0={free_bound_std_tuple is not None},detach_q={detach_gate_in_mix},l_br={lambda_branch},lq={lambda_q}) params={n_params:,} steps/ep={steps_per_epoch} preload_ram={preload_ram}",
@@ -1275,7 +1329,17 @@ def train_fast_compensator(
                 losses["loss"].backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
                 _prev_alpha = None
-                if hasattr(model, "blocks") and len(model.blocks) > 0:
+                if _use_diag_cache:
+                    if _diag_has_blocks:
+                        _ga = [p.grad.detach().norm() for p in _diag_paired_params if p.grad is not None]
+                        _gb = [p.grad.detach().norm() for p in _diag_plan_params if p.grad is not None]
+                        if _ga:
+                            epoch_stats[5] += torch.stack(_ga).mean()
+                        if _gb:
+                            epoch_stats[6] += torch.stack(_gb).mean()
+                        if _diag_alpha_params:
+                            _prev_alpha = torch.stack([p.detach() for p in _diag_alpha_params])
+                elif hasattr(model, "blocks") and len(model.blocks) > 0:
                     _ga = [
                         p.grad.detach().norm()
                         for b in model.blocks
@@ -1303,7 +1367,9 @@ def train_fast_compensator(
                 )
                 optimizer.step()
                 if _prev_alpha is not None and _cur_lr_a > 0.0:
-                    if hasattr(model.blocks[0], "paired_gain_logit"):
+                    if _use_diag_cache:
+                        _new_alpha = torch.stack([p.detach() for p in _diag_alpha_params])
+                    elif hasattr(model.blocks[0], "paired_gain_logit"):
                         _new_alpha = torch.stack([b.paired_gain_logit.detach() for b in model.blocks])
                     else:
                         _new_alpha = torch.stack([b.paired_gain_bias.detach() for b in model.blocks])
@@ -1427,8 +1493,7 @@ def train_fast_compensator(
             if ep_r0_sat_n > 0:
                 rec["r0_sat_95_frac"] = round(ep_r0_sat_sum / ep_r0_sat_n, 5)
             print(f"[Stage-2] {json.dumps(rec)}", flush=True)
-            with open(out_path / "fast_train_log.jsonl", "a", encoding="utf-8") as f:
-                f.write(json.dumps(rec) + "\n")
+            _append_jsonl_resilient(out_path / "fast_train_log.jsonl", rec, _jsonl_pending)
             wb.log(rec, step=global_step)
             if ep in save_epochs and not reached_max_steps:
                 save_checkpoint(f"fast_ep{ep}_ema.pt", ep)

@@ -9,11 +9,14 @@ import tempfile
 import json
 from contextlib import contextmanager, nullcontext
 import random
+import re
 import socket
 import stat
+import struct
 import sys
 import time
 import uuid
+import zipfile
 from pathlib import Path
 from typing import List, Optional
 import numpy as np
@@ -435,6 +438,126 @@ def _slot_has_meta_or_unknown(slot, *, protect_artifacts: bool = True) -> bool:
     return False
 
 
+def _verify_zip_pt_archive(path: Path, *, check_crc: bool = True) -> None:
+    if not zipfile.is_zipfile(path):
+        raise ValueError(f"Corrupt or truncated PyTorch ZIP archive: {path.name}")
+    fsize = int(path.stat().st_size)
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            infos = zf.infolist()
+            if not infos:
+                raise ValueError(f"Empty PyTorch ZIP archive: {path.name}")
+            data_pkl = None
+            for info in infos:
+                if int(info.header_offset) < 0 or (int(info.header_offset) + int(info.compress_size)) > fsize:
+                    raise ValueError(f"Truncated ZIP member {info.filename} in {path.name}")
+                if info.filename == "data.pkl" or info.filename.endswith("/data.pkl"):
+                    data_pkl = info
+            if data_pkl is None or int(data_pkl.file_size) <= 0:
+                raise ValueError(f"PyTorch ZIP archive missing non-empty data.pkl: {path.name}")
+            with zf.open(data_pkl, "r") as fh:
+                if not fh.read(4):
+                    raise ValueError(f"Unreadable data.pkl in {path.name}")
+            if check_crc:
+                bad_member = zf.testzip()
+                if bad_member is not None:
+                    raise ValueError(f"Corrupt ZIP CRC-32 for member {bad_member} in {path.name}")
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"Bad ZIP archive {path.name}: {exc}") from exc
+
+
+def _verify_safetensors_header(path: Path) -> None:
+    fsize = int(path.stat().st_size)
+    if fsize < 16:
+        raise ValueError(f"Truncated safetensors file: {path.name}")
+    with path.open("rb") as fh:
+        hlen = struct.unpack("<Q", fh.read(8))[0]
+        if hlen <= 0 or hlen > (64 << 20) or (8 + hlen) > fsize:
+            raise ValueError(f"Invalid safetensors header length {hlen} in {path.name}")
+        hdr = json.loads(fh.read(hlen).decode("utf-8"))
+    if not isinstance(hdr, dict):
+        raise ValueError(f"Invalid safetensors header JSON in {path.name}")
+    for k, v in hdr.items():
+        if k == "__metadata__":
+            continue
+        if not isinstance(v, dict) or "data_offsets" not in v:
+            raise ValueError(f"Invalid safetensors tensor entry {k!r} in {path.name}")
+        offs = v["data_offsets"]
+        if not (isinstance(offs, list) and len(offs) == 2 and 0 <= int(offs[0]) <= int(offs[1]) and (8 + hlen + int(offs[1])) <= fsize):
+            raise ValueError(f"Truncated safetensors tensor {k!r} in {path.name}")
+
+
+def _verify_rng_pkl(path: Path, *, require_cuda: bool = False) -> None:
+    obj = torch.load(path, map_location="cpu", weights_only=False)
+    if not isinstance(obj, dict) or not all(k in obj for k in ("random_state", "numpy_random_seed", "torch_manual_seed")):
+        raise ValueError(f"Invalid RNG state payload in {path.name}")
+    try:
+        random.Random().setstate(obj["random_state"])
+    except Exception as exc:
+        raise ValueError(f"Invalid python random_state in {path.name}: {exc}") from exc
+    try:
+        np.random.RandomState().set_state(obj["numpy_random_seed"])
+    except Exception as exc:
+        raise ValueError(f"Invalid numpy_random_seed in {path.name}: {exc}") from exc
+    cpu_s = obj.get("torch_manual_seed")
+    if not (torch.is_tensor(cpu_s) and cpu_s.dtype == torch.uint8 and cpu_s.ndim == 1 and cpu_s.numel() > 0):
+        raise ValueError(f"Invalid torch_manual_seed tensor in {path.name}")
+    try:
+        torch.Generator(device="cpu").set_state(cpu_s)
+    except Exception as exc:
+        raise ValueError(f"Unusable torch_manual_seed generator state in {path.name}: {exc}") from exc
+    cuda_s = obj.get("torch_cuda_manual_seed")
+    if require_cuda or cuda_s is not None:
+        if isinstance(cuda_s, list):
+            if not cuda_s or not all(torch.is_tensor(t) and t.dtype == torch.uint8 and t.ndim == 1 and t.numel() >= 16 for t in cuda_s):
+                raise ValueError(f"Invalid or empty torch_cuda_manual_seed list in {path.name}")
+            if torch.cuda.is_available():
+                if len(cuda_s) != torch.cuda.device_count():
+                    raise ValueError(
+                        f"torch_cuda_manual_seed count {len(cuda_s)} != device_count {torch.cuda.device_count()} in {path.name}"
+                    )
+                for dev_i, t_c in enumerate(cuda_s):
+                    try:
+                        torch.Generator(device=f"cuda:{dev_i}").set_state(t_c)
+                    except Exception as exc:
+                        raise ValueError(f"Unusable CUDA RNG state for device {dev_i} in {path.name}: {exc}") from exc
+        elif torch.is_tensor(cuda_s) and cuda_s.dtype == torch.uint8 and cuda_s.ndim == 1 and cuda_s.numel() >= 16:
+            if torch.cuda.is_available():
+                try:
+                    torch.Generator(device="cuda:0").set_state(cuda_s)
+                except Exception as exc:
+                    raise ValueError(f"Unusable CUDA RNG state in {path.name}: {exc}") from exc
+        else:
+            raise ValueError(f"Missing or invalid torch_cuda_manual_seed in {path.name}")
+
+
+def _verify_scheduler_pkl(path: Path, *, expected_step: Optional[int] = None) -> None:
+    obj = torch.load(path, map_location="cpu", weights_only=False)
+    if not isinstance(obj, dict) or "last_epoch" not in obj or "base_lrs" not in obj:
+        raise ValueError(f"Invalid LR scheduler payload in {path.name}")
+    if type(obj["last_epoch"]) is not int:
+        raise ValueError(f"Non-integer LR scheduler last_epoch={obj['last_epoch']!r} in {path.name}")
+    if expected_step is not None and obj["last_epoch"] != int(expected_step):
+        raise ValueError(
+            f"LR scheduler last_epoch={obj['last_epoch']!r} != expected successful_steps={int(expected_step)} in {path.name}"
+        )
+
+
+def _rank_owns_slot_file(rel_s: str, rank_filter: int, no_deepspeed: bool) -> bool:
+    if rel_s == f"random_states_{rank_filter}.pkl":
+        return True
+    if not no_deepspeed:
+        if rel_s == f"pytorch_model/bf16_zero_pp_rank_{rank_filter}_mp_rank_00_optim_states.pt":
+            return True
+        if rank_filter == 0 and (
+            not (rel_s.startswith("random_states_") and rel_s.endswith(".pkl"))
+            and not (rel_s.startswith("pytorch_model/bf16_zero_pp_rank_") and rel_s.endswith("_mp_rank_00_optim_states.pt"))
+        ):
+            return True
+        return False
+    return rank_filter == 0
+
+
 def _validate_resume_slot_files(
     slot: Path,
     rmeta: dict,
@@ -442,6 +565,11 @@ def _validate_resume_slot_files(
     expected_world_size: Optional[int] = None,
     no_deepspeed: bool = False,
     require_in_manifest: bool = False,
+    verify_payloads: bool = False,
+    require_latest: bool = False,
+    expected_slot_name: Optional[str] = None,
+    rank_filter: Optional[int] = None,
+    preverified_shas: Optional[Dict[str, str]] = None,
 ) -> None:
     if not isinstance(rmeta, dict):
         raise ValueError("resume_meta.json must be a JSON object")
@@ -451,7 +579,24 @@ def _validate_resume_slot_files(
     if len(set(files)) != len(files):
         raise ValueError("Duplicate entries in resume_meta.json slot_files")
     slot_res = slot.resolve(strict=True)
+    fmt_ver = int(rmeta.get("slot_format_version", 1)) if isinstance(rmeta.get("slot_format_version", 1), int) and not isinstance(rmeta.get("slot_format_version", 1), bool) else 1
+    if fmt_ver >= 2 and _is_real_path(slot):
+        w_tok = rmeta.get("slot_write_token")
+        if not isinstance(w_tok, str) or not w_tok:
+            raise RuntimeError(f"Resume slot missing valid slot_write_token for {slot.name}: {w_tok!r}")
+        check_name = expected_slot_name if expected_slot_name is not None else slot.name
+        if check_name.startswith(".resume-"):
+            exact_ok = check_name == f".resume-{w_tok}"
+            staged_ok = (expected_slot_name is None) and bool(
+                re.fullmatch(rf"\.resume-{re.escape(w_tok)}_[0-9a-f]{{20}}", check_name)
+            )
+            if not (exact_ok or staged_ok):
+                raise RuntimeError(f"Resume slot write token mismatch for {check_name}: {w_tok!r}")
+        if expected_slot_name is not None and slot.name.startswith(".resume-") and slot.name != expected_slot_name:
+            if not re.fullmatch(rf"\.resume-{re.escape(w_tok)}_[0-9a-f]{{20}}", slot.name):
+                raise RuntimeError(f"Staged resume directory token mismatch for {slot.name}: {w_tok!r}")
     norm_files = []
+    live_sizes = {}
     for rel in files:
         rel_p = Path(rel)
         if rel_p.is_absolute() or ".." in rel_p.parts:
@@ -459,9 +604,47 @@ def _validate_resume_slot_files(
         fp = slot / rel_p
         if fp.is_symlink() or not fp.resolve(strict=True).is_relative_to(slot_res) or not fp.is_file():
             raise FileNotFoundError(f"Missing or unsafe resume artifact declared in slot_files: {rel}")
-        if fp.stat().st_size <= 0:
+        sz = int(fp.stat().st_size)
+        if sz <= 0:
             raise ValueError(f"Empty resume artifact declared in slot_files: {rel}")
-        norm_files.append(rel_p.as_posix())
+        rel_s = rel_p.as_posix()
+        norm_files.append(rel_s)
+        live_sizes[rel_s] = sz
+    raw_sizes = rmeta.get("slot_file_sizes")
+    if fmt_ver >= 2 or raw_sizes is not None:
+        if not isinstance(raw_sizes, dict) or set(raw_sizes.keys()) != set(norm_files):
+            raise ValueError("Resume slot_file_sizes missing or mismatched with slot_files")
+        for rel_s, exp_sz in raw_sizes.items():
+            if type(exp_sz) is not int or exp_sz <= 0 or live_sizes.get(rel_s) != exp_sz:
+                raise ValueError(f"Resume artifact size mismatch for {rel_s}: live={live_sizes.get(rel_s)} != expected={exp_sz}")
+    file_shas = rmeta.get("slot_file_sha256")
+    if fmt_ver >= 2 or file_shas is not None:
+        if not isinstance(file_shas, dict) or set(file_shas.keys()) != set(norm_files):
+            raise ValueError("Resume slot_file_sha256 missing or mismatched with slot_files")
+        for rel_s, exp_sha in file_shas.items():
+            if not isinstance(exp_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", exp_sha):
+                raise ValueError(f"Invalid slot_file_sha256 entry: {rel_s}")
+        if verify_payloads and _is_real_path(slot):
+            for rel_s, exp_sha in file_shas.items():
+                if rank_filter is not None and not _rank_owns_slot_file(rel_s, int(rank_filter), no_deepspeed):
+                    continue
+                if preverified_shas is not None and preverified_shas.get(rel_s) == exp_sha:
+                    continue
+                if _file_sha256(slot / rel_s) != exp_sha:
+                    raise ValueError(f"Resume artifact SHA-256 mismatch for {rel_s}")
+    small_shas = rmeta.get("slot_small_sha256")
+    if small_shas is not None and _is_real_path(slot):
+        if not isinstance(small_shas, dict):
+            raise ValueError("Invalid slot_small_sha256 in resume_meta.json")
+        for rel_s, exp_sha in small_shas.items():
+            if rel_s not in live_sizes or not isinstance(exp_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", exp_sha):
+                raise ValueError(f"Invalid slot_small_sha256 entry: {rel_s}")
+            if rank_filter is not None and not _rank_owns_slot_file(rel_s, int(rank_filter), no_deepspeed):
+                continue
+            if preverified_shas is not None and preverified_shas.get(rel_s) == exp_sha:
+                continue
+            if _file_sha256(slot / rel_s) != exp_sha:
+                raise ValueError(f"Resume artifact SHA-256 mismatch for {rel_s}")
     if expected_world_size is not None:
         ws = int(expected_world_size)
         check_files = set(norm_files)
@@ -469,43 +652,118 @@ def _validate_resume_slot_files(
             for dp in slot_res.rglob("*"):
                 if dp.is_file() and (not dp.is_symlink()) and dp.stat().st_size > 0:
                     check_files.add(dp.relative_to(slot_res).as_posix())
-        if not any(Path(f).name.startswith("custom_checkpoint_") and f.endswith(".pkl") for f in check_files):
-            raise RuntimeError("Resume slot missing registered LR scheduler checkpoint (custom_checkpoint_*.pkl)")
-        for r_idx in range(ws):
-            rng_name = f"random_states_{r_idx}.pkl"
-            if not any(f == rng_name or f.endswith("/" + rng_name) for f in check_files):
-                raise RuntimeError(f"Resume slot missing per-rank RNG file: {rng_name}")
-        if not no_deepspeed:
-            model_dirs = {Path(f).parent.as_posix() for f in check_files if f.endswith("model_states.pt")}
-            if not model_dirs:
-                raise RuntimeError("DeepSpeed resume slot missing model_states.pt")
-            matched_dir = False
-            for mdir in model_dirs:
-                dir_opts = [
-                    Path(f).name
-                    for f in check_files
-                    if Path(f).parent.as_posix() == mdir and f.endswith("optim_states.pt")
-                ]
-                if all(any(f"_rank_{r_idx}_" in name for name in dir_opts) for r_idx in range(ws)):
-                    matched_dir = True
-                    break
-            if not matched_dir:
-                raise RuntimeError(
-                    f"DeepSpeed resume slot missing complete per-rank optim_states.pt shards (0..{ws - 1}) alongside model_states.pt"
-                )
-        else:
-            has_model = any(
-                (Path(f).name in ("model.safetensors", "pytorch_model.bin")
-                 or (
-                     f.endswith((".safetensors", ".bin", ".pt"))
-                     and "optim" not in Path(f).name.lower()
-                     and "sched" not in Path(f).name.lower()
-                 ))
-                for f in check_files
+        nested_sched = [f for f in check_files if "/" in f and Path(f).name.startswith("custom_checkpoint_") and f.endswith(".pkl")]
+        if nested_sched:
+            raise RuntimeError(f"Misplaced scheduler checkpoint outside slot root: {nested_sched[0]}")
+        root_sched = sorted(f for f in check_files if "/" not in f and f.startswith("custom_checkpoint_") and f.endswith(".pkl"))
+        if root_sched != ["custom_checkpoint_0.pkl"]:
+            raise RuntimeError(
+                f"Resume slot must contain exactly root custom_checkpoint_0.pkl, got {root_sched!r}"
             )
-            has_opt = any("optimizer" in Path(f).name.lower() or "optim" in Path(f).name.lower() for f in check_files)
-            if not (has_model and has_opt):
-                raise RuntimeError("DDP resume slot missing model or optimizer state files")
+        nested_rng = [f for f in check_files if "/" in f and Path(f).name.startswith("random_states_") and f.endswith(".pkl")]
+        if nested_rng:
+            raise RuntimeError(f"Misplaced RNG checkpoint outside slot root: {nested_rng[0]}")
+        expected_rngs = sorted(f"random_states_{r_idx}.pkl" for r_idx in range(ws))
+        root_rngs = sorted(f for f in check_files if "/" not in f and f.startswith("random_states_") and f.endswith(".pkl"))
+        if root_rngs != expected_rngs:
+            missing_rng = sorted(set(expected_rngs) - set(root_rngs))
+            if missing_rng:
+                raise RuntimeError(f"Resume slot missing per-rank RNG file: {missing_rng[0]}")
+            raise RuntimeError(f"Unexpected per-rank RNG file set in resume slot: {root_rngs!r}")
+        if not no_deepspeed:
+            latest_p = slot / "latest"
+            has_latest = ("latest" in check_files) or (_is_real_path(slot) and latest_p.is_file())
+            if has_latest:
+                tag_txt = latest_p.read_text(encoding="utf-8").strip()
+                if tag_txt != "pytorch_model":
+                    raise RuntimeError(f"DeepSpeed resume slot root latest tag mismatch: {tag_txt!r} != 'pytorch_model'")
+            elif require_latest:
+                raise RuntimeError("DeepSpeed resume slot missing root latest tag file")
+            stray_ds = [
+                f for f in check_files
+                if f.endswith(("model_states.pt", "optim_states.pt")) and Path(f).parent.as_posix() != "pytorch_model"
+            ]
+            if stray_ds:
+                raise RuntimeError(f"Misplaced DeepSpeed shard outside pytorch_model/: {stray_ds[0]}")
+            if "pytorch_model/mp_rank_00_model_states.pt" not in check_files:
+                raise RuntimeError("DeepSpeed resume slot missing pytorch_model/mp_rank_00_model_states.pt")
+            opt_files = sorted(
+                f for f in check_files
+                if Path(f).parent.as_posix() == "pytorch_model" and f.endswith("optim_states.pt")
+            )
+            expected_opts = sorted(f"pytorch_model/bf16_zero_pp_rank_{r_idx}_mp_rank_00_optim_states.pt" for r_idx in range(ws))
+            if opt_files != expected_opts:
+                missing_opt = sorted(set(expected_opts) - set(opt_files))
+                if missing_opt:
+                    raise RuntimeError(
+                        f"DeepSpeed resume slot missing BF16 optim_states.pt shard: {missing_opt[0]} (expected 0..{ws - 1})"
+                    )
+                raise RuntimeError(f"DeepSpeed resume slot has unexpected optim_states.pt set: {opt_files!r}")
+            if verify_payloads and _is_real_path(slot):
+                exp_step = rmeta.get("successful_steps") if isinstance(rmeta.get("successful_steps"), int) and not isinstance(rmeta.get("successful_steps"), bool) else None
+                req_cuda = bool(torch.cuda.is_available())
+                if rank_filter is None or int(rank_filter) == 0:
+                    _verify_scheduler_pkl(slot / "custom_checkpoint_0.pkl", expected_step=exp_step)
+                    if preverified_shas is None or "pytorch_model/mp_rank_00_model_states.pt" not in preverified_shas:
+                        _verify_zip_pt_archive(slot / "pytorch_model/mp_rank_00_model_states.pt", check_crc=True)
+                for r_idx in range(ws):
+                    if rank_filter is not None and int(rank_filter) != r_idx:
+                        continue
+                    _verify_rng_pkl(slot / f"random_states_{r_idx}.pkl", require_cuda=req_cuda)
+                    opt_rel = f"pytorch_model/bf16_zero_pp_rank_{r_idx}_mp_rank_00_optim_states.pt"
+                    if preverified_shas is None or opt_rel not in preverified_shas:
+                        _verify_zip_pt_archive(slot / opt_rel, check_crc=True)
+        else:
+            if "optimizer.bin" not in check_files:
+                raise RuntimeError("DDP resume slot missing optimizer.bin at slot root")
+            has_single_model = ("model.safetensors" in check_files) or ("pytorch_model.bin" in check_files)
+            if not has_single_model:
+                raise RuntimeError("DDP resume slot missing model state files at slot root")
+            if verify_payloads and _is_real_path(slot):
+                exp_step = rmeta.get("successful_steps") if isinstance(rmeta.get("successful_steps"), int) and not isinstance(rmeta.get("successful_steps"), bool) else None
+                req_cuda = bool(torch.cuda.is_available())
+                if rank_filter is None or int(rank_filter) == 0:
+                    _verify_scheduler_pkl(slot / "custom_checkpoint_0.pkl", expected_step=exp_step)
+                    if "model.safetensors" in check_files:
+                        _verify_safetensors_header(slot / "model.safetensors")
+                    elif "pytorch_model.bin" in check_files:
+                        if preverified_shas is None or "pytorch_model.bin" not in preverified_shas:
+                            _verify_zip_pt_archive(slot / "pytorch_model.bin", check_crc=True)
+                    if preverified_shas is None or "optimizer.bin" not in preverified_shas:
+                        _verify_zip_pt_archive(slot / "optimizer.bin", check_crc=True)
+                for r_idx in range(ws):
+                    if rank_filter is not None and int(rank_filter) != r_idx:
+                        continue
+                    _verify_rng_pkl(slot / f"random_states_{r_idx}.pkl", require_cuda=req_cuda)
+
+
+def _append_jsonl_resilient(path: Path, rec: dict, pending: List[str], *, max_pending: int = 200) -> None:
+    line = json.dumps(rec) + "\n"
+    if len(pending) >= max_pending:
+        del pending[: len(pending) - max_pending + 1]
+    pending.append(line)
+    payload = "".join(pending)
+    fh = None
+    try:
+        fh = open(path, "a", encoding="utf-8")
+    except OSError as exc:
+        print(f"[LOG WARN] Transient error opening {path.name} (training continues): {exc}", file=sys.stderr, flush=True)
+        return
+    try:
+        fh.write(payload)
+        fh.flush()
+        fh.close()
+        fh = None
+        pending.clear()
+    except OSError as exc:
+        pending.clear()
+        print(f"[LOG WARN] Transient error writing {path.name} (training continues): {exc}", file=sys.stderr, flush=True)
+    finally:
+        if fh is not None:
+            try:
+                fh.close()
+            except OSError:
+                pass
 
 
 def _max_logged_step(out_dir) -> int:
@@ -556,7 +814,15 @@ def _slot_is_provably_staging_only(slot) -> bool:
     return True
 
 
-def discover_resume_state(out_dir, *, resume_save_every_steps: Optional[int] = None, retries: int = 3):
+def discover_resume_state(
+    out_dir,
+    *,
+    resume_save_every_steps: Optional[int] = None,
+    retries: int = 3,
+    expected_world_size: Optional[int] = None,
+    no_deepspeed: Optional[bool] = None,
+    verify_payloads: bool = False,
+):
     current = _managed_resume_target(out_dir / "resume_state", retries=retries)
     if current is not None:
         if _is_real_path(current):
@@ -564,7 +830,23 @@ def discover_resume_state(out_dir, *, resume_save_every_steps: Optional[int] = N
                 rmeta = json.loads((current / "resume_meta.json").read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
                 raise RuntimeError(f"Active resume_state target {current} has unreadable resume_meta.json: {exc}") from exc
-            _validate_resume_slot_files(current, rmeta)
+            ws_eff = expected_world_size
+            if ws_eff is None and type(rmeta.get("world_size")) is int and rmeta["world_size"] > 0:
+                ws_eff = int(rmeta["world_size"])
+            no_ds_eff = (
+                bool(no_deepspeed)
+                if no_deepspeed is not None
+                else bool(rmeta.get("no_deepspeed", False) or rmeta.get("smoke_run", False))
+            )
+            fmt_ver = int(rmeta.get("slot_format_version", 1)) if type(rmeta.get("slot_format_version", 1)) is int else 1
+            _validate_resume_slot_files(
+                current,
+                rmeta,
+                expected_world_size=ws_eff,
+                no_deepspeed=no_ds_eff,
+                verify_payloads=verify_payloads,
+                require_latest=(verify_payloads and (not no_ds_eff) and fmt_ver >= 2),
+            )
         return current
     try:
         siblings = sorted(out_dir.glob(".resume-*"), key=lambda p: p.name)
@@ -631,6 +913,9 @@ def _verify_restored_training_state(
     expected_num_groups: int,
     rank: int,
     no_deepspeed: bool,
+    expected_base_lrs: Optional[List[float]] = None,
+    expected_group_names: Optional[List[str]] = None,
+    expected_group_wds: Optional[List[float]] = None,
 ) -> None:
     succ = int(rmeta["successful_steps"])
     live_lrs = [float(g["lr"]) for g in optimizer.param_groups]
@@ -639,49 +924,123 @@ def _verify_restored_training_state(
         raise RuntimeError(
             f"Restored param_group count mismatch: optimizer={len(live_lrs)}, scheduler={len(sched_lrs)}, expected={expected_num_groups}"
         )
+    if expected_group_names is not None:
+        live_names = [str(g.get("name", f"g{i}")) for i, g in enumerate(optimizer.param_groups)]
+        if live_names != list(expected_group_names):
+            raise RuntimeError(f"Restored param_group names mismatch: {live_names} != {list(expected_group_names)}")
+    if expected_group_wds is not None:
+        live_wds = [float(g.get("weight_decay", 0.0)) for g in optimizer.param_groups]
+        if not np.allclose(live_wds, [float(x) for x in expected_group_wds], rtol=1e-06, atol=1e-12):
+            raise RuntimeError(f"Restored param_group weight_decay mismatch: {live_wds} != {list(expected_group_wds)}")
     if not np.allclose(live_lrs, sched_lrs, rtol=1e-05, atol=1e-12):
         raise RuntimeError(f"Restored LR mismatch before step {succ + 1}: optimizer={live_lrs} vs scheduler={sched_lrs}")
     sched_epoch = getattr(lr_scheduler, "last_epoch", None)
     if sched_epoch is None or int(sched_epoch) != succ:
         raise RuntimeError(f"Restored lr_scheduler.last_epoch={sched_epoch!r} != successful_steps={succ}")
+    raw_base_lrs = getattr(lr_scheduler, "base_lrs", None)
+    if not isinstance(raw_base_lrs, (list, tuple)) or len(raw_base_lrs) != int(expected_num_groups):
+        raise RuntimeError(f"Restored lr_scheduler.base_lrs invalid: {raw_base_lrs!r}")
+    sched_base_lrs = [float(x) for x in raw_base_lrs]
+    if expected_base_lrs is not None:
+        exp_b = [float(x) for x in expected_base_lrs]
+        if len(exp_b) != int(expected_num_groups) or not np.allclose(sched_base_lrs, exp_b, rtol=1e-06, atol=1e-12):
+            raise RuntimeError(f"Restored lr_scheduler.base_lrs={sched_base_lrs} != expected={exp_b}")
+        ref_base_lrs = exp_b
+    else:
+        ref_base_lrs = sched_base_lrs
+    lr_lambdas = getattr(lr_scheduler, "lr_lambdas", None)
+    if isinstance(lr_lambdas, (list, tuple)) and len(lr_lambdas) == int(expected_num_groups) and all(callable(fn) for fn in lr_lambdas):
+        exp_step_lrs = [float(b) * float(fn(succ)) for b, fn in zip(ref_base_lrs, lr_lambdas)]
+        if not np.allclose(live_lrs, exp_step_lrs, rtol=1e-05, atol=1e-12) or not np.allclose(sched_lrs, exp_step_lrs, rtol=1e-05, atol=1e-12):
+            raise RuntimeError(
+                f"Restored LR diverges from schedule formula at step {succ}: live={live_lrs}, sched={sched_lrs}, expected={exp_step_lrs}"
+            )
     inner_opt = getattr(optimizer, "optimizer", optimizer)
     base_opt = getattr(inner_opt, "optimizer", inner_opt)
     opt_state = getattr(base_opt, "state", None)
     if not isinstance(opt_state, dict) or len(opt_state) == 0:
         raise RuntimeError("Restored optimizer state is empty after load_state")
     matched_succ_step = False
-    for idx_s, st_entry in enumerate(opt_state.values()):
+    for idx_s, (p_key, st_entry) in enumerate(opt_state.items()):
         if not isinstance(st_entry, dict):
-            continue
+            raise RuntimeError(f"Restored optimizer state[{idx_s}] is not a dict: {type(st_entry).__name__}")
         st_step = st_entry.get("step")
-        if st_step is not None:
-            step_val = int(round(float(st_step.item()))) if torch.is_tensor(st_step) else int(round(float(st_step)))
-            if not no_deepspeed:
-                if step_val != succ:
-                    raise RuntimeError(f"Restored optimizer state[{idx_s}].step={step_val} != successful_steps={succ}")
+        if st_step is None:
+            raise RuntimeError(f"Restored optimizer state[{idx_s}] missing step")
+        step_val = int(round(float(st_step.item()))) if torch.is_tensor(st_step) else int(round(float(st_step)))
+        if not no_deepspeed:
+            if step_val != succ:
+                raise RuntimeError(f"Restored optimizer state[{idx_s}].step={step_val} != successful_steps={succ}")
+            matched_succ_step = True
+        else:
+            if not (0 < step_val <= succ):
+                raise RuntimeError(f"Restored DDP optimizer state[{idx_s}].step={step_val} out of (0, {succ}]")
+            if step_val == succ:
                 matched_succ_step = True
-            else:
-                if not (0 < step_val <= succ):
-                    raise RuntimeError(f"Restored DDP optimizer state[{idx_s}].step={step_val} out of (0, {succ}]")
-                if step_val == succ:
-                    matched_succ_step = True
         for k_m in ("exp_avg", "exp_avg_sq"):
             t_m = st_entry.get(k_m)
             if t_m is None or (not torch.is_tensor(t_m)) or t_m.dtype != torch.float32 or (not bool(torch.isfinite(t_m).all().item())):
                 raise RuntimeError(f"Restored optimizer state[{idx_s}].{k_m} invalid (dtype={getattr(t_m, 'dtype', None)})")
+            if torch.is_tensor(p_key) and t_m.shape != p_key.shape:
+                raise RuntimeError(f"Restored optimizer state[{idx_s}].{k_m} shape {tuple(t_m.shape)} != param shape {tuple(p_key.shape)}")
     if not matched_succ_step:
         raise RuntimeError(f"No restored optimizer state entry matched successful_steps={succ}")
+    base_groups = getattr(base_opt, "param_groups", None)
+    if isinstance(base_groups, list):
+        for g_idx, grp in enumerate(base_groups):
+            g_params = [
+                p for p in grp.get("params", ())
+                if torch.is_tensor(p) and ((not no_deepspeed) or getattr(p, "requires_grad", True))
+            ]
+            if g_params and not all(p in opt_state for p in g_params):
+                raise RuntimeError(f"Restored optimizer state missing Adam entries for param_group[{g_idx}]")
     if not no_deepspeed:
         fp32_parts = getattr(inner_opt, "single_partition_of_fp32_groups", None)
-        if not isinstance(fp32_parts, (list, tuple)) or len(fp32_parts) == 0:
-            raise RuntimeError("Restored DeepSpeed ZeRO-2 missing FP32 master partitions")
+        if fp32_parts is None:
+            fp32_parts = getattr(inner_opt, "fp32_groups_flat_partition", None)
+        if not isinstance(fp32_parts, (list, tuple)) or len(fp32_parts) != int(expected_num_groups):
+            raise RuntimeError(
+                f"Restored DeepSpeed ZeRO-2 FP32 master partition count mismatch: {0 if fp32_parts is None else len(fp32_parts)} != {expected_num_groups}"
+            )
+        bf16_part_groups = getattr(inner_opt, "bf16_partitioned_groups", None)
+        bit16_flat_groups = getattr(inner_opt, "bit16_groups_flat", None)
+        if bit16_flat_groups is None:
+            bit16_flat_groups = getattr(inner_opt, "fp16_groups_flat", None)
+        real_dp_pgs = getattr(inner_opt, "real_dp_process_group", None)
+        dp_pg = getattr(inner_opt, "dp_process_group", None)
         for idx_p, part_t in enumerate(fp32_parts):
             if (not torch.is_tensor(part_t)) or part_t.dtype != torch.float32 or (not bool(torch.isfinite(part_t).all().item())):
                 raise RuntimeError(f"Restored DeepSpeed FP32 partition[{idx_p}] invalid or non-finite")
-    else:
-        for pname, pval in model.named_parameters():
-            if pval.requires_grad and (not bool(torch.isfinite(pval.detach()).all().item())):
-                raise RuntimeError(f"Restored model parameter non-finite: {pname}")
+            if part_t not in opt_state:
+                raise RuntimeError(f"Restored DeepSpeed optimizer state missing FP32 partition[{idx_p}]")
+            st_p = opt_state[part_t]
+            for k_m in ("exp_avg", "exp_avg_sq"):
+                if st_p[k_m].numel() != part_t.numel():
+                    raise RuntimeError(f"Restored DeepSpeed partition[{idx_p}].{k_m} numel mismatch")
+            lp_slice = None
+            if isinstance(bf16_part_groups, (list, tuple)) and idx_p < len(bf16_part_groups):
+                parts_i = bf16_part_groups[idx_p]
+                if isinstance(parts_i, (list, tuple)) and parts_i:
+                    pg_i = real_dp_pgs[idx_p] if (isinstance(real_dp_pgs, (list, tuple)) and idx_p < len(real_dp_pgs)) else dp_pg
+                    dp_idx = dist.get_rank(group=pg_i) if (dist.is_initialized() and pg_i is not None) else (rank if rank < len(parts_i) else 0)
+                    lp_slice = parts_i[dp_idx]
+            elif isinstance(bit16_flat_groups, (list, tuple)) and idx_p < len(bit16_flat_groups):
+                flat_i = bit16_flat_groups[idx_p]
+                if torch.is_tensor(flat_i):
+                    dp_idx = dist.get_rank(group=dp_pg) if (dist.is_initialized() and dp_pg is not None) else rank
+                    p_len = part_t.numel()
+                    if (dp_idx + 1) * p_len <= flat_i.numel():
+                        lp_slice = flat_i.narrow(0, dp_idx * p_len, p_len)
+            if lp_slice is not None and torch.is_tensor(lp_slice):
+                if lp_slice.numel() != part_t.numel():
+                    raise RuntimeError(f"Restored DeepSpeed BF16/FP32 partition[{idx_p}] size mismatch")
+                if not torch.equal(lp_slice.detach(), part_t.detach().to(lp_slice.dtype)):
+                    raise RuntimeError(
+                        f"Restored DeepSpeed model weights disagree with FP32 master partition[{idx_p}]"
+                    )
+    for pname, pval in model.named_parameters():
+        if torch.is_floating_point(pval) and pval.numel() > 0 and (not bool(torch.isfinite(pval.detach()).all().item())):
+            raise RuntimeError(f"Restored model parameter non-finite: {pname}")
     rng_path = res_p / f"random_states_{rank}.pkl"
     if not rng_path.is_file():
         raise FileNotFoundError(f"Missing per-rank RNG file during post-load verification: {rng_path}")
@@ -716,6 +1075,9 @@ def _retire_slot(slot):
     receipt = slot / "resume_meta.json"
     owned = json.loads(receipt.read_text(encoding="utf-8"))["slot_files"]
     slot_res = slot.resolve()
+    marker = slot / _RESUME_STAGING_MARKER
+    marker.write_text(slot.name, encoding="utf-8")
+    receipt.unlink(missing_ok=True)
     directories = {slot}
     for name in owned:
         path = slot / name
@@ -726,18 +1088,27 @@ def _retire_slot(slot):
     for extra in list(slot.rglob("*")):
         if extra.is_symlink():
             raise RuntimeError("Unsafe resume artifact")
-        if extra.is_file() and _is_checkpoint_artifact_name(extra.name):
+        if extra.is_file() and extra != marker and (
+            _is_checkpoint_artifact_name(extra.name) or extra.name in ("latest", "zero_to_fp32.py")
+        ):
             if not extra.resolve().is_relative_to(slot_res):
                 raise RuntimeError("Unsafe resume artifact")
             directories.update(parent for parent in extra.parents if parent.is_relative_to(slot))
             extra.unlink(missing_ok=True)
-    receipt.unlink(missing_ok=True)
-    (slot / _RESUME_STAGING_MARKER).unlink(missing_ok=True)
+    marker.unlink(missing_ok=True)
     for directory in sorted(directories, key=lambda x: len(x.parts), reverse=True):
         directory.rmdir()
 
 
-def publish_resume(staging, link, *, expected_world_size: Optional[int] = None, no_deepspeed: bool = False):
+def publish_resume(
+    staging,
+    link,
+    *,
+    expected_world_size: Optional[int] = None,
+    no_deepspeed: bool = False,
+    verify_payloads: bool = False,
+    preverified_shas: Optional[Dict[str, str]] = None,
+):
     from scripts.cluster import job_fence
 
     old = _managed_resume_target(link)
@@ -754,12 +1125,16 @@ def publish_resume(staging, link, *, expected_world_size: Optional[int] = None, 
     if exp_ws is None and type(meta_doc.get("world_size")) is int and meta_doc["world_size"] > 0:
         exp_ws = int(meta_doc["world_size"])
     eff_no_ds = bool(no_deepspeed or meta_doc.get("no_deepspeed", False) or meta_doc.get("smoke_run", False))
+    fmt_ver = int(meta_doc.get("slot_format_version", 1)) if type(meta_doc.get("slot_format_version", 1)) is int else 1
     _validate_resume_slot_files(
         staging,
         meta_doc,
         expected_world_size=exp_ws,
         no_deepspeed=eff_no_ds,
         require_in_manifest=True,
+        verify_payloads=verify_payloads,
+        require_latest=(verify_payloads and (not eff_no_ds) and fmt_ver >= 2),
+        preverified_shas=(None if verify_payloads else preverified_shas),
     )
     for directory, subdirs, files in os.walk(staging, topdown=False):
         folder = Path(directory)
@@ -837,7 +1212,7 @@ def retire_interrupted_saves(out_dir, *, protected_slot=None):
         slot.rmdir()
 
 
-def save_resume(accelerator, out_dir, meta, *, no_deepspeed: bool = False):
+def save_resume(accelerator, out_dir, meta, *, no_deepspeed: bool = False, verify_payloads: bool = False):
     from scripts.cluster import job_fence
 
     tag = [uuid.uuid4().hex if accelerator.is_main_process else None]
@@ -860,26 +1235,97 @@ def save_resume(accelerator, out_dir, meta, *, no_deepspeed: bool = False):
         accelerator.wait_for_everyone()
         accelerator.save_state(str(staging))
         accelerator.wait_for_everyone()
+        exp_ws = int(meta["world_size"]) if (type(meta.get("world_size")) is int and meta["world_size"] > 0) else None
+        eff_no_ds = bool(no_deepspeed or meta.get("no_deepspeed", False) or meta.get("smoke_run", False))
+        post_save_err = None
+        local_shas: Dict[str, str] = {}
+        if exp_ws is not None and _is_real_path(staging):
+            try:
+                my_rank = int(getattr(accelerator, "process_index", dist.get_rank() if dist.is_initialized() else 0))
+                rng_rel = f"random_states_{my_rank}.pkl"
+                rng_p = staging / rng_rel
+                if rng_p.is_symlink() or (not rng_p.is_file()) or int(rng_p.stat().st_size) <= 0:
+                    raise FileNotFoundError(f"Missing or empty per-rank RNG file after save_state: {rng_p.name}")
+                if verify_payloads:
+                    _verify_rng_pkl(rng_p, require_cuda=bool(torch.cuda.is_available()))
+                local_shas[rng_rel] = _file_sha256(rng_p)
+                if not eff_no_ds:
+                    opt_rel = f"pytorch_model/bf16_zero_pp_rank_{my_rank}_mp_rank_00_optim_states.pt"
+                    opt_p = staging / opt_rel
+                    if opt_p.is_symlink() or (not opt_p.is_file()) or int(opt_p.stat().st_size) <= 0:
+                        raise FileNotFoundError(f"Missing or empty DeepSpeed BF16 optim shard for rank {my_rank}: {opt_rel}")
+                    if verify_payloads:
+                        _verify_zip_pt_archive(opt_p, check_crc=True)
+                    local_shas[opt_rel] = _file_sha256(opt_p)
+                    if my_rank == 0:
+                        mod_rel = "pytorch_model/mp_rank_00_model_states.pt"
+                        mod_p = staging / mod_rel
+                        if mod_p.is_symlink() or (not mod_p.is_file()) or int(mod_p.stat().st_size) <= 0:
+                            raise FileNotFoundError(f"Missing or empty DeepSpeed model shard: {mod_rel}")
+                        if verify_payloads:
+                            _verify_zip_pt_archive(mod_p, check_crc=True)
+                        local_shas[mod_rel] = _file_sha256(mod_p)
+                elif my_rank == 0:
+                    for rel_ddp in ("optimizer.bin", "pytorch_model.bin", "model.safetensors"):
+                        fp_d = staging / rel_ddp
+                        if fp_d.is_file() and (not fp_d.is_symlink()):
+                            if verify_payloads:
+                                if rel_ddp.endswith(".safetensors"):
+                                    _verify_safetensors_header(fp_d)
+                                else:
+                                    _verify_zip_pt_archive(fp_d, check_crc=True)
+                            local_shas[rel_ddp] = _file_sha256(fp_d)
+            except BaseException as exc:
+                post_save_err = f"post-save rank check failed: {type(exc).__name__}: {exc}"
+        _sync_rank_error(post_save_err)
+        gathered_shas: Dict[str, str] = {}
+        if dist.is_initialized():
+            ws_dist = dist.get_world_size()
+            sha_list: List[Optional[Dict[str, str]]] = [None] * ws_dist
+            dist.all_gather_object(sha_list, local_shas)
+            if accelerator.is_main_process:
+                for item in sha_list:
+                    if isinstance(item, dict):
+                        gathered_shas.update(item)
+        else:
+            gathered_shas.update(local_shas)
         pub_err = None
         if accelerator.is_main_process:
             try:
-                meta["slot_files"] = [
-                    str(p.relative_to(staging))
-                    for p in staging.rglob("*")
-                    if p.is_file() and p.name != _RESUME_STAGING_MARKER
-                ]
+                slot_file_paths = sorted(
+                    p for p in staging.rglob("*")
+                    if p.is_file() and (not p.is_symlink()) and p.name != _RESUME_STAGING_MARKER
+                )
+                meta["slot_files"] = [p.relative_to(staging).as_posix() for p in slot_file_paths]
                 if not meta["slot_files"]:
                     raise RuntimeError("Empty resume export")
+                meta["slot_format_version"] = 2
+                meta["slot_write_token"] = str(tag[0])
+                meta["slot_file_sizes"] = {p.relative_to(staging).as_posix(): int(p.stat().st_size) for p in slot_file_paths}
+                file_shas: Dict[str, str] = {}
+                small_shas: Dict[str, str] = {}
+                for p in slot_file_paths:
+                    rel_s = p.relative_to(staging).as_posix()
+                    sha_v = gathered_shas.get(rel_s) or _file_sha256(p)
+                    file_shas[rel_s] = sha_v
+                    if rel_s in ("latest", "custom_checkpoint_0.pkl") or (
+                        "/" not in rel_s and rel_s.startswith("random_states_") and rel_s.endswith(".pkl")
+                    ):
+                        small_shas[rel_s] = sha_v
+                meta["slot_file_sha256"] = file_shas
+                if small_shas:
+                    meta["slot_small_sha256"] = small_shas
                 if no_deepspeed:
                     meta.setdefault("no_deepspeed", True)
-                exp_ws = int(meta["world_size"]) if (type(meta.get("world_size")) is int and meta["world_size"] > 0) else None
-                eff_no_ds = bool(no_deepspeed or meta.get("no_deepspeed", False) or meta.get("smoke_run", False))
                 _validate_resume_slot_files(
                     staging,
                     meta,
                     expected_world_size=exp_ws,
                     no_deepspeed=eff_no_ds,
                     require_in_manifest=True,
+                    verify_payloads=verify_payloads,
+                    require_latest=(verify_payloads and (not eff_no_ds) and exp_ws is not None),
+                    preverified_shas=file_shas,
                 )
                 tmp_meta = staging / f".resume_meta.{uuid.uuid4().hex[:8]}.tmp"
                 try:
@@ -888,7 +1334,16 @@ def save_resume(accelerator, out_dir, meta, *, no_deepspeed: bool = False):
                         os.replace(tmp_meta, staging / "resume_meta.json")
                 finally:
                     tmp_meta.unlink(missing_ok=True)
-                publish_resume(staging, out_dir / "resume_state")
+                if verify_payloads:
+                    publish_resume(
+                        staging,
+                        out_dir / "resume_state",
+                        expected_world_size=exp_ws,
+                        no_deepspeed=eff_no_ds,
+                        verify_payloads=True,
+                    )
+                else:
+                    publish_resume(staging, out_dir / "resume_state")
             except BaseException as exc:
                 pub_err = f"save_resume publish failed: {type(exc).__name__}: {exc}"
         _sync_rank_error(pub_err)
@@ -1121,7 +1576,8 @@ def main() -> None:
     if wd_dit_trunk is not None:
         cfg.trainer.optimizer.weight_decay_dit_trunk = float(wd_dit_trunk)
     dl_cfg = DataLoaderConfiguration(dispatch_batches=False)
-    pg_kwargs = InitProcessGroupKwargs(timeout=timedelta(minutes=60))
+    ddp_timeout_s = max(5, int(float(os.environ.get("CAF_DDP_TIMEOUT_S", "1800"))))
+    pg_kwargs = InitProcessGroupKwargs(timeout=timedelta(seconds=ddp_timeout_s))
     if args.no_deepspeed:
         accelerator = Accelerator(
             mixed_precision="bf16",
@@ -1163,7 +1619,11 @@ def main() -> None:
                 if args.resume_from_state_dir is None:
                     with host_save_lock(), job_fence():
                         found_slot = discover_resume_state(
-                            out_dir, resume_save_every_steps=args.resume_save_every_steps
+                            out_dir,
+                            resume_save_every_steps=args.resume_save_every_steps,
+                            expected_world_size=world_size,
+                            no_deepspeed=bool(args.no_deepspeed),
+                            verify_payloads=True,
                         )
                         retire_interrupted_saves(out_dir, protected_slot=found_slot)
                     if found_slot is not None:
@@ -1355,6 +1815,9 @@ def main() -> None:
         weight_decay=float(cfg.trainer.optimizer.weight_decay),
         fused=torch.cuda.is_available(),
     )
+    expected_base_lrs = [float(g["lr"]) for g in optimizer.param_groups]
+    expected_group_names = [str(g.get("name", f"g{i}")) for i, g in enumerate(optimizer.param_groups)]
+    expected_group_wds = [float(g.get("weight_decay", 0.0)) for g in optimizer.param_groups]
     sched_kw = dict(cfg.trainer.scheduler_specific_kwargs)
     if "min_lr_rate" in sched_kw and "min_lr" in sched_kw:
         raise ValueError("Cannot specify both min_lr_rate and min_lr in scheduler_specific_kwargs!")
@@ -1437,7 +1900,9 @@ def main() -> None:
             use_direct_resume = bool(use_direct_flag[0])
             stage_err = None
             res_p = None
+            src_slot_name = None
             try:
+                src_slot_name = res_src.resolve(strict=True).name
                 res_p = res_src.resolve(strict=True) if use_direct_resume else stage_ckpt_for_load(args.resume_from_state_dir)
             except BaseException as exc:
                 stage_err = f"staging resume_state failed: {type(exc).__name__}: {exc}"
@@ -1452,8 +1917,16 @@ def main() -> None:
                     for key, value in resume_identity.items():
                         if key not in rmeta or type(rmeta[key]) is not type(value) or rmeta[key] != value:
                             raise RuntimeError(f"Resume identity mismatch: {key}")
+                    fmt_ver = int(rmeta.get("slot_format_version", 1)) if type(rmeta.get("slot_format_version", 1)) is int else 1
                     _validate_resume_slot_files(
-                        res_p, rmeta, expected_world_size=world_size, no_deepspeed=bool(args.no_deepspeed)
+                        res_p,
+                        rmeta,
+                        expected_world_size=world_size,
+                        no_deepspeed=bool(args.no_deepspeed),
+                        verify_payloads=True,
+                        require_latest=(not bool(args.no_deepspeed)) and fmt_ver >= 2,
+                        expected_slot_name=src_slot_name,
+                        rank_filter=(rank if dist.is_initialized() else None),
                     )
                     successful_steps = int(rmeta["successful_steps"])
                     attempted_steps = int(rmeta["attempted_steps"])
@@ -1463,12 +1936,7 @@ def main() -> None:
                 except BaseException as exc:
                     pre_err = f"pre-load validation failed: {type(exc).__name__}: {exc}"
                 _sync_rank_error(pre_err)
-                load_err = None
-                try:
-                    accelerator.load_state(str(res_p))
-                except BaseException as exc:
-                    load_err = f"accelerator.load_state failed: {type(exc).__name__}: {exc}"
-                _sync_rank_error(load_err)
+                accelerator.load_state(str(res_p))
                 post_err = None
                 try:
                     _verify_restored_training_state(
@@ -1481,6 +1949,9 @@ def main() -> None:
                         expected_num_groups=len(param_groups),
                         rank=rank,
                         no_deepspeed=bool(args.no_deepspeed),
+                        expected_base_lrs=expected_base_lrs,
+                        expected_group_names=expected_group_names,
+                        expected_group_wds=expected_group_wds,
                     )
                     post_resume_rng_snapshot = _snapshot_rng_state()
                 except BaseException as exc:
@@ -1489,10 +1960,16 @@ def main() -> None:
                 accelerator.wait_for_everyone()
             finally:
                 if (not use_direct_resume) and res_p is not None:
-                    unpin_ckpt_for_pid(res_p)
+                    try:
+                        unpin_ckpt_for_pid(res_p)
+                    except OSError as unpin_exc:
+                        print(f"[WARN] Non-fatal unpin_ckpt_for_pid error for {res_p}: {unpin_exc}", flush=True)
             accelerator.wait_for_everyone()
             if accelerator.is_main_process and not use_direct_resume:
-                prune_unpinned_cache()
+                try:
+                    prune_unpinned_cache()
+                except OSError as prune_exc:
+                    print(f"[WARN] Non-fatal prune_unpinned_cache error: {prune_exc}", flush=True)
             accelerator.wait_for_everyone()
         finally:
             if resume_lock_cm is not None:
@@ -1565,6 +2042,7 @@ def main() -> None:
             "vlact_audit": vlact_audit,
             "freeze_stats": freeze_stats,
             "csdw_weights_path": args.csdw_weights_path,
+            "slow_lowdim_cache": bool(dataset._enable_lowdim_cache),
         }
         (out_dir / "run_manifest.json").write_text(json.dumps(run_manifest, indent=2), encoding="utf-8")
     from scripts.cluster import OptionalWandbRun
@@ -1588,6 +2066,7 @@ def main() -> None:
     start_succ_steps = successful_steps
     running_loss = 0.0
     n_loss = 0
+    _jsonl_pending: List[str] = []
     data_iter = iter(loader)
     if post_resume_rng_snapshot is not None:
         _restore_rng_state(post_resume_rng_snapshot)
@@ -1694,8 +2173,7 @@ def main() -> None:
                             "sec_per_step": round(s_per_step, 3),
                         }
                         print(f"[Stage-1] {json.dumps(rec)}", flush=True)
-                        with open(out_dir / "train_log.jsonl", "a", encoding="utf-8") as f:
-                            f.write(json.dumps(rec) + "\n")
+                        _append_jsonl_resilient(out_dir / "train_log.jsonl", rec, _jsonl_pending)
                         wb.log(rec, step=successful_steps)
                     running_loss = 0.0
                     n_loss = 0
@@ -1712,6 +2190,7 @@ def main() -> None:
                             "skipped_steps": skipped_steps,
                         },
                         no_deepspeed=bool(args.no_deepspeed),
+                        verify_payloads=True,
                     )
                 if successful_steps == max_steps:
                     accelerator.wait_for_everyone()
@@ -1802,8 +2281,18 @@ def main() -> None:
             ),
             encoding="utf-8",
         )
-        durable_replace(tmp_done, out_dir / "TRAINING_COMPLETE.json")
         with job_fence():
+            _cf = os.environ.get("CAF_CANCEL_FILE", "").strip()
+            _can_commit = True
+            if _cf:
+                try:
+                    _can_commit = not Path(_cf).exists()
+                except OSError:
+                    _can_commit = False
+            if not _can_commit:
+                tmp_done.unlink(missing_ok=True)
+                raise InterruptedError("Cluster cancelled or cancel state unreadable before Stage-1 completion commit")
+            durable_replace(tmp_done, out_dir / "TRAINING_COMPLETE.json")
             discard_resume(out_dir)
     if dist.is_initialized():
         dist.barrier()

@@ -791,11 +791,12 @@ def test_round2_real_lease_no_deadlock_and_strict_publish_and_retire(tmp_path, m
 
         def save_state(self, dst):
             p = Path(dst)
+            (p / "latest").write_text("pytorch_model", encoding="utf-8")
             (p / "custom_checkpoint_0.pkl").write_bytes(b"sched")
             (p / "random_states_0.pkl").write_bytes(b"rng0")
             if self.include_rng1:
                 (p / "random_states_1.pkl").write_bytes(b"rng1")
-            sub = p / "global_step2000"
+            sub = p / "pytorch_model"
             sub.mkdir(exist_ok=True)
             (sub / "mp_rank_00_model_states.pt").write_bytes(b"model")
             (sub / "bf16_zero_pp_rank_0_mp_rank_00_optim_states.pt").write_bytes(b"opt0")
@@ -872,7 +873,7 @@ def test_round2_real_lease_no_deadlock_and_strict_publish_and_retire(tmp_path, m
     (ddp_slot / "custom_checkpoint_0.pkl").write_bytes(b"sched")
     (ddp_slot / "random_states_0.pkl").write_bytes(b"rng0")
     (ddp_slot / "optimizer.bin").write_bytes(b"opt")
-    with pytest.raises(RuntimeError, match="missing model or optimizer"):
+    with pytest.raises(RuntimeError, match="missing model state files"):
         slow_mod._validate_resume_slot_files(
             ddp_slot,
             {"slot_files": ["custom_checkpoint_0.pkl", "random_states_0.pkl", "optimizer.bin"]},
@@ -892,8 +893,1042 @@ def test_round2_real_lease_no_deadlock_and_strict_publish_and_retire(tmp_path, m
     assert pipeline._find_packs_archive_dir(rc_only, require_rc=True, require_mg=False) == rc_only / "packs_v63"
 
 
+def _write_valid_real_ds_slot(slot: Path, *, ws: int = 2, include_v2: bool = False, include_latest: bool = True):
+    import torch
+    from caf_vla import train_stage1_slow as slow_mod
+
+    slot.mkdir(parents=True, exist_ok=True)
+    files = []
+    if include_latest:
+        (slot / "latest").write_text("pytorch_model", encoding="utf-8")
+        files.append("latest")
+    torch.save({"last_epoch": 2000, "base_lrs": [1e-4]}, slot / "custom_checkpoint_0.pkl")
+    files.append("custom_checkpoint_0.pkl")
+    snap = slow_mod._snapshot_rng_state()
+    for r in range(ws):
+        fn = f"random_states_{r}.pkl"
+        torch.save(snap, slot / fn)
+        files.append(fn)
+    pm = slot / "pytorch_model"
+    pm.mkdir(exist_ok=True)
+    torch.save({"module": {"w": torch.ones(2)}}, pm / "mp_rank_00_model_states.pt")
+    files.append("pytorch_model/mp_rank_00_model_states.pt")
+    for r in range(ws):
+        rel = f"pytorch_model/bf16_zero_pp_rank_{r}_mp_rank_00_optim_states.pt"
+        torch.save({"optimizer_state_dict": {"step": 2000, "exp_avg": torch.ones(16, dtype=torch.float32)}}, slot / rel)
+        files.append(rel)
+    meta = {
+        "successful_steps": 2000,
+        "attempted_steps": 2000,
+        "skipped_steps": 0,
+        "world_size": ws,
+        "slot_files": sorted(files),
+    }
+    if include_v2:
+        meta["slot_format_version"] = 2
+        meta["slot_write_token"] = slot.name.removeprefix(".resume-")
+        meta["slot_file_sizes"] = {rel: int((slot / rel).stat().st_size) for rel in meta["slot_files"]}
+        meta["slot_file_sha256"] = {rel: slow_mod._file_sha256(slot / rel) for rel in meta["slot_files"]}
+        meta["slot_small_sha256"] = {
+            rel: meta["slot_file_sha256"][rel]
+            for rel in meta["slot_files"]
+            if rel in ("latest", "custom_checkpoint_0.pkl") or rel.startswith("random_states_")
+        }
+    (slot / "resume_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    return meta
 
 
+def test_r3_slow_slot_canonical_layout_payloads_and_legacy_8rank_compat(tmp_path, monkeypatch):
+    import torch
+    from caf_vla import train_stage1_slow as slow_mod
+
+    def _mk_files(d: Path, rels: list[str], payload=b"x"):
+        d.mkdir(parents=True, exist_ok=True)
+        for rel in rels:
+            p = d / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(payload)
+        return {"slot_files": list(rels)}
+
+    good = [
+        "custom_checkpoint_0.pkl",
+        "random_states_0.pkl",
+        "random_states_1.pkl",
+        "pytorch_model/mp_rank_00_model_states.pt",
+        "pytorch_model/bf16_zero_pp_rank_0_mp_rank_00_optim_states.pt",
+        "pytorch_model/bf16_zero_pp_rank_1_mp_rank_00_optim_states.pt",
+    ]
+    slow_mod._validate_resume_slot_files(
+        tmp_path / "good", _mk_files(tmp_path / "good", good), expected_world_size=2, require_in_manifest=True
+    )
+    for lbl, bad_rels in (
+        ("dup_rank0_miss_rank1", good[:-1] + ["other/" + Path(good[-2]).name]),
+        ("wrong_rng_loc", good[:2] + ["sub/random_states_1.pkl"] + good[3:]),
+        ("wrong_sched_loc", ["sub/custom_checkpoint_9.pkl"] + good[1:]),
+        ("extra_sched", good + ["custom_checkpoint_1.pkl"]),
+        ("stray_ds", good + ["other/mp_rank_00_model_states.pt"]),
+    ):
+        d = tmp_path / lbl
+        meta = _mk_files(d, bad_rels)
+        with pytest.raises((RuntimeError, ValueError, FileNotFoundError)):
+            slow_mod._validate_resume_slot_files(d, meta, expected_world_size=2, require_in_manifest=True)
+
+    ddp_no_model = tmp_path / "ddp_no_model"
+    ddp_meta = _mk_files(
+        ddp_no_model,
+        ["custom_checkpoint_0.pkl", "random_states_0.pkl", "optimizer.bin", "scheduler.bin"],
+    )
+    with pytest.raises(RuntimeError, match="missing model state files"):
+        slow_mod._validate_resume_slot_files(
+            ddp_no_model, ddp_meta, expected_world_size=1, no_deepspeed=True, require_in_manifest=True
+        )
+
+    real_v2 = tmp_path / ".resume-v2ok"
+    m_v2 = _write_valid_real_ds_slot(real_v2, ws=2, include_v2=True, include_latest=True)
+    slow_mod._validate_resume_slot_files(
+        real_v2, m_v2, expected_world_size=2, require_in_manifest=True, verify_payloads=True, require_latest=True
+    )
+    (real_v2 / "latest").write_text("wrong_tag", encoding="utf-8")
+    with pytest.raises(ValueError, match="size mismatch"):
+        slow_mod._validate_resume_slot_files(
+            real_v2, m_v2, expected_world_size=2, require_in_manifest=True, verify_payloads=True, require_latest=True
+        )
+    (real_v2 / "latest").write_text("pytorch_model", encoding="utf-8")
+    real_v1_badtag = tmp_path / ".resume-v1badtag"
+    m_v1_bt = _write_valid_real_ds_slot(real_v1_badtag, ws=2, include_v2=False, include_latest=True)
+    (real_v1_badtag / "latest").write_text("wrong_tag_123", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="latest tag mismatch"):
+        slow_mod._validate_resume_slot_files(
+            real_v1_badtag, m_v1_bt, expected_world_size=2, require_in_manifest=True, verify_payloads=True, require_latest=True
+        )
+    opt0 = real_v2 / "pytorch_model/bf16_zero_pp_rank_0_mp_rank_00_optim_states.pt"
+    orig_bytes = opt0.read_bytes()
+    opt0.write_bytes(orig_bytes[:32])
+    with pytest.raises(ValueError, match="size mismatch|ZIP"):
+        slow_mod._validate_resume_slot_files(
+            real_v2, m_v2, expected_world_size=2, require_in_manifest=True, verify_payloads=True, require_latest=True
+        )
+    opt0.write_bytes(b"\x00" * len(orig_bytes))
+    with pytest.raises(ValueError, match="SHA-256|ZIP"):
+        slow_mod._validate_resume_slot_files(
+            real_v2, m_v2, expected_world_size=2, require_in_manifest=True, verify_payloads=True, require_latest=True
+        )
+
+    for kind_lbl in ("motion_42", "cmd_42"):
+        leg_out = tmp_path / f"legacy_{kind_lbl}"
+        leg_slot = leg_out / ".resume-legacy2000"
+        m_leg = _write_valid_real_ds_slot(leg_slot, ws=8, include_v2=False, include_latest=True)
+        before_snap = {p.relative_to(leg_slot).as_posix(): p.read_bytes() for p in sorted(leg_slot.rglob("*")) if p.is_file()}
+        slow_mod._validate_resume_slot_files(
+            leg_slot, m_leg, expected_world_size=8, no_deepspeed=False, verify_payloads=True, require_latest=False
+        )
+        monkeypatch.setattr(slow_mod, "_managed_resume_target", lambda link, retries=3, retry_delay=0.2, s=leg_slot: s.resolve())
+        found = slow_mod.discover_resume_state(leg_out, expected_world_size=8, no_deepspeed=False, verify_payloads=True)
+        assert found == leg_slot.resolve()
+        after_snap = {p.relative_to(leg_slot).as_posix(): p.read_bytes() for p in sorted(leg_slot.rglob("*")) if p.is_file()}
+        assert before_snap == after_snap
+
+    monkeypatch.undo()
+    pub_dir = tmp_path / "fsync_fail_pub"
+    pub_dir.mkdir()
+    old_slot = pub_dir / ".resume-old1"
+    new_slot = pub_dir / ".resume-new2"
+    _write_valid_real_ds_slot(old_slot, ws=2, include_v2=True, include_latest=True)
+    _write_valid_real_ds_slot(new_slot, ws=2, include_v2=True, include_latest=True)
+    link_p = pub_dir / "resume_state"
+    link_p.write_text(old_slot.name, encoding="utf-8")
+    monkeypatch.setattr(slow_mod, "_managed_resume_target", lambda lnk, **kw: (lnk.parent / lnk.read_text("utf-8").strip()).resolve())
+    monkeypatch.setattr(Path, "symlink_to", lambda self, tgt, target_is_directory=False: self.write_text(str(tgt), encoding="utf-8"))
+    monkeypatch.setattr(slow_mod, "_sync_file", lambda p: None)
+    pub_syncs = {"n": 0}
+
+    def _fail_final_dir_sync(d):
+        if d == pub_dir:
+            pub_syncs["n"] += 1
+            if pub_syncs["n"] == 2:
+                raise OSError(5, "parent fsync failed after replace")
+
+    monkeypatch.setattr(slow_mod, "_sync_dir", _fail_final_dir_sync)
+    with pytest.raises(OSError, match="parent fsync failed"):
+        slow_mod.publish_resume(new_slot, link_p, expected_world_size=2, verify_payloads=True)
+    assert link_p.read_text("utf-8").strip() == new_slot.name
+    assert old_slot.is_dir() and (old_slot / "resume_meta.json").is_file()
 
 
+def test_r3_verify_restored_training_state_common_lr_and_zero2_model_nan(tmp_path):
+    import torch
+    from caf_vla import train_stage1_slow as slow_mod
 
+    slot = tmp_path / "state_chk"
+    slot.mkdir()
+    snap = slow_mod._snapshot_rng_state()
+    torch.save(snap, slot / "random_states_0.pkl")
+    fp32_p = torch.ones(4, dtype=torch.float32)
+    bf16_p = fp32_p.to(torch.bfloat16)
+    base_opt = SimpleNamespace(
+        param_groups=[dict(name="g0", weight_decay=0.01, params=[fp32_p])],
+        state={fp32_p: dict(step=1, exp_avg=torch.zeros(4), exp_avg_sq=torch.ones(4))},
+    )
+    inner = SimpleNamespace(
+        optimizer=base_opt,
+        single_partition_of_fp32_groups=[fp32_p],
+        bf16_partitioned_groups=[[bf16_p]],
+    )
+
+    good_model = SimpleNamespace(named_parameters=lambda: [("w", torch.ones(2))])
+    good_opt = SimpleNamespace(optimizer=inner, param_groups=[dict(name="g0", weight_decay=0.01, lr=0.09)])
+    good_lr = SimpleNamespace(last_epoch=1, get_last_lr=lambda: [0.09], base_lrs=[0.1], lr_lambdas=[lambda s: 0.9**s])
+    slow_mod._verify_restored_training_state(
+        SimpleNamespace(),
+        slot,
+        {"successful_steps": 1},
+        good_model,
+        good_opt,
+        good_lr,
+        1,
+        0,
+        False,
+        expected_base_lrs=[0.1],
+        expected_group_names=["g0"],
+        expected_group_wds=[0.01],
+    )
+
+    bad_lr_opt = SimpleNamespace(optimizer=inner, param_groups=[dict(lr=0.02)])
+    bad_lr_sched = SimpleNamespace(last_epoch=1, get_last_lr=lambda: [0.02], base_lrs=[0.1], lr_lambdas=[lambda s: 0.9**s])
+    with pytest.raises(RuntimeError, match="diverges from schedule formula"):
+        slow_mod._verify_restored_training_state(
+            SimpleNamespace(), slot, {"successful_steps": 1}, good_model, bad_lr_opt, bad_lr_sched, 1, 0, False, expected_base_lrs=[0.1]
+        )
+
+    wrong_base_sched = SimpleNamespace(last_epoch=1, get_last_lr=lambda: [0.045], base_lrs=[0.05], lr_lambdas=[lambda s: 0.9**s])
+    wrong_base_opt = SimpleNamespace(optimizer=inner, param_groups=[dict(lr=0.045)])
+    with pytest.raises(RuntimeError, match="base_lrs"):
+        slow_mod._verify_restored_training_state(
+            SimpleNamespace(), slot, {"successful_steps": 1}, good_model, wrong_base_opt, wrong_base_sched, 1, 0, False, expected_base_lrs=[0.1]
+        )
+
+    nan_model = SimpleNamespace(named_parameters=lambda: [("frozen_nan", torch.tensor([float("nan")]))])
+    with pytest.raises(RuntimeError, match="non-finite"):
+        slow_mod._verify_restored_training_state(
+            SimpleNamespace(), slot, {"successful_steps": 1}, nan_model, good_opt, good_lr, 1, 0, False, expected_base_lrs=[0.1]
+        )
+
+
+def test_r3_cancel_3state_eio_and_queue_verify_io_preservation(tmp_path, monkeypatch):
+    ctrl = tmp_path / "ctrl_eio"
+    ctrl.mkdir()
+    orig_exists = Path.exists
+
+    def _boom_exists(self):
+        if self.name == "cancel_eio1.json":
+            raise OSError(5, "simulated NAS EIO")
+        return orig_exists(self)
+
+    monkeypatch.setattr(Path, "exists", _boom_exists)
+    assert pipeline._check_cancel_state(ctrl, "eio1", retries=3, delay=0.01) == "unknown"
+    monkeypatch.setattr(Path, "exists", orig_exists)
+    assert pipeline._check_cancel_state(ctrl, "eio1", retries=2, delay=0.01) == "clear"
+    (ctrl / "cancel_eio1.json").write_text("{}", encoding="utf-8")
+    assert pipeline._check_cancel_state(ctrl, "eio1", retries=2, delay=0.01) == "cancelled"
+
+    sync_dir = tmp_path / "sync_3state"
+    sync = cluster.HuggingFaceResultsSync(sync_dir, "t3", enabled=False, primary=True)
+    pruned = []
+    res_unknown = sync.finish(
+        True,
+        cancel_check=lambda: "unknown",
+        pre_receipt_hook=lambda: pruned.append("ran"),
+        execution_mode="train_only",
+    )
+    assert res_unknown is False and pruned == []
+    rec_u = read_json(sync_dir / "DELIVERY_RECEIPT.json")
+    assert rec_u["delivery_complete"] is False and rec_u["complete"] is False
+
+    res_err = sync.finish(
+        True,
+        cancel_check=lambda: (_ for _ in ()).throw(OSError(5, "nas down")),
+        pre_receipt_hook=lambda: pruned.append("ran_err"),
+        execution_mode="train_only",
+    )
+    assert res_err is False and pruned == []
+
+    res_clear = sync.finish(
+        True,
+        cancel_check=lambda: "clear",
+        pre_receipt_hook=lambda: pruned.append("ran_clear"),
+        execution_mode="train_only",
+    )
+    assert res_clear is True and pruned == ["ran_clear"]
+
+    qroot = tmp_path / "q_io_keep"
+    q = _make_queue(qroot, ["0"])
+    out_f = _touch_out(qroot, "results/ok.json", b'{"v": 1}')
+    done_f = q.control / "stage_io" / "k1.done"
+    write_json(
+        done_f,
+        {
+            "contract_sha": q.contract_sha,
+            "run_uuid": q.run_uuid,
+            "outputs": cluster.output_sizes(qroot, [out_f]),
+            "output_sha256": cluster.output_shas(qroot, [out_f]),
+        },
+    )
+    orig_read_json = cluster.read_json
+    flaky = {"n": 0}
+
+    def _flaky_rj(p):
+        if Path(p) == done_f and flaky["n"] < 2:
+            flaky["n"] += 1
+            raise OSError(5, "transient EIO")
+        return orig_read_json(p)
+
+    monkeypatch.setattr(cluster, "read_json", _flaky_rj)
+    with pytest.raises(OSError):
+        cluster.verify_job_outputs(done_f, q.contract_sha, raise_on_io=True)
+    assert done_f.is_file()
+    ran = []
+    q.run("stage_io", {"k1": lambda run: ran.append(1) or [out_f]}, width=1)
+    assert ran == [] and done_f.is_file()
+
+
+def test_r3_same_trial_restart_schedule_ws_validation_and_pack_matrix(tmp_path, monkeypatch):
+    from scripts import assemble_packs
+    from caf_vla.robocasa_adapter import tasks_for_mode
+
+    for k in ("CAF_ATTEMPT_ID", "ARNOLD_JOB_ID", "BYTED_JOB_ID", "MLP_TASK_ID", "SLURM_JOB_ID", "VOLCANO_JOB_NAME"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("ARNOLD_TRIAL_ID", "trial_777")
+    monkeypatch.setenv("ARNOLD_RETRY_COUNT", "2")
+    assert pipeline._current_job_id() == "trial_777_a2"
+    monkeypatch.delenv("ARNOLD_RETRY_COUNT", raising=False)
+
+    q_re = _make_queue(tmp_path / "same_trial_old", ["0"], run_uuid="old_local")
+    write_json(
+        q_re.control / "launch.json",
+        dict(run_uuid="u_prev", contract_sha=q_re.contract_sha, job_id="trial_777", primary_inode=999999, primary_attempt="dead"),
+    )
+    c_old = q_re.control / "cancel_u_prev.json"
+    d_old = q_re.control / "done_u_prev.json"
+    write_json(c_old, {"cancelled": True})
+    write_json(d_old, {"complete": False})
+    old_t = time.time() - 400.0
+    os.utime(c_old, (old_t, old_t))
+    os.utime(d_old, (old_t, old_t))
+
+    def _restart_p():
+        time.sleep(0.15)
+        write_json(
+            q_re.control / "launch.json",
+            dict(run_uuid="u_new2", contract_sha=q_re.contract_sha, job_id="trial_777", primary_inode=1, primary_attempt="live"),
+        )
+        j1 = q_re.control / "join_1.json"
+        dl = time.monotonic() + 5.0
+        while not j1.is_file() and time.monotonic() < dl:
+            time.sleep(0.05)
+        jd = read_json(j1)
+        write_json(
+            q_re.control / "ready.json",
+            dict(run_uuid="u_new2", contract_sha=q_re.contract_sha, assets_verified=True, participants={"1": jd["nonce"]}),
+        )
+
+    th_r = threading.Thread(target=_restart_p, daemon=True)
+    th_r.start()
+    pipeline.generation_barrier(q_re, 1, 2, timeout=8)
+    th_r.join(timeout=3)
+    assert q_re.run_uuid == "u_new2"
+
+    rd_bad_ws = tmp_path / "bad_ws_str"
+    write_json(rd_bad_ws / "slow" / "rc24" / "motion_42" / "resume_state" / "resume_meta.json", {"world_size": "8"})
+    args16 = SimpleNamespace(train_only=True, smoke=False, eval_deferred=False, mg_only=False, gpus=16)
+    recs_b = {"rc24": pipeline.Recipe(rd_bad_ws, rd_bad_ws / "raw", "rc24", 75000, "12d", 4, "PandaOmron")}
+    with pytest.raises(ValueError, match="Invalid world_size"):
+        pipeline._resolve_train_only_schedule(args16, rd_bad_ws, recs_b, 8)
+
+    arch_root = tmp_path / "pack_matrix"
+    outer = arch_root / "packs_v63"
+    inner = outer / "v63_hw_egl_256"
+    import io
+    import tarfile
+    import zstandard as zstd
+
+    def _mk_valid_tar_zst_bytes():
+        tbuf = io.BytesIO()
+        with tarfile.open(fileobj=tbuf, mode="w") as tf:
+            payload = b'{"ok": true}\n'
+            ti = tarfile.TarInfo(name="manifest.json")
+            ti.size = len(payload)
+            tf.addfile(ti, io.BytesIO(payload))
+        return zstd.ZstdCompressor().compress(tbuf.getvalue())
+
+    zstd_ok = _mk_valid_tar_zst_bytes()
+
+    def _write_arch_with_sidecar(p: Path, data: bytes):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        p.with_name(p.name.removesuffix(".tar.zst") + ".sha256.json").write_text(
+            json.dumps({"archive_sha256": assemble_packs._sha256(p)}), encoding="utf-8"
+        )
+
+    _write_arch_with_sidecar(outer / "mg12" / "Stack_D1.tar.zst", zstd_ok)
+    _write_arch_with_sidecar(outer / "rc24_shards" / "CloseDrawer.tar.zst", zstd_ok)
+    for t_m in ("Stack_D1", "Coffee_D1"):
+        _write_arch_with_sidecar(inner / "mg12" / f"{t_m}.tar.zst", zstd_ok)
+    for t_r in tasks_for_mode("rc24"):
+        _write_arch_with_sidecar(inner / "rc24_shards" / f"{t_r}.tar.zst", zstd_ok)
+    monkeypatch.delenv("CAF_PACKS_ARCHIVE_DIR", raising=False)
+    assert (
+        pipeline._find_packs_archive_dir(
+            arch_root, require_rc=True, require_mg=True, missing_mg_tasks=("Stack_D1", "Coffee_D1"), rc_mode="rc24", require_files=True
+        )
+        == inner
+    )
+    assert (
+        pipeline._find_packs_archive_dir(
+            arch_root, require_rc=True, require_mg=False, rc_mode="rc24", require_files=True
+        )
+        == inner
+    )
+    (inner / "rc24_shards" / "CloseDrawer.tar.zst").unlink()
+    assert (
+        pipeline._find_packs_archive_dir(
+            arch_root, require_rc=True, require_mg=False, rc_mode="rc24", require_files=True
+        )
+        is None
+    )
+    assert (
+        pipeline._find_packs_archive_dir(
+            arch_root, require_rc=False, require_mg=True, missing_mg_tasks=("Stack_D1", "Coffee_D1"), require_files=True
+        )
+        == inner
+    )
+    assert (
+        pipeline._find_packs_archive_dir(
+            arch_root, require_rc=False, require_mg=True, missing_mg_tasks=("Stack_D1", "NutAssembly_D0"), require_files=True
+        )
+        is None
+    )
+    assert assemble_packs._resolve_archive_root(outer, require_mg=True, missing_mg_tasks=("Stack_D1", "Coffee_D1"), require_files=True) == inner
+
+
+def test_r32_staged_v2_token_crc32_bitflip_loader_rules_and_realistic_legacy_8rank(tmp_path, monkeypatch):
+    import shutil
+    import zipfile
+    import torch
+    from caf_vla import train_stage1_slow as slow_mod
+
+    v2_src = tmp_path / ".resume-tok1234567890abcdef"
+    m_v2 = _write_valid_real_ds_slot(v2_src, ws=2, include_v2=True, include_latest=True)
+    staged_ok = tmp_path / ".resume-tok1234567890abcdef_0123456789abcdef0123"
+    shutil.copytree(v2_src, staged_ok)
+    slow_mod._validate_resume_slot_files(
+        staged_ok, m_v2, expected_world_size=2, verify_payloads=True, require_latest=True
+    )
+    slow_mod._validate_resume_slot_files(
+        staged_ok, m_v2, expected_world_size=2, verify_payloads=True, require_latest=True, expected_slot_name=v2_src.name
+    )
+    staged_bad = tmp_path / ".resume-wrongtoken_0123456789abcdef0123"
+    shutil.copytree(v2_src, staged_bad)
+    with pytest.raises(RuntimeError, match="token mismatch"):
+        slow_mod._validate_resume_slot_files(
+            staged_bad, m_v2, expected_world_size=2, verify_payloads=True, require_latest=True
+        )
+
+    def _flip_one_tensor_bit(pt_path: Path):
+        raw = bytearray(pt_path.read_bytes())
+        with zipfile.ZipFile(pt_path, "r") as zf:
+            ent = [i for i in zf.infolist() if "/data/" in i.filename][0]
+            with zf.open(ent) as fh:
+                head = fh.read(8)
+        pos = raw.index(head)
+        raw[pos + 2] ^= 0x01
+        pt_path.write_bytes(bytes(raw))
+
+    v1_flip = tmp_path / ".resume-v1flip"
+    m_v1f = _write_valid_real_ds_slot(v1_flip, ws=2, include_v2=False, include_latest=True)
+    opt_v1 = v1_flip / "pytorch_model/bf16_zero_pp_rank_1_mp_rank_00_optim_states.pt"
+    sz_before = opt_v1.stat().st_size
+    _flip_one_tensor_bit(opt_v1)
+    assert opt_v1.stat().st_size == sz_before
+    with pytest.raises(ValueError, match="CRC-32"):
+        slow_mod._validate_resume_slot_files(
+            v1_flip, m_v1f, expected_world_size=2, verify_payloads=True, require_latest=True
+        )
+
+    v2_flip = tmp_path / ".resume-v2flip"
+    m_v2f = _write_valid_real_ds_slot(v2_flip, ws=2, include_v2=True, include_latest=True)
+    _flip_one_tensor_bit(v2_flip / "pytorch_model/bf16_zero_pp_rank_0_mp_rank_00_optim_states.pt")
+    with pytest.raises(ValueError, match="SHA-256"):
+        slow_mod._validate_resume_slot_files(
+            v2_flip, m_v2f, expected_world_size=2, verify_payloads=True, require_latest=True
+        )
+
+    fp16_bad = tmp_path / ".resume-fp16bad"
+    m_fp16 = _write_valid_real_ds_slot(fp16_bad, ws=2, include_v2=False, include_latest=True)
+    p_bf = fp16_bad / "pytorch_model/bf16_zero_pp_rank_0_mp_rank_00_optim_states.pt"
+    p_fp = fp16_bad / "pytorch_model/fp16_zero_pp_rank_0_mp_rank_00_optim_states.pt"
+    p_bf.rename(p_fp)
+    m_fp16["slot_files"] = [
+        ("pytorch_model/fp16_zero_pp_rank_0_mp_rank_00_optim_states.pt" if f.endswith("rank_0_mp_rank_00_optim_states.pt") else f)
+        for f in m_fp16["slot_files"]
+    ]
+    with pytest.raises(RuntimeError, match="BF16 optim_states.pt"):
+        slow_mod._validate_resume_slot_files(fp16_bad, m_fp16, expected_world_size=2, no_deepspeed=False)
+
+    ddp_bad_opt = tmp_path / "ddp_bad_opt"
+    ddp_bad_opt.mkdir()
+    for fn in ("custom_checkpoint_0.pkl", "random_states_0.pkl", "model.safetensors", "optimizer.safetensors"):
+        (ddp_bad_opt / fn).write_bytes(b"1234567890123456")
+    with pytest.raises(RuntimeError, match="optimizer.bin"):
+        slow_mod._validate_resume_slot_files(
+            ddp_bad_opt,
+            {"slot_files": ["custom_checkpoint_0.pkl", "random_states_0.pkl", "model.safetensors", "optimizer.safetensors"]},
+            expected_world_size=1,
+            no_deepspeed=True,
+        )
+
+    ddp_bad_idx = tmp_path / "ddp_bad_idx"
+    ddp_bad_idx.mkdir()
+    for fn in ("custom_checkpoint_0.pkl", "random_states_0.pkl", "optimizer.bin", "model-00001-of-00002.safetensors"):
+        (ddp_bad_idx / fn).write_bytes(b"1234567890123456")
+    (ddp_bad_idx / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"w": "model-00001-of-00002.safetensors"}}), encoding="utf-8"
+    )
+    with pytest.raises(RuntimeError, match="missing model state files"):
+        slow_mod._validate_resume_slot_files(
+            ddp_bad_idx,
+            {
+                "slot_files": [
+                    "custom_checkpoint_0.pkl",
+                    "random_states_0.pkl",
+                    "optimizer.bin",
+                    "model.safetensors.index.json",
+                    "model-00001-of-00002.safetensors",
+                ]
+            },
+            expected_world_size=1,
+            no_deepspeed=True,
+        )
+
+    bad_sched_slot = tmp_path / ".resume-badsched"
+    m_bs = _write_valid_real_ds_slot(bad_sched_slot, ws=2, include_v2=False, include_latest=True)
+    torch.save({"last_epoch": 1999, "base_lrs": [1e-4]}, bad_sched_slot / "custom_checkpoint_0.pkl")
+    with pytest.raises(ValueError, match="last_epoch"):
+        slow_mod._validate_resume_slot_files(
+            bad_sched_slot, m_bs, expected_world_size=2, verify_payloads=True, require_latest=True
+        )
+
+    ddp_p0 = torch.ones(4, dtype=torch.float32, requires_grad=True)
+    ddp_p1 = torch.ones(4, dtype=torch.float32, requires_grad=True)
+    ddp_opt_base = SimpleNamespace(
+        param_groups=[dict(name="g0", weight_decay=0.01, params=[ddp_p0, ddp_p1])],
+        state={ddp_p0: dict(step=1, exp_avg=torch.zeros(4), exp_avg_sq=torch.ones(4))},
+    )
+    ddp_opt = SimpleNamespace(optimizer=ddp_opt_base, param_groups=[dict(name="g0", weight_decay=0.01, lr=0.09)])
+    ddp_sched = SimpleNamespace(last_epoch=1, get_last_lr=lambda: [0.09], base_lrs=[0.1], lr_lambdas=[lambda s: 0.9**s])
+    ddp_dir = tmp_path / "ddp_partial_adam"
+    ddp_dir.mkdir()
+    torch.save(slow_mod._snapshot_rng_state(), ddp_dir / "random_states_0.pkl")
+    with pytest.raises(RuntimeError, match="missing Adam entries"):
+        slow_mod._verify_restored_training_state(
+            SimpleNamespace(), ddp_dir, {"successful_steps": 1}, SimpleNamespace(named_parameters=lambda: []),
+            ddp_opt, ddp_sched, 1, 0, True, expected_base_lrs=[0.1],
+        )
+
+    st_dir = tmp_path / "restored_mismatch"
+    st_dir.mkdir()
+    snap = slow_mod._snapshot_rng_state()
+    torch.save(snap, st_dir / "random_states_0.pkl")
+    p0 = torch.ones(4, dtype=torch.float32)
+    p1 = torch.ones(4, dtype=torch.float32) * 2.0
+    b0 = p0.to(torch.bfloat16)
+    b1 = p1.to(torch.bfloat16)
+    b1_wrong = (p1 + 1.0).to(torch.bfloat16)
+    mod_ok = SimpleNamespace(named_parameters=lambda: [("w", torch.ones(2))])
+    sched2 = SimpleNamespace(last_epoch=1, get_last_lr=lambda: [0.09, 0.045], base_lrs=[0.1, 0.05], lr_lambdas=[lambda s: 0.9**s, lambda s: 0.9**s])
+    opt_half_base = SimpleNamespace(
+        param_groups=[dict(name="g0", weight_decay=0.01, params=[p0]), dict(name="g1", weight_decay=0.0, params=[p1])],
+        state={p0: dict(step=1, exp_avg=torch.zeros(4), exp_avg_sq=torch.ones(4))},
+    )
+    inner_half = SimpleNamespace(optimizer=opt_half_base, single_partition_of_fp32_groups=[p0, p1], bf16_partitioned_groups=[[b0], [b1]])
+    opt_half = SimpleNamespace(optimizer=inner_half, param_groups=[dict(name="g0", weight_decay=0.01, lr=0.09), dict(name="g1", weight_decay=0.0, lr=0.045)])
+    with pytest.raises(RuntimeError, match="missing Adam entries for param_group"):
+        slow_mod._verify_restored_training_state(
+            SimpleNamespace(), st_dir, {"successful_steps": 1}, mod_ok, opt_half, sched2, 2, 0, False,
+            expected_base_lrs=[0.1, 0.05], expected_group_names=["g0", "g1"], expected_group_wds=[0.01, 0.0],
+        )
+    opt_full_base = SimpleNamespace(
+        param_groups=[dict(name="g0", weight_decay=0.01, params=[p0]), dict(name="g1", weight_decay=0.0, params=[p1])],
+        state={
+            p0: dict(step=1, exp_avg=torch.zeros(4), exp_avg_sq=torch.ones(4)),
+            p1: dict(step=1, exp_avg=torch.zeros(4), exp_avg_sq=torch.ones(4)),
+        },
+    )
+    inner_mismatch = SimpleNamespace(optimizer=opt_full_base, single_partition_of_fp32_groups=[p0, p1], bf16_partitioned_groups=[[b0], [b1_wrong]])
+    opt_mismatch = SimpleNamespace(optimizer=inner_mismatch, param_groups=[dict(name="g0", weight_decay=0.01, lr=0.09), dict(name="g1", weight_decay=0.0, lr=0.045)])
+    with pytest.raises(RuntimeError, match="disagree with FP32 master"):
+        slow_mod._verify_restored_training_state(
+            SimpleNamespace(), st_dir, {"successful_steps": 1}, mod_ok, opt_mismatch, sched2, 2, 0, False,
+            expected_base_lrs=[0.1, 0.05], expected_group_names=["g0", "g1"], expected_group_wds=[0.01, 0.0],
+        )
+
+    for target_type, sha_prefix in (("motion", "a"), ("cmd", "b")):
+        leg_out = tmp_path / f"moran_8rank_{target_type}_42"
+        leg_slot = leg_out / ".resume-moran2000"
+        m_leg = _write_valid_real_ds_slot(leg_slot, ws=8, include_v2=False, include_latest=True)
+        m_leg.update(
+            target_type=target_type,
+            seed=42,
+            allow_tf32=False,
+            max_steps=75000,
+            manifest_sha256=sha_prefix * 64,
+            normalizer_sha256="c" * 64,
+            action_head_init_sha256="d" * 64,
+            shared_backbone_sha256="e" * 64,
+            checkpoint_format="raw_bf16",
+            ema_applied=False,
+        )
+        (leg_slot / "resume_meta.json").write_text(json.dumps(m_leg, indent=2), encoding="utf-8")
+        monkeypatch.setattr(slow_mod, "_managed_resume_target", lambda link, retries=3, retry_delay=0.2, s=leg_slot: s.resolve())
+        found = slow_mod.discover_resume_state(leg_out, expected_world_size=8, no_deepspeed=False, verify_payloads=True)
+        assert found == leg_slot.resolve()
+        _flip_one_tensor_bit(leg_slot / "pytorch_model/bf16_zero_pp_rank_7_mp_rank_00_optim_states.pt")
+        with pytest.raises(ValueError, match="CRC-32"):
+            slow_mod.discover_resume_state(leg_out, expected_world_size=8, no_deepspeed=False, verify_payloads=True)
+
+
+def test_r32_committed_slow_eio_slow_lease_fence_arnold_12s_restart_and_corrupt_archive(tmp_path, monkeypatch):
+    from scripts import assemble_packs
+
+    root = tmp_path / "slow_eio"
+    pt_p = root / "slow" / "Stack_D1" / "motion_42" / "checkpoints" / "steps_100_pytorch_model.pt"
+    pt_p.parent.mkdir(parents=True)
+    pt_p.write_bytes(b"ckpt_payload")
+    tc_p = pt_p.parent.parent / "TRAINING_COMPLETE.json"
+    write_json(tc_p, {"final_ckpt_sha256": cluster.sha256_file(pt_p)})
+    done_f = root / "cluster_queue" / "slow_2" / "Stack_D1_motion_42.done"
+    write_json(
+        done_f,
+        {
+            "contract_sha": "c1",
+            "outputs": cluster.output_sizes(root, [pt_p]),
+            "output_sha256": cluster.output_shas(root, [pt_p]),
+        },
+    )
+    orig_rj = cluster.read_json
+
+    def _boom_tc(p):
+        if Path(p) == tc_p:
+            raise OSError(5, "NAS EIO on TRAINING_COMPLETE")
+        return orig_rj(p)
+
+    monkeypatch.setattr(cluster, "read_json", _boom_tc)
+    with pytest.raises(OSError, match="TRAINING_COMPLETE"):
+        cluster.verify_job_outputs(done_f, "c1", raise_on_io=True)
+    assert cluster.verify_job_outputs(done_f, "c1", raise_on_io=False) is False
+    monkeypatch.setattr(cluster, "read_json", orig_rj)
+
+    l1 = tmp_path / "job.lock"
+    l2 = tmp_path / "slow.lock"
+    with pytest.raises(cluster.LeaseLost):
+        with cluster.claim(l1) as j_lease, cluster.claim(l2) as s_lease:
+            s1 = cluster._job_lease.set(j_lease)
+            s2 = cluster._aux_job_lease.set(s_lease)
+            try:
+                with cluster.job_fence():
+                    pass
+                l2.unlink()
+                with pytest.raises(cluster.LeaseLost):
+                    with cluster.job_fence():
+                        pass
+            finally:
+                cluster._aux_job_lease.reset(s2)
+                cluster._job_lease.reset(s1)
+
+    rd_prov = tmp_path / "prov_eio"
+    write_json(rd_prov / "contract.json", {"smoke": False})
+    write_json(rd_prov / "assets_provenance.json", {"a": 1})
+    orig_pipe_rj = pipeline.read_json
+
+    def _boom_prov(p):
+        if Path(p) == rd_prov / "assets_provenance.json":
+            raise OSError(5, "EIO provenance")
+        return orig_pipe_rj(p)
+
+    monkeypatch.setattr(pipeline, "read_json", _boom_prov)
+    args_p = SimpleNamespace(train_only=True, smoke=False, eval_deferred=False, mg_only=False, gpus=16)
+    recs_p = {"rc24": pipeline.Recipe(rd_prov, rd_prov / "raw", "rc24", 75000, "12d", 8, "PandaOmron")}
+    with pytest.raises(RuntimeError, match="Cannot read contract/provenance"):
+        pipeline._resolve_train_only_schedule(args_p, rd_prov, recs_p, 8)
+    monkeypatch.setattr(pipeline, "read_json", orig_pipe_rj)
+
+    for k in ("CAF_ATTEMPT_ID", "ARNOLD_JOB_ID", "BYTED_JOB_ID", "MLP_TASK_ID", "SLURM_JOB_ID", "VOLCANO_JOB_NAME"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("ARNOLD_TRIAL_ID", "trial_fast12")
+    ctrl_12 = tmp_path / "ctrl_fast12"
+    ctrl_12.mkdir()
+    h_lock = ctrl_12 / "helper_1.claim"
+    h_lock.write_text("old_h", encoding="ascii")
+    t12 = time.time() - 12.0
+    os.utime(h_lock, (t12 - 20.0, t12 - 20.0))
+    write_json(ctrl_12 / "launch.json", dict(run_uuid="u12", contract_sha="c12", job_id="trial_fast12", primary_inode=999999, primary_attempt="dead"))
+    write_json(ctrl_12 / "ready.json", dict(run_uuid="u12", contract_sha="c12", assets_verified=True, participants={"1": "n"}))
+    d12 = ctrl_12 / "done_u12.json"
+    c12 = ctrl_12 / "cancel_u12.json"
+    write_json(d12, dict(complete=True))
+    os.utime(d12, (t12, t12))
+    assert pipeline._wait_for_stale_rank_lock(ctrl_12, h_lock, primary=False, rank=1, contract_sha="c12", max_wait=0.15, poll=0.04) is None
+    write_json(c12, dict(cancelled=True))
+    os.utime(c12, (t12, t12))
+    assert pipeline._wait_for_stale_rank_lock(ctrl_12, h_lock, primary=False, rank=1, contract_sha="c12", max_wait=0.15, poll=0.04) is None
+
+    monkeypatch.setenv("CAF_RELAUNCH_GRACE_S", "1.0")
+    q_gb = _make_queue(tmp_path / "gb_fast12", ["0"], run_uuid="old_local")
+    write_json(q_gb.control / "launch.json", dict(run_uuid="u12_prev", contract_sha=q_gb.contract_sha, job_id="trial_fast12", primary_inode=999999, primary_attempt="dead"))
+    c_gb = q_gb.control / "cancel_u12_prev.json"
+    d_gb = q_gb.control / "done_u12_prev.json"
+    write_json(c_gb, {"cancelled": True})
+    write_json(d_gb, {"complete": False})
+    os.utime(c_gb, (t12, t12))
+    os.utime(d_gb, (t12, t12))
+    with pytest.raises(InterruptedError, match="Primary aborted before generation barrier"):
+        pipeline.generation_barrier(q_gb, 1, 2, timeout=5)
+
+    import io
+    import tarfile
+    import zstandard as zstd
+
+    tbuf2 = io.BytesIO()
+    with tarfile.open(fileobj=tbuf2, mode="w") as tf2:
+        p2 = b'{"ok": true}\n'
+        ti2 = tarfile.TarInfo(name="manifest.json")
+        ti2.size = len(p2)
+        tf2.addfile(ti2, io.BytesIO(p2))
+    real_zst = zstd.ZstdCompressor().compress(tbuf2.getvalue())
+
+    corrupt_root = tmp_path / "corrupt_arch"
+    (corrupt_root / "mg12").mkdir(parents=True)
+    empty_a = corrupt_root / "mg12" / "Stack_D1.tar.zst"
+    empty_a.write_bytes(b"")
+    assert assemble_packs.archive_dir_covers(corrupt_root, missing_mg_tasks=("Stack_D1",), require_files=True) is False
+    empty_a.write_bytes(b"not_zstd_magic")
+    assert assemble_packs.archive_dir_covers(corrupt_root, missing_mg_tasks=("Stack_D1",), require_files=True) is False
+    empty_a.write_bytes(b"\x28\xb5\x2f\xfd" + b"good_but_truncated_frame")
+    assert assemble_packs.archive_dir_covers(corrupt_root, missing_mg_tasks=("Stack_D1",), require_files=True) is False
+    empty_a.write_bytes(real_zst)
+    (corrupt_root / "mg12" / "Stack_D1.sha256.json").write_text("{}", encoding="utf-8")
+    assert assemble_packs.archive_dir_covers(corrupt_root, missing_mg_tasks=("Stack_D1",), require_files=True) is False
+    (corrupt_root / "mg12" / "Stack_D1.sha256.json").write_text(json.dumps({"archive_sha256": "0" * 64}), encoding="utf-8")
+    assert assemble_packs.archive_dir_covers(corrupt_root, missing_mg_tasks=("Stack_D1",), require_files=True) is False
+    (corrupt_root / "mg12" / "Stack_D1.sha256.json").write_text(
+        json.dumps({"archive_sha256": assemble_packs._sha256(empty_a)}), encoding="utf-8"
+    )
+    assert assemble_packs.archive_dir_covers(corrupt_root, missing_mg_tasks=("Stack_D1",), require_files=True) is True
+
+    monkeypatch.setenv("CAF_RELAUNCH_GRACE_S", "1.5")
+    q_fresh12 = _make_queue(tmp_path / "gb_fresh_claim12", ["0"], run_uuid="old_local")
+    q_fresh12.control.mkdir(parents=True, exist_ok=True)
+    p_claim_fresh = q_fresh12.control / "primary.claim"
+    p_claim_fresh.write_text("live_token", encoding="ascii")
+    write_json(
+        q_fresh12.control / "launch.json",
+        dict(run_uuid="u12_fresh", contract_sha=q_fresh12.contract_sha, job_id="trial_fast12", primary_inode=p_claim_fresh.stat().st_ino, primary_attempt="live_token"),
+    )
+    c_f12 = q_fresh12.control / "cancel_u12_fresh.json"
+    write_json(c_f12, {"cancelled": True})
+    os.utime(c_f12, (t12, t12))
+
+    def _relaunch_fast12():
+        time.sleep(0.2)
+        write_json(
+            q_fresh12.control / "launch.json",
+            dict(run_uuid="u12_restarted", contract_sha=q_fresh12.contract_sha, job_id="trial_fast12", primary_inode=1, primary_attempt="new"),
+        )
+        j1 = q_fresh12.control / "join_1.json"
+        dl_f = time.monotonic() + 4.0
+        while not j1.is_file() and time.monotonic() < dl_f:
+            time.sleep(0.05)
+        jd = read_json(j1)
+        write_json(
+            q_fresh12.control / "ready.json",
+            dict(run_uuid="u12_restarted", contract_sha=q_fresh12.contract_sha, assets_verified=True, participants={"1": jd["nonce"]}),
+        )
+
+    th_f12 = threading.Thread(target=_relaunch_fast12, daemon=True)
+    th_f12.start()
+    pipeline.generation_barrier(q_fresh12, 1, 2, timeout=6)
+    th_f12.join(timeout=3)
+    assert q_fresh12.run_uuid == "u12_restarted"
+
+
+def test_r34_codex_r33_blockers_regression(tmp_path, monkeypatch):
+    import io
+    import tarfile
+    import numpy as np
+    import torch
+    import zstandard as zstd
+    from caf_vla import geometry as geom
+    from caf_vla import train_stage1_slow as slow_mod
+    from scripts import assemble_packs
+
+    rng_empty = tmp_path / "random_states_empty.pkl"
+    snap_bad = slow_mod._snapshot_rng_state()
+    snap_bad["torch_cuda_manual_seed"] = []
+    torch.save(snap_bad, rng_empty)
+    with pytest.raises(ValueError, match="Invalid or empty torch_cuda_manual_seed"):
+        slow_mod._verify_rng_pkl(rng_empty, require_cuda=True)
+
+    snap_bad_dt = slow_mod._snapshot_rng_state()
+    snap_bad_dt["torch_cuda_manual_seed"] = [torch.ones(4, dtype=torch.float32)]
+    rng_bad_dt = tmp_path / "random_states_baddt.pkl"
+    torch.save(snap_bad_dt, rng_bad_dt)
+    with pytest.raises(ValueError, match="Invalid or empty torch_cuda_manual_seed"):
+        slow_mod._verify_rng_pkl(rng_bad_dt, require_cuda=True)
+
+    sched_float = tmp_path / "custom_checkpoint_0.pkl"
+    torch.save({"last_epoch": 2000.5, "base_lrs": [1e-4]}, sched_float)
+    with pytest.raises(ValueError, match="Non-integer LR scheduler last_epoch"):
+        slow_mod._verify_scheduler_pkl(sched_float, expected_step=2000)
+
+    p0 = torch.ones(4, dtype=torch.float32)
+    p1 = torch.ones(4, dtype=torch.float32) * 2.0
+    b0 = p0.to(torch.bfloat16)
+    b1 = p1.to(torch.bfloat16)
+    st_dir = tmp_path / "missing_step_second_param"
+    st_dir.mkdir()
+    torch.save(slow_mod._snapshot_rng_state(), st_dir / "random_states_0.pkl")
+    opt_ms_base = SimpleNamespace(
+        param_groups=[dict(name="g0", weight_decay=0.01, params=[p0, p1])],
+        state={
+            p0: dict(step=1, exp_avg=torch.zeros(4), exp_avg_sq=torch.ones(4)),
+            p1: dict(exp_avg=torch.zeros(4), exp_avg_sq=torch.ones(4)),
+        },
+    )
+    inner_ms = SimpleNamespace(optimizer=opt_ms_base, single_partition_of_fp32_groups=[torch.cat([p0, p1])], bf16_partitioned_groups=[[b0, b1]])
+    opt_ms = SimpleNamespace(optimizer=inner_ms, param_groups=[dict(name="g0", weight_decay=0.01, lr=0.09)])
+    sched_ms = SimpleNamespace(last_epoch=1, get_last_lr=lambda: [0.09], base_lrs=[0.1], lr_lambdas=[lambda s: 0.9**s])
+    with pytest.raises(RuntimeError, match="missing step"):
+        slow_mod._verify_restored_training_state(
+            SimpleNamespace(), st_dir, {"successful_steps": 1}, SimpleNamespace(named_parameters=lambda: [("w", torch.ones(2))]),
+            opt_ms, sched_ms, 1, 0, False, expected_base_lrs=[0.1],
+        )
+
+    arch_dir = tmp_path / "arch_r34"
+    (arch_dir / "mg12").mkdir(parents=True)
+    tbuf = io.BytesIO()
+    with tarfile.open(fileobj=tbuf, mode="w") as tf:
+        d1 = b'{"ok": true}\n'
+        ti1 = tarfile.TarInfo("manifest.json")
+        ti1.size = len(d1)
+        tf.addfile(ti1, io.BytesIO(d1))
+        d2 = b"B" * 4096
+        ti2 = tarfile.TarInfo("payload.bin")
+        ti2.size = len(d2)
+        tf.addfile(ti2, io.BytesIO(d2))
+    full_tar = tbuf.getvalue()
+    good_zst = zstd.ZstdCompressor().compress(full_tar)
+    trunc2_zst = zstd.ZstdCompressor().compress(full_tar[: 512 + 512 + 512 + 100])
+    a_p = arch_dir / "mg12" / "Stack_D1.tar.zst"
+    s_p = arch_dir / "mg12" / "Stack_D1.sha256.json"
+    a_p.write_bytes(good_zst)
+    assert assemble_packs.archive_dir_covers(arch_dir, missing_mg_tasks=("Stack_D1",), require_files=True) is False
+    a_p.write_bytes(trunc2_zst)
+    s_p.write_text(json.dumps({"archive_sha256": assemble_packs._sha256(a_p)}), encoding="utf-8")
+    assert assemble_packs.archive_dir_covers(arch_dir, missing_mg_tasks=("Stack_D1",), require_files=True) is False
+    a_p.write_bytes(good_zst)
+    s_p.write_text(json.dumps({"archive_sha256": assemble_packs._sha256(a_p)}), encoding="utf-8")
+    assert assemble_packs.archive_dir_covers(arch_dir, missing_mg_tasks=("Stack_D1",), require_files=True) is True
+
+    dm_root = tmp_path / "dm_no_contract"
+    out_f = dm_root / "slow" / "Stack_D1" / "motion_42" / "checkpoints" / "steps_10_pytorch_model.pt"
+    out_f.parent.mkdir(parents=True)
+    out_f.write_bytes(b"ABCD")
+    dm_p = dm_root / "cluster_queue" / "slow_2" / "Stack_D1_motion_42.done"
+    write_json(
+        dm_p,
+        {
+            "contract_sha": "c0",
+            "outputs": cluster.output_sizes(dm_root, [out_f]),
+            "output_sha256": cluster.output_shas(dm_root, [out_f]),
+        },
+    )
+    assert pipeline._valid_done_marker(dm_p, root=dm_root, expected_contract=None) is True
+    out_f.write_bytes(b"ABCE")
+    assert pipeline._valid_done_marker(dm_p, root=dm_root, expected_contract=None) is False
+
+    norm_root = tmp_path / "slow_norm_check"
+    r_n = pipeline.Recipe(norm_root, norm_root / "raw", "Stack_D1", 100, "7d", 2, "Panda")
+    msha = "a" * 64
+    write_json(r_n.pack / "manifest.json", {"manifest_sha256": msha})
+    u6 = geom.ZScoreNormalizer.fit(np.zeros((8, 6), dtype=np.float32)).to_dict()
+    dm6 = geom.ZScoreNormalizer.fit(np.ones((8, 6), dtype=np.float32)).to_dict()
+    ep3 = geom.ZScoreNormalizer.fit(np.zeros((8, 3), dtype=np.float32)).to_dict()
+    g2 = geom.ZScoreNormalizer.fit(np.zeros((8, 2), dtype=np.float32)).to_dict()
+    stats_doc = {
+        "schema_version": 63,
+        "manifest_sha256": msha,
+        "robot_names": ["Panda"],
+        "include_robot_id": True,
+        "state_dim": 12,
+        "u6_norm": u6,
+        "dm6_norm": dm6,
+        "eef_pos_norm": ep3,
+        "grip_norm_by_robot": {"Panda": g2},
+    }
+    stats_doc["normalizer_sha256"] = geom.compute_normalizer_sha256(stats_doc)
+    write_json(r_n.pack / "fit_stats_singletask.json", stats_doc)
+    ckpt_n = r_n.ckpt("motion", 42)
+    ckpt_n.parent.mkdir(parents=True, exist_ok=True)
+    ckpt_n.write_bytes(b"slow_weights")
+    slot_keep = r_n.slow_dir("motion", 42) / ".resume-keep"
+    slot_keep.mkdir(parents=True, exist_ok=True)
+    (slot_keep / "resume_meta.json").write_text(json.dumps({"world_size": 2}), encoding="utf-8")
+    write_json(
+        r_n.slow_dir("motion", 42) / "TRAINING_COMPLETE.json",
+        {
+            "successful_steps": 100,
+            "max_steps": 100,
+            "seed": 42,
+            "target_type": "motion",
+            "allow_tf32": False,
+            "use_csdw_weights": False,
+            "smoke_run": False,
+            "manifest_sha256": msha,
+            "normalizer_sha256": "0" * 64,
+            "final_ckpt_sha256": cluster.sha256_file(ckpt_n),
+        },
+    )
+    sync_n = cluster.HuggingFaceResultsSync(norm_root, "norm", enabled=False, primary=True, warn_only_space=True)
+    with pytest.raises(ValueError, match="normalizer_sha256 mismatch"):
+        pipeline.train_slow(r_n, "motion", 42, sync_n, lambda c: pytest.fail("Should not retrain"))
+    assert slot_keep.is_dir()
+
+    write_json(r_n.pack / "manifest.json", {"tasks": ["Stack_D1"]})
+    with pytest.raises(ValueError, match="missing manifest_sha256"):
+        pipeline.train_slow(r_n, "motion", 42, sync_n, lambda c: pytest.fail("Should not retrain"))
+
+    for k in ("CAF_RELAUNCH_GRACE_S", "CAF_ATTEMPT_ID", "ARNOLD_JOB_ID", "BYTED_JOB_ID", "MLP_TASK_ID", "SLURM_JOB_ID", "VOLCANO_JOB_NAME"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("ARNOLD_TRIAL_ID", "trial_arnold_600")
+    q_v = _make_queue(tmp_path / "arnold_virtual_600", ["0"], run_uuid="old_local")
+    q_v.control.mkdir(parents=True, exist_ok=True)
+    p_cl = q_v.control / "primary.claim"
+    p_cl.write_text("old_tok", encoding="ascii")
+    t_now = [10000.0]
+    os.utime(p_cl, (t_now[0] - 12.0, t_now[0] - 12.0))
+    write_json(
+        q_v.control / "launch.json",
+        dict(run_uuid="u_old12", contract_sha=q_v.contract_sha, job_id="trial_arnold_600", primary_inode=p_cl.stat().st_ino, primary_attempt="old_tok"),
+    )
+    c_old12 = q_v.control / "cancel_u_old12.json"
+    write_json(c_old12, {"cancelled": True})
+    os.utime(c_old12, (t_now[0] - 12.0, t_now[0] - 12.0))
+    orig_time = time.time
+    orig_mono = time.monotonic
+    monkeypatch.setattr(pipeline.time, "time", lambda: t_now[0])
+    monkeypatch.setattr(pipeline.time, "monotonic", lambda: t_now[0])
+    step_i = {"n": 0}
+    orig_wait = q_v.stop.wait
+
+    def _virt_wait(dt=1):
+        step_i["n"] += 1
+        t_now[0] += 50.0
+        if step_i["n"] == 12:
+            p_cl.unlink(missing_ok=True)
+            write_json(
+                q_v.control / "launch.json",
+                dict(run_uuid="u_new600", contract_sha=q_v.contract_sha, job_id="trial_arnold_600", primary_inode=1, primary_attempt="new_tok"),
+            )
+        j1 = q_v.control / "join_1.json"
+        if j1.is_file():
+            jd = read_json(j1)
+            if jd.get("run_uuid") == "u_new600":
+                write_json(
+                    q_v.control / "ready.json",
+                    dict(run_uuid="u_new600", contract_sha=q_v.contract_sha, assets_verified=True, participants={"1": jd["nonce"]}),
+                )
+        return False
+
+    monkeypatch.setattr(q_v.stop, "wait", _virt_wait)
+    try:
+        pipeline.generation_barrier(q_v, 1, 2, timeout=14400)
+    finally:
+        monkeypatch.setattr(q_v.stop, "wait", orig_wait)
+        monkeypatch.setattr(pipeline.time, "time", orig_time)
+        monkeypatch.setattr(pipeline.time, "monotonic", orig_mono)
+    assert q_v.run_uuid == "u_new600"
+
+    import contextlib
+    monkeypatch.setattr(cluster, "check_cli", lambda *a: None)
+    r_fd, w_fd = os.pipe()
+    r_fh = os.fdopen(r_fd, "r", encoding="utf-8", errors="replace")
+
+    class _RealPipeProc:
+        pid = 999999
+
+        def __init__(self):
+            self.stdout = r_fh
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(cluster.subprocess, "Popen", lambda *a, **kw: _RealPipeProc())
+    t_rs0 = time.monotonic()
+    try:
+        cluster.run_streaming(
+            cluster.Command("mg", "dummy_mod", [], 1),
+            {},
+            tmp_path / "leaked_stdout_real_pipe.log",
+            threading.Event(),
+        )
+        elapsed_rs = time.monotonic() - t_rs0
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(w_fd)
+    assert 4.5 <= elapsed_rs < 8.0
+
+    rng_1b_cpu = tmp_path / "rng_1b_cpu.pkl"
+    snap_1b_cpu = slow_mod._snapshot_rng_state()
+    snap_1b_cpu["torch_manual_seed"] = torch.tensor([1], dtype=torch.uint8)
+    torch.save(snap_1b_cpu, rng_1b_cpu)
+    with pytest.raises(ValueError, match="Unusable torch_manual_seed"):
+        slow_mod._verify_rng_pkl(rng_1b_cpu, require_cuda=False)
+
+    rng_1b_cuda = tmp_path / "rng_1b_cuda.pkl"
+    snap_1b_cuda = slow_mod._snapshot_rng_state()
+    snap_1b_cuda["torch_cuda_manual_seed"] = [torch.tensor([1], dtype=torch.uint8)]
+    torch.save(snap_1b_cuda, rng_1b_cuda)
+    with pytest.raises(ValueError, match="Invalid or empty torch_cuda_manual_seed"):
+        slow_mod._verify_rng_pkl(rng_1b_cuda, require_cuda=False)
+
+    opt_nondict_base = SimpleNamespace(
+        param_groups=[dict(name="g0", weight_decay=0.01, params=[p0, p1])],
+        state={
+            p0: dict(step=1, exp_avg=torch.zeros(4), exp_avg_sq=torch.ones(4)),
+            p1: [],
+        },
+    )
+    inner_nd = SimpleNamespace(optimizer=opt_nondict_base, single_partition_of_fp32_groups=[torch.cat([p0, p1])], bf16_partitioned_groups=[[b0, b1]])
+    opt_nd = SimpleNamespace(optimizer=inner_nd, param_groups=[dict(name="g0", weight_decay=0.01, lr=0.09)])
+    with pytest.raises(RuntimeError, match="not a dict"):
+        slow_mod._verify_restored_training_state(
+            SimpleNamespace(), st_dir, {"successful_steps": 1}, SimpleNamespace(named_parameters=lambda: [("w", torch.ones(2))]),
+            opt_nd, sched_ms, 1, 0, False, expected_base_lrs=[0.1],
+        )
+
+    trunc_hdr_zst = zstd.ZstdCompressor().compress(full_tar[: 1024 + 100])
+    a_p.write_bytes(trunc_hdr_zst)
+    s_p.write_text(json.dumps({"archive_sha256": assemble_packs._sha256(a_p)}), encoding="utf-8")
+    assert assemble_packs.archive_dir_covers(arch_dir, missing_mg_tasks=("Stack_D1",), require_files=True) is False
+
+    write_json(r_n.pack / "manifest.json", {"manifest_sha256": msha})
+    (r_n.pack / "fit_stats_singletask.json").unlink()
+    with pytest.raises(FileNotFoundError, match="Missing pack stats"):
+        pipeline.train_slow(r_n, "motion", 42, sync_n, lambda c: pytest.fail("Should not retrain"))
+    assert slot_keep.is_dir()
+    (r_n.pack / "manifest.json").unlink()
+    with pytest.raises(FileNotFoundError, match="Missing pack manifest"):
+        pipeline.train_slow(r_n, "motion", 42, sync_n, lambda c: pytest.fail("Should not retrain"))
+    assert slot_keep.is_dir()
