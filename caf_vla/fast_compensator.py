@@ -1221,13 +1221,17 @@ def compute_stage2_fast_loss(
     assert out["r_mix_std"].shape == (B, 6), f"Bad r_mix_std shape: {tuple(out['r_mix_std'].shape)}"
     assert out["q_logit"].shape == (B,), f"Bad q_logit shape: {tuple(out['q_logit'].shape)}"
     w = w_valid.float()
-    assert bool(torch.isfinite(w).all()) and bool(((w >= 0.0) & (w <= 1.0)).all()), "Invalid w_valid values!"
     valid_mask = w > 0.0
-    if bool(valid_mask.any()):
-        assert bool(
-            torch.isfinite(r_target_std[valid_mask]).all()
-        ), "Non-finite r_target_std on valid samples!"
-        assert bool(torch.isfinite(z_star[valid_mask]).all()), "Non-finite z_star on valid samples!"
+    w_ok, r_ok, z_ok = torch.stack(
+        [
+            torch.isfinite(w).all() & ((w >= 0.0) & (w <= 1.0)).all(),
+            ((~valid_mask[:, None]) | torch.isfinite(r_target_std)).all(),
+            ((~valid_mask) | torch.isfinite(z_star)).all(),
+        ]
+    ).tolist()
+    assert w_ok, "Invalid w_valid values!"
+    assert r_ok, "Non-finite r_target_std on valid samples!"
+    assert z_ok, "Non-finite z_star on valid samples!"
     denom = w.sum().clamp(min=1.0)
     z = torch.where(valid_mask, z_star.float(), torch.zeros_like(z_star.float())).clamp(0.0, 1.0)
     r_tar = torch.where(
@@ -1327,8 +1331,20 @@ class ModelEMA:
             if self.use_warmup
             else self.decay
         )
-        for sp, mp in zip(self.shadow.parameters(), model.parameters()):
-            sp.data.mul_(d).add_(mp.data, alpha=1.0 - d)
+        s_params = [p.data for p in self.shadow.parameters()]
+        m_params = [p.data for p in model.parameters()]
+        if s_params:
+            ref_dev = s_params[0].device
+            ref_dt = s_params[0].dtype
+            if len(s_params) == len(m_params) and all(
+                sp.device == ref_dev and mp.device == ref_dev and sp.dtype == ref_dt and mp.dtype == ref_dt
+                for sp, mp in zip(s_params, m_params)
+            ):
+                torch._foreach_mul_(s_params, d)
+                torch._foreach_add_(s_params, m_params, alpha=1.0 - d)
+            else:
+                for sp, mp in zip(s_params, m_params):
+                    sp.mul_(d).add_(mp, alpha=1.0 - d)
         for sb, mb in zip(self.shadow.buffers(), model.buffers()):
             sb.copy_(mb)
 

@@ -268,11 +268,13 @@ def anchor_batches(episode_lengths, rng, batch_size=64):
 
 
 def optimizer_step(model, optimizer, loss, grad_clip_norm=GRAD_CLIP_NORM):
-    if not torch.isfinite(loss):
+    loss_val = float(loss.detach().item())
+    if not math.isfinite(loss_val):
         raise FloatingPointError("Non-finite A2C2 loss")
     loss.backward()
     torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip_norm, error_if_nonfinite=True)
     optimizer.step()
+    return loss_val
 
 
 def prepare_data(pack, anchor, *, smoke=False):
@@ -414,8 +416,7 @@ def main():
                 target=torch.as_tensor(y[current], device=device),
                 mask=torch.as_tensor(arm_active[current], device=device),
             )
-            optimizer_step(model, optimizer, loss)
-            running_loss += float(loss.detach().item())
+            running_loss += optimizer_step(model, optimizer, loss)
             n_log += 1
             if step % log_every == 0 or step == steps:
                 rec = {"step": step, "loss": round(running_loss / max(n_log, 1), 6)}
