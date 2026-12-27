@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -596,6 +597,32 @@ def test_codex_p0_p1_p2_guards(tmp_path, monkeypatch):
     lines = [f"line-{i:06d}-" + ("x" * 120) + "\n" for i in range(1500)]
     big_log.write_text("".join(lines), encoding="utf-8")
     assert cluster._read_tail_lines(big_log, max_lines=200, chunk_size=4096) == "".join(lines[-200:])
+
+    q_safe = _make_queue(tmp_path / "no_self_kill", ["0"])
+    sync_off2 = cluster.HuggingFaceResultsSync(q_safe.root, "nosk", enabled=False, primary=True)
+    sync_off2.request_sweep(q_safe, lambda: (_ for _ in ()).throw(OSError("transient nas")))
+    assert not q_safe.stop.is_set()
+    assert sync_off2.fatal is None
+
+    lost_events = []
+    utime_calls = {"n": 0}
+    orig_utime = os.utime
+
+    def _flaky_utime(p, times=None, *a, **kw):
+        utime_calls["n"] += 1
+        if utime_calls["n"] <= 3:
+            raise OSError("transient stale nfs handle")
+        return orig_utime(p, times, *a, **kw)
+
+    monkeypatch.setattr(os, "utime", _flaky_utime)
+    with cluster.claim(tmp_path / "flaky.claim", stale_after=60, interval=0.05, on_lost=lambda: lost_events.append(1)) as lse:
+        assert lse
+        deadline = time.monotonic() + 3.0
+        while utime_calls["n"] < 4 and time.monotonic() < deadline:
+            time.sleep(0.05)
+    assert utime_calls["n"] >= 4
+    assert not lost_events
+
 
 
 

@@ -2073,13 +2073,18 @@ def _log_summary_wandb(root, summary, winner, include_csdw):
 
 
 def heartbeat(queue, sync, event, prune):
+    if not getattr(sync, "enabled", False):
+        return
     while not event.is_set():
         try:
             sync.request_sweep(queue, prune)
-        except Exception as exc:
+        except PermissionError as exc:
             sync.fatal = exc
-            queue.cancel()
+            if queue is not None:
+                queue.cancel()
             return
+        except Exception as exc:
+            print(f"[HEARTBEAT WARN] Transient sweep failure (training continues): {exc}", file=sys.stderr, flush=True)
         event.wait(900)
 
 
@@ -4074,15 +4079,19 @@ def watch_cancellation(queue, finished, *, is_helper=False):
             else:
                 try:
                     active = read_json(launch_path)
-                except (OSError, ValueError):
-                    active = {}
-                primary_gone = active.get("run_uuid") != queue.run_uuid or (
-                    bool(active.get("primary_inode")) and _primary_claim_is_dead(queue.control, active)
-                )
+                    primary_gone = active.get("run_uuid") != queue.run_uuid or (
+                        bool(active.get("primary_inode")) and _primary_claim_is_dead(queue.control, active)
+                    )
+                except OSError:
+                    if finished.wait(1):
+                        return
+                    continue
+                except ValueError:
+                    primary_gone = True
             if primary_gone:
                 if dead_since is None:
                     dead_since = time.monotonic()
-                elif time.monotonic() - dead_since > 120.0:
+                elif time.monotonic() - dead_since > 600.0:
                     queue.stop.set()
                     return
             else:
@@ -4325,8 +4334,9 @@ def main(argv=None):
             total_nodes = args.gpus // len(queue.ids)
             if primary:
                 sync.preflight_verify()
-                reporter = threading.Thread(target=heartbeat, args=(queue, sync, finished, prune), daemon=True)
-                reporter.start()
+                if sync.enabled:
+                    reporter = threading.Thread(target=heartbeat, args=(queue, sync, finished, prune), daemon=True)
+                    reporter.start()
                 queue.run("assets", {"download": lambda run: run(download)}, refresh=True,
                           outputs=lambda _: [contract_path])
                 if will_assemble_packs and not _all_packs_prematerialized(recipes, eval_deferred=False):

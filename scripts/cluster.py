@@ -1134,6 +1134,13 @@ class HuggingFaceResultsSync:
             self.send_many(chain(paths, self._published(final)), drain=True)
 
     def request_sweep(self, queue, prune):
+        if not self.enabled:
+            try:
+                prune()
+            except Exception as exc:
+                print(f"[SYNC WARN] Local prune skipped after transient error: {exc}", file=sys.stderr, flush=True)
+            return
+
         def deliver():
             try:
                 while True:
@@ -1146,10 +1153,14 @@ class HuggingFaceResultsSync:
                     if self.enabled:
                         self.send_many(chain(paths, self._published(False)), drain=True)
                     prune()
+            except PermissionError as exc:
+                self.fatal = exc
+                if queue is not None:
+                    queue.cancel()
             except Exception as exc:
-                if not isinstance(self.fatal, PermissionError):
-                    self.fatal = exc
-                queue.cancel()
+                print(f"[SYNC WARN] Background sweep error (training continues): {exc}", file=sys.stderr, flush=True)
+                with self.snapshot_lock:
+                    self.delivery = None
 
         with self.snapshot_lock:
             paths = self.snapshot()
@@ -1535,7 +1546,8 @@ def run_streaming(command, env, log, cancelled):
     env = dict(env, PATH=str(ROOT / f".venv_{command.venv}" / "bin") + os.pathsep + env.get("PATH", ""))
     if cancelled.is_set():
         raise InterruptedError(command.module)
-    with log.open("a", encoding="utf-8", newline="\n") as out:
+    out = log.open("a", encoding="utf-8", newline="\n")
+    try:
         proc = subprocess.Popen(
             command.argv(env),
             env=env,
@@ -1550,9 +1562,21 @@ def run_streaming(command, env, log, cancelled):
         try:
 
             def drain():
+                log_warned = False
                 for line in proc.stdout:
-                    out.write(redact(line))
-                    out.flush()
+                    txt = redact(line)
+                    try:
+                        out.write(txt)
+                        out.flush()
+                        log_warned = False
+                    except OSError as exc:
+                        if not log_warned:
+                            print(
+                                f"[LOG WARN] Transient error writing {log.name} (training continues): {exc}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            log_warned = True
 
             with ThreadPoolExecutor(1) as reader:
                 stream = reader.submit(drain)
@@ -1569,6 +1593,9 @@ def run_streaming(command, env, log, cancelled):
                 raise RuntimeError(f"{command.module} failed. See {log}")
         finally:
             proc.stdout.close()
+    finally:
+        with contextlib.suppress(OSError):
+            out.close()
 
 
 _LEASE_GUARD_LOCKS_META = threading.Lock()
@@ -1718,11 +1745,47 @@ def claim(path, stale_after=600, interval=30, on_lost=None, token=None):
     stop = threading.Event()
 
     def renew():
+        transient_errs = 0
         while not stop.wait(interval):
             try:
                 with lease.fence():
                     os.utime(path, None)
-            except (OSError, RuntimeError):
+                transient_errs = 0
+            except LeaseLost:
+                if stop.wait(2.0):
+                    return
+                try:
+                    still_ours = _owns_inode(path, lease.inode, lease.attempt_id)
+                except OSError as exc:
+                    transient_errs += 1
+                    print(
+                        f"[LEASE WARN] Transient NAS error checking {path.name} ({transient_errs}/10): {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    if transient_errs < 10:
+                        continue
+                    still_ours = False
+                if still_ours:
+                    transient_errs = 0
+                    continue
+                lease.lost.set()
+                if on_lost:
+                    on_lost()
+                return
+            except OSError as exc:
+                transient_errs += 1
+                print(
+                    f"[LEASE WARN] Transient NAS error renewing {path.name} ({transient_errs}/10): {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                if transient_errs >= 10:
+                    lease.lost.set()
+                    if on_lost:
+                        on_lost()
+                    return
+            except RuntimeError:
                 lease.lost.set()
                 if on_lost:
                     on_lost()
