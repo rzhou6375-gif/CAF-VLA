@@ -355,7 +355,7 @@ def main(argv=None):
     parser.add_argument("--mg-only", action="store_true")
     parser.add_argument("--skip-sha", action="store_true")
     args = parser.parse_args(argv)
-    archive_root = _resolve_archive_root(args.archive_root)
+    archive_root = _resolve_archive_root(args.archive_root, require_rc=not args.mg_only)
     mg_dir = archive_root / "mg12"
     rc_dir = archive_root / "rc24_shards"
     did_work = False
@@ -363,7 +363,9 @@ def main(argv=None):
         for ap in sorted(mg_dir.glob("*.tar.zst")):
             unpack_mg12_archive(ap, args.out_root, verify_sha=not args.skip_sha)
             did_work = True
-    if (not args.mg_only) and rc_dir.is_dir():
+    if not args.mg_only:
+        if not rc_dir.is_dir():
+            raise FileNotFoundError(f"Missing rc24_shards/ under {archive_root}")
         assemble_rc_from_shards(
             rc_dir,
             args.out_root,

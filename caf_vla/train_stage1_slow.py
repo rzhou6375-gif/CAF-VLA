@@ -397,21 +397,52 @@ def _managed_resume_target(link, *, retries: int = 3, retry_delay: float = 0.2):
     return target
 
 
-def _slot_has_meta_or_unknown(slot) -> bool:
+def _is_checkpoint_artifact_name(name: str) -> bool:
+    low = name.lower()
+    if low in ("resume_meta.json", "model.safetensors", "pytorch_model.bin", "optimizer.bin"):
+        return True
+    if low.endswith(("model_states.pt", "optim_states.pt")):
+        return True
+    if low.startswith("random_states_") and low.endswith(".pkl"):
+        return True
+    if low.startswith("custom_checkpoint_") and low.endswith(".pkl"):
+        return True
+    return False
+
+
+def _slot_has_meta_or_unknown(slot, *, protect_artifacts: bool = True) -> bool:
     meta_p = slot / "resume_meta.json"
     if _is_real_path(slot):
         try:
             st = _lstat_or_none(meta_p)
-            return st is not None
+            if st is not None:
+                return True
         except OSError:
             return True
-    try:
-        return bool(meta_p.is_file() or meta_p.exists())
-    except OSError:
-        return True
+    else:
+        try:
+            if meta_p.is_file() or meta_p.exists():
+                return True
+        except OSError:
+            return True
+    if protect_artifacts:
+        try:
+            for p in slot.rglob("*"):
+                if _is_checkpoint_artifact_name(p.name):
+                    return True
+        except OSError:
+            return True
+    return False
 
 
-def _validate_resume_slot_files(slot: Path, rmeta: dict, *, expected_world_size: Optional[int] = None, no_deepspeed: bool = False) -> None:
+def _validate_resume_slot_files(
+    slot: Path,
+    rmeta: dict,
+    *,
+    expected_world_size: Optional[int] = None,
+    no_deepspeed: bool = False,
+    require_in_manifest: bool = False,
+) -> None:
     if not isinstance(rmeta, dict):
         raise ValueError("resume_meta.json must be a JSON object")
     files = rmeta.get("slot_files")
@@ -433,26 +464,32 @@ def _validate_resume_slot_files(slot: Path, rmeta: dict, *, expected_world_size:
         norm_files.append(rel_p.as_posix())
     if expected_world_size is not None:
         ws = int(expected_world_size)
-        if not any(Path(f).name.startswith("custom_checkpoint_") and f.endswith(".pkl") for f in norm_files):
+        check_files = set(norm_files)
+        if not require_in_manifest:
+            for dp in slot_res.rglob("*"):
+                if dp.is_file() and (not dp.is_symlink()) and dp.stat().st_size > 0:
+                    check_files.add(dp.relative_to(slot_res).as_posix())
+        if not any(Path(f).name.startswith("custom_checkpoint_") and f.endswith(".pkl") for f in check_files):
             raise RuntimeError("Resume slot missing registered LR scheduler checkpoint (custom_checkpoint_*.pkl)")
         for r_idx in range(ws):
             rng_name = f"random_states_{r_idx}.pkl"
-            if not any(f == rng_name or f.endswith("/" + rng_name) for f in norm_files):
+            if not any(f == rng_name or f.endswith("/" + rng_name) for f in check_files):
                 raise RuntimeError(f"Resume slot missing per-rank RNG file: {rng_name}")
         if not no_deepspeed:
-            if not any(f.endswith("model_states.pt") for f in norm_files):
+            if not any(f.endswith("model_states.pt") for f in check_files):
                 raise RuntimeError("DeepSpeed resume slot missing model_states.pt")
-            opt_shards = {f for f in norm_files if f.endswith("optim_states.pt")}
+            opt_shards = {f for f in check_files if f.endswith("optim_states.pt")}
             if len(opt_shards) < ws:
                 raise RuntimeError(
                     f"DeepSpeed resume slot has {len(opt_shards)} optim_states.pt shard(s), expected at least {ws}"
                 )
         else:
             has_model = any(
-                Path(f).name in ("model.safetensors", "pytorch_model.bin") or f.endswith((".safetensors", ".bin", ".pt"))
-                for f in norm_files
+                (Path(f).name in ("model.safetensors", "pytorch_model.bin")
+                 or (f.endswith((".safetensors", ".bin", ".pt")) and "optim" not in Path(f).name.lower()))
+                for f in check_files
             )
-            has_opt = any("optimizer" in Path(f).name.lower() or "optim" in Path(f).name.lower() for f in norm_files)
+            has_opt = any("optimizer" in Path(f).name.lower() or "optim" in Path(f).name.lower() for f in check_files)
             if not (has_model and has_opt):
                 raise RuntimeError("DDP resume slot missing model or optimizer state files")
 
@@ -598,18 +635,28 @@ def _verify_restored_training_state(
     opt_state = getattr(base_opt, "state", None)
     if not isinstance(opt_state, dict) or len(opt_state) == 0:
         raise RuntimeError("Restored optimizer state is empty after load_state")
+    matched_succ_step = False
     for idx_s, st_entry in enumerate(opt_state.values()):
         if not isinstance(st_entry, dict):
             continue
         st_step = st_entry.get("step")
         if st_step is not None:
             step_val = int(round(float(st_step.item()))) if torch.is_tensor(st_step) else int(round(float(st_step)))
-            if step_val != succ:
-                raise RuntimeError(f"Restored optimizer state[{idx_s}].step={step_val} != successful_steps={succ}")
+            if not no_deepspeed:
+                if step_val != succ:
+                    raise RuntimeError(f"Restored optimizer state[{idx_s}].step={step_val} != successful_steps={succ}")
+                matched_succ_step = True
+            else:
+                if not (0 < step_val <= succ):
+                    raise RuntimeError(f"Restored DDP optimizer state[{idx_s}].step={step_val} out of (0, {succ}]")
+                if step_val == succ:
+                    matched_succ_step = True
         for k_m in ("exp_avg", "exp_avg_sq"):
             t_m = st_entry.get(k_m)
             if t_m is None or (not torch.is_tensor(t_m)) or t_m.dtype != torch.float32 or (not bool(torch.isfinite(t_m).all().item())):
                 raise RuntimeError(f"Restored optimizer state[{idx_s}].{k_m} invalid (dtype={getattr(t_m, 'dtype', None)})")
+    if not matched_succ_step:
+        raise RuntimeError(f"No restored optimizer state entry matched successful_steps={succ}")
     if not no_deepspeed:
         fp32_parts = getattr(inner_opt, "single_partition_of_fp32_groups", None)
         if not isinstance(fp32_parts, (list, tuple)) or len(fp32_parts) == 0:
@@ -667,7 +714,7 @@ def _retire_slot(slot):
         directory.rmdir()
 
 
-def publish_resume(staging, link):
+def publish_resume(staging, link, *, expected_world_size: Optional[int] = None, no_deepspeed: bool = False):
     from scripts.cluster import job_fence
 
     old = _managed_resume_target(link)
@@ -681,7 +728,17 @@ def publish_resume(staging, link):
     if not isinstance(meta_doc, dict):
         raise ValueError("Incomplete resume slot metadata")
     if "slot_files" in meta_doc:
-        _validate_resume_slot_files(staging, meta_doc)
+        exp_ws = expected_world_size
+        if exp_ws is None and type(meta_doc.get("world_size")) is int and meta_doc["world_size"] > 0:
+            exp_ws = int(meta_doc["world_size"])
+        eff_no_ds = bool(no_deepspeed or meta_doc.get("no_deepspeed", False) or meta_doc.get("smoke_run", False))
+        _validate_resume_slot_files(
+            staging,
+            meta_doc,
+            expected_world_size=exp_ws,
+            no_deepspeed=eff_no_ds,
+            require_in_manifest=True,
+        )
     for directory, subdirs, files in os.walk(staging, topdown=False):
         folder = Path(directory)
         if any((folder / name).is_symlink() for name in files + subdirs):
@@ -716,12 +773,27 @@ def discard_resume(out_dir):
             _retire_slot(target)
 
 
-def retire_interrupted_saves(out_dir):
+def retire_interrupted_saves(out_dir, *, protected_slot=None):
     current = _managed_resume_target(out_dir / "resume_state")
+    if protected_slot is not None:
+        prot_res = protected_slot.resolve() if hasattr(protected_slot, "resolve") else protected_slot
+        if current is None or current != prot_res:
+            return
+    completed = False
+    try:
+        completed = (out_dir / "TRAINING_COMPLETE.json").is_file()
+    except OSError:
+        completed = False
+    protect_artifacts = (protected_slot is None) and (current is None) and (not completed)
+    protected_targets = set()
+    if current is not None:
+        protected_targets.add(current)
+    if protected_slot is not None:
+        protected_targets.add(protected_slot.resolve() if hasattr(protected_slot, "resolve") else protected_slot)
     for slot in out_dir.glob(".resume-*"):
-        if slot.is_symlink() or not slot.is_dir() or (current is not None and slot.resolve() == current):
+        if slot.is_symlink() or not slot.is_dir() or slot.resolve() in protected_targets:
             continue
-        if _slot_has_meta_or_unknown(slot):
+        if _slot_has_meta_or_unknown(slot, protect_artifacts=protect_artifacts):
             continue
         marker = slot / _RESUME_STAGING_MARKER
         try:
@@ -730,7 +802,7 @@ def retire_interrupted_saves(out_dir):
         except OSError:
             continue
         files = list(slot.rglob("*"))
-        if any(p.name == "resume_meta.json" for p in files):
+        if any(p.name == "resume_meta.json" or (protect_artifacts and _is_checkpoint_artifact_name(p.name)) for p in files):
             continue
         if any(p.is_symlink() or not p.resolve().is_relative_to(slot.resolve()) for p in files):
             raise RuntimeError("Unexpected link in interrupted resume slot")
@@ -743,53 +815,65 @@ def retire_interrupted_saves(out_dir):
         slot.rmdir()
 
 
-def save_resume(accelerator, out_dir, meta):
+def save_resume(accelerator, out_dir, meta, *, no_deepspeed: bool = False):
     from scripts.cluster import job_fence
 
     tag = [uuid.uuid4().hex if accelerator.is_main_process else None]
     if dist.is_initialized():
         dist.broadcast_object_list(tag, src=0)
     staging = out_dir / (".resume-" + tag[0])
-    with host_save_lock() if accelerator.is_main_process else nullcontext():
-        prep_err = None
-        if accelerator.is_main_process:
-            try:
-                with job_fence():
-                    staging.mkdir()
-                    (staging / _RESUME_STAGING_MARKER).write_text(staging.name, encoding="utf-8")
-            except BaseException as exc:
-                prep_err = f"save_resume staging init failed: {type(exc).__name__}: {exc}"
+    lock_cm = None
+    prep_err = None
+    if accelerator.is_main_process:
+        try:
+            lock_cm = host_save_lock()
+            lock_cm.__enter__()
+            with job_fence():
+                staging.mkdir()
+                (staging / _RESUME_STAGING_MARKER).write_text(staging.name, encoding="utf-8")
+        except BaseException as exc:
+            prep_err = f"save_resume staging init failed: {type(exc).__name__}: {exc}"
+    try:
         _sync_rank_error(prep_err)
         accelerator.wait_for_everyone()
-        save_err = None
-        try:
-            accelerator.save_state(str(staging))
-        except BaseException as exc:
-            save_err = f"save_resume save_state failed: {type(exc).__name__}: {exc}"
-        _sync_rank_error(save_err)
+        accelerator.save_state(str(staging))
         accelerator.wait_for_everyone()
         pub_err = None
         if accelerator.is_main_process:
             try:
-                with job_fence():
-                    meta["slot_files"] = [
-                        str(p.relative_to(staging))
-                        for p in staging.rglob("*")
-                        if p.is_file() and p.name != _RESUME_STAGING_MARKER
-                    ]
-                    if not meta["slot_files"]:
-                        raise RuntimeError("Empty resume export")
-                    tmp_meta = staging / f".resume_meta.{uuid.uuid4().hex[:8]}.tmp"
-                    try:
-                        tmp_meta.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+                meta["slot_files"] = [
+                    str(p.relative_to(staging))
+                    for p in staging.rglob("*")
+                    if p.is_file() and p.name != _RESUME_STAGING_MARKER
+                ]
+                if not meta["slot_files"]:
+                    raise RuntimeError("Empty resume export")
+                if no_deepspeed:
+                    meta.setdefault("no_deepspeed", True)
+                exp_ws = int(meta["world_size"]) if (type(meta.get("world_size")) is int and meta["world_size"] > 0) else None
+                eff_no_ds = bool(no_deepspeed or meta.get("no_deepspeed", False) or meta.get("smoke_run", False))
+                _validate_resume_slot_files(
+                    staging,
+                    meta,
+                    expected_world_size=exp_ws,
+                    no_deepspeed=eff_no_ds,
+                    require_in_manifest=True,
+                )
+                tmp_meta = staging / f".resume_meta.{uuid.uuid4().hex[:8]}.tmp"
+                try:
+                    tmp_meta.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+                    with job_fence():
                         os.replace(tmp_meta, staging / "resume_meta.json")
-                    finally:
-                        tmp_meta.unlink(missing_ok=True)
-                    publish_resume(staging, out_dir / "resume_state")
+                finally:
+                    tmp_meta.unlink(missing_ok=True)
+                publish_resume(staging, out_dir / "resume_state")
             except BaseException as exc:
                 pub_err = f"save_resume publish failed: {type(exc).__name__}: {exc}"
         _sync_rank_error(pub_err)
         accelerator.wait_for_everyone()
+    finally:
+        if lock_cm is not None:
+            lock_cm.__exit__(None, None, None)
 
 
 def main() -> None:
@@ -1047,24 +1131,27 @@ def main() -> None:
     set_seed(args.seed)
     out_dir = Path(args.output_dir)
     ckpt_dir = out_dir / "checkpoints"
-    if (out_dir / "TRAINING_COMPLETE.json").exists():
-        raise FileExistsError("This training run is complete")
-    discovery_payload = [None, None]
+    discovery_payload = [None, None, False]
     if accelerator.is_main_process:
         try:
-            ckpt_dir.mkdir(parents=True, exist_ok=True)
-            if args.resume_from_state_dir is None:
-                with host_save_lock(), job_fence():
-                    found_slot = discover_resume_state(
-                        out_dir, resume_save_every_steps=args.resume_save_every_steps
-                    )
-                    retire_interrupted_saves(out_dir)
-                if found_slot is not None:
-                    discovery_payload[0] = str(found_slot)
+            if (out_dir / "TRAINING_COMPLETE.json").exists():
+                discovery_payload[2] = True
+            else:
+                ckpt_dir.mkdir(parents=True, exist_ok=True)
+                if args.resume_from_state_dir is None:
+                    with host_save_lock(), job_fence():
+                        found_slot = discover_resume_state(
+                            out_dir, resume_save_every_steps=args.resume_save_every_steps
+                        )
+                        retire_interrupted_saves(out_dir, protected_slot=found_slot)
+                    if found_slot is not None:
+                        discovery_payload[0] = str(found_slot)
         except BaseException as exc:
             discovery_payload[1] = f"{type(exc).__name__}: {exc}"
     if dist.is_initialized():
         dist.broadcast_object_list(discovery_payload, src=0)
+    if discovery_payload[2]:
+        raise FileExistsError("This training run is complete")
     if discovery_payload[1] is not None:
         raise RuntimeError(discovery_payload[1])
     if args.resume_from_state_dir is None and discovery_payload[0] is not None:
@@ -1298,22 +1385,24 @@ def main() -> None:
             accelerator.wait_for_everyone()
             res_src = Path(args.resume_from_state_dir)
             req_nastk = os.environ.get("CAF_REQUIRE_NASTK", "0").strip() == "1"
-            use_direct_resume = False
-            if not req_nastk and res_src.exists():
+            use_direct_flag = [False]
+            if accelerator.is_main_process and (not req_nastk) and res_src.exists():
                 try:
                     cache_root = _local_cache_root()
                     cache_root.mkdir(parents=True, exist_ok=True)
                     need_b = _dir_size_bytes(res_src.resolve())
                     free_b = shutil.disk_usage(cache_root).free
                     if free_b < max(2 * need_b, 20 << 30):
-                        use_direct_resume = True
-                        if accelerator.is_main_process:
-                            print(
-                                f"[WARN] Local cache free {free_b / (1024**3):.1f} GiB < 2x resume_state {need_b / (1024**3):.1f} GiB; loading resume_state directly from {res_src}.",
-                                flush=True,
-                            )
+                        use_direct_flag[0] = True
+                        print(
+                            f"[WARN] Local cache free {free_b / (1024**3):.1f} GiB < 2x resume_state {need_b / (1024**3):.1f} GiB; loading resume_state directly from {res_src}.",
+                            flush=True,
+                        )
                 except OSError:
                     pass
+            if dist.is_initialized():
+                dist.broadcast_object_list(use_direct_flag, src=0)
+            use_direct_resume = bool(use_direct_flag[0])
             stage_err = None
             res_p = None
             try:
@@ -1587,6 +1676,7 @@ def main() -> None:
                             "attempted_steps": attempted_steps,
                             "skipped_steps": skipped_steps,
                         },
+                        no_deepspeed=bool(args.no_deepspeed),
                     )
                 if successful_steps == max_steps:
                     accelerator.wait_for_everyone()

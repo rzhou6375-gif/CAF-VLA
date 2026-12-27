@@ -1604,6 +1604,7 @@ def run_streaming(command, env, log, cancelled):
 
 _LEASE_GUARD_LOCKS_META = threading.Lock()
 _LEASE_GUARD_LOCKS = {}
+_LEASE_GUARD_LOCAL = threading.local()
 
 
 @contextlib.contextmanager
@@ -1612,6 +1613,13 @@ def _lease_guard(path):
     guard_dir.mkdir(parents=True, exist_ok=True)
     guard_path = (guard_dir / "dir.guard").resolve()
     key = str(guard_path)
+    held = getattr(_LEASE_GUARD_LOCAL, "held", None)
+    if held is None:
+        held = set()
+        _LEASE_GUARD_LOCAL.held = held
+    if key in held:
+        yield
+        return
     with _LEASE_GUARD_LOCKS_META:
         tlock = _LEASE_GUARD_LOCKS.get(key)
         if tlock is None:
@@ -1623,9 +1631,11 @@ def _lease_guard(path):
 
             guard.seek(0)
             msvcrt.locking(guard.fileno(), msvcrt.LK_LOCK, 1)
+            held.add(key)
             try:
                 yield
             finally:
+                held.discard(key)
                 guard.seek(0)
                 with contextlib.suppress(OSError):
                     msvcrt.locking(guard.fileno(), msvcrt.LK_UNLCK, 1)
@@ -1638,7 +1648,11 @@ def _lease_guard(path):
             except OSError as exc:
                 if exc.errno not in (errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOSYS):
                     raise
-            yield
+            held.add(key)
+            try:
+                yield
+            finally:
+                held.discard(key)
 
 
 def _owns_inode(path, expected_ino, token):
@@ -1836,6 +1850,8 @@ def verify_job_outputs(done, expected_contract=None, inputs_sha=None):
     root = done.parents[2]
     try:
         record = read_json(done)
+        if not isinstance(record, dict):
+            return False
         if expected_contract is not None and record.get("contract_sha") != expected_contract:
             return False
         if inputs_sha is not None and record.get("inputs_sha") != inputs_sha:

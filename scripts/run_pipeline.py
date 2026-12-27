@@ -2496,6 +2496,8 @@ def _resolve_train_only_schedule(
                 raise RuntimeError("Cluster launch.json contract_sha mismatch")
             if isinstance(ldoc.get("fast_schedule"), bool):
                 launch_fast = ldoc["fast_schedule"]
+            elif require_launch:
+                raise RuntimeError(f"Cluster launch.json missing boolean fast_schedule: {ldoc.get('fast_schedule')!r}")
             raw_w = ldoc.get("rc_job_widths")
             if isinstance(raw_w, dict) and all(
                 k in raw_w and isinstance(raw_w[k], int) and (not isinstance(raw_w[k], bool)) and raw_w[k] in (2, 4, 8)
@@ -2527,11 +2529,25 @@ def _resolve_train_only_schedule(
             except OSError as exc:
                 raise RuntimeError(f"Cannot inspect existing resume_meta.json for {rc_t}/{k}: {exc}") from exc
             if has_rm:
-                try:
-                    rm_doc = read_json(rm_p)
-                    ws = int(rm_doc.get("world_size", 0)) if isinstance(rm_doc, dict) else 0
-                except (OSError, ValueError, TypeError):
-                    ws = 0
+                rm_doc = None
+                rm_exc = None
+                for _att in range(5):
+                    try:
+                        cand_rm = read_json(rm_p)
+                        if not isinstance(cand_rm, dict):
+                            raise ValueError("resume_meta.json must be a JSON object")
+                        rm_doc = cand_rm
+                        break
+                    except (OSError, ValueError, TypeError) as exc:
+                        rm_exc = exc
+                        if _att < 4:
+                            time.sleep(0.1)
+                if rm_doc is None:
+                    raise RuntimeError(
+                        f"Failed to read existing resume_meta.json for {rc_t}/{k} at {rm_p}: {rm_exc}"
+                    ) from rm_exc
+                ws = rm_doc.get("world_size", 0)
+                ws = int(ws) if (isinstance(ws, int) and not isinstance(ws, bool)) else 0
                 if ws in (2, 4, 8):
                     if ws > local_gpus or (local_gpus % ws != 0):
                         raise ValueError(
@@ -3928,16 +3944,16 @@ def _current_job_id():
 
 def _primary_claim_is_dead(control, active):
     primary_claim = control / "primary.claim"
-    if not primary_claim.is_file():
-        return True
     try:
+        if not primary_claim.is_file():
+            return True
         if time.time() - primary_claim.stat().st_mtime > 600.0:
             return True
+        if active.get("primary_inode") and not _owns_inode(
+            primary_claim, active.get("primary_inode"), active.get("primary_attempt")
+        ):
+            return True
     except OSError:
-        return True
-    if active.get("primary_inode") and not _owns_inode(
-        primary_claim, active.get("primary_inode"), active.get("primary_attempt")
-    ):
         return True
     return False
 
@@ -4106,7 +4122,8 @@ def generation_barrier(
                 if time.monotonic() > deadline or queue.stop.wait(1):
                     raise TimeoutError("Waiting for the current primary asset check")
                 continue
-            if _safe_exists(done_p):
+            done_doc_cur = _safe_read_dict(done_p)
+            if done_doc_cur is not None:
                 if current == queue.run_uuid:
                     raise RuntimeError("Primary finished before helper exited generation barrier")
                 if time.monotonic() > deadline or queue.stop.wait(1):
@@ -4203,7 +4220,7 @@ def watch_cancellation(queue, finished, *, is_helper=False):
                     if launch_path.is_file():
                         active = read_json(launch_path)
                         if isinstance(active, dict) and active.get("run_uuid") == queue.run_uuid:
-                            if (not active.get("primary_inode")) or (not _primary_claim_is_dead(queue.control, active)):
+                            if not _primary_claim_is_dead(queue.control, active):
                                 primary_ok = True
                 except (OSError, ValueError, TypeError):
                     primary_ok = False
@@ -4216,7 +4233,7 @@ def watch_cancellation(queue, finished, *, is_helper=False):
             return
 
 
-def _find_packs_archive_dir(data, *, require_rc=True):
+def _find_packs_archive_dir(data, *, require_rc=True, require_mg=True, require_files=False):
     cands = []
     env_arch = os.environ.get("CAF_PACKS_ARCHIVE_DIR", "").strip()
     if env_arch:
@@ -4244,13 +4261,15 @@ def _find_packs_archive_dir(data, *, require_rc=True):
         if not cand.is_dir():
             continue
         for sub in (cand, cand / "v63_hw_egl_256"):
-            has_mg = (sub / "mg12").is_dir()
-            has_rc = (sub / "rc24_shards").is_dir()
-            if has_mg and ((not require_rc) or has_rc):
+            mg_dir = sub / "mg12"
+            rc_dir = sub / "rc24_shards"
+            has_mg = mg_dir.is_dir() and ((not require_files) or any(mg_dir.glob("*.tar.zst")))
+            has_rc = rc_dir.is_dir() and ((not require_files) or any(rc_dir.glob("*.tar.zst")))
+            if (has_mg or has_rc) and ((not require_mg) or has_mg) and ((not require_rc) or has_rc):
                 return sub
-            if (has_mg or has_rc) and partial_match is None:
+            if has_mg and partial_match is None:
                 partial_match = sub
-    return None if require_rc else partial_match
+    return None if (require_rc or not require_mg) else partial_match
 
 
 def _all_packs_prematerialized(recipes, *, eval_deferred=False):
@@ -4306,8 +4325,21 @@ def main(argv=None):
         (args.train_only or args.eval_deferred)
         and _all_packs_prematerialized(recipes, eval_deferred=args.eval_deferred)
     )
+    need_mg_arch = any(
+        (not r_pk.rc) and (not _all_packs_prematerialized({t_pk: r_pk}, eval_deferred=False))
+        for t_pk, r_pk in recipes.items()
+    )
+    need_rc_arch = any(
+        r_pk.rc and (not _all_packs_prematerialized({t_pk: r_pk}, eval_deferred=False))
+        for t_pk, r_pk in recipes.items()
+    )
     packs_archive_dir = (
-        _find_packs_archive_dir(data, require_rc=(not args.mg_only))
+        _find_packs_archive_dir(
+            data,
+            require_rc=need_rc_arch,
+            require_mg=need_mg_arch,
+            require_files=True,
+        )
         if (args.train_only and (not args.smoke) and (not packs_prematerialized))
         else None
     )
@@ -4600,11 +4632,13 @@ def main(argv=None):
                             break
                     except OSError:
                         pass
+                    cancel_hit = False
                     try:
-                        if (control / f"cancel_{queue.run_uuid}.json").exists() or queue.stop.is_set():
-                            raise InterruptedError("Cluster aborted during asset provenance verification")
+                        cancel_hit = (control / f"cancel_{queue.run_uuid}.json").exists()
                     except OSError:
-                        pass
+                        cancel_hit = False
+                    if cancel_hit or queue.stop.is_set():
+                        raise InterruptedError("Cluster aborted during asset provenance verification")
                     launch_p = control / "launch.json"
                     p_dead = False
                     try:
@@ -4629,24 +4663,44 @@ def main(argv=None):
                 cv_doc = _read_dict_retry(cluster_ver_p, "cluster_verified")
                 if cv_doc.get("run_uuid") != queue.run_uuid or cv_doc.get("assets_provenance_sha") != prov_sha:
                     raise ValueError("Cluster asset provenance confirmation mismatch")
-                if (control / f"cancel_{queue.run_uuid}.json").exists() or queue.stop.is_set():
+                def _exists_retry(path_obj, retries=5):
+                    for _ri in range(retries):
+                        try:
+                            return path_obj.exists()
+                        except OSError:
+                            if _ri + 1 < retries:
+                                time.sleep(0.2)
+                    return False
+
+                if _exists_retry(control / f"cancel_{queue.run_uuid}.json") or queue.stop.is_set():
                     raise InterruptedError("Cluster aborted before starting work")
                 launch_p = control / "launch.json"
                 cur_l = _read_dict_retry(launch_p, "launch.json")
-                if cur_l.get("run_uuid") != queue.run_uuid or (
-                    cur_l.get("primary_inode") and _primary_claim_is_dead(control, cur_l)
-                ):
+                p_dead_final = False
+                if cur_l.get("run_uuid") != queue.run_uuid:
+                    p_dead_final = True
+                elif cur_l.get("primary_inode"):
+                    p_dead_final = True
+                    for _pi in range(5):
+                        if not _primary_claim_is_dead(control, cur_l):
+                            p_dead_final = False
+                            break
+                        if _pi < 4:
+                            time.sleep(0.2)
+                if p_dead_final:
                     raise RuntimeError("Primary lease disappeared before starting work")
             elif total_nodes > 1:
                 verify_dl = time.monotonic() + 3600
                 verified_nodes = {}
                 helper_dead_since = {}
                 while len(verified_nodes) < total_nodes - 1:
+                    cancel_hit = False
                     try:
-                        if (control / f"cancel_{queue.run_uuid}.json").exists() or queue.stop.is_set():
-                            raise InterruptedError("Helper aborted during asset provenance verification")
+                        cancel_hit = (control / f"cancel_{queue.run_uuid}.json").exists()
                     except OSError:
-                        pass
+                        cancel_hit = False
+                    if cancel_hit or queue.stop.is_set():
+                        raise InterruptedError("Helper aborted during asset provenance verification")
                     for i in range(1, total_nodes):
                         hl = control / f"helper_{i}.claim"
                         try:
@@ -4655,7 +4709,11 @@ def main(argv=None):
                             h_dead = True
                         if not h_dead and i in verified_nodes:
                             h_ino, h_att = verified_nodes[i]
-                            if not _owns_inode(hl, h_ino, h_att):
+                            try:
+                                owns_h = _owns_inode(hl, h_ino, h_att)
+                            except OSError:
+                                owns_h = False
+                            if not owns_h:
                                 verified_nodes.pop(i, None)
                                 h_dead = True
                         if h_dead:
@@ -4676,21 +4734,40 @@ def main(argv=None):
                                 raise ValueError("Cluster asset provenance differs")
                             h_ino = nv_doc.get("helper_inode")
                             h_att = nv_doc.get("helper_attempt")
-                            if not h_ino or not h_att or not _owns_inode(hl, h_ino, h_att):
+                            try:
+                                owns_nv = bool(h_ino and h_att and _owns_inode(hl, h_ino, h_att))
+                            except OSError:
+                                owns_nv = False
+                            if not owns_nv:
                                 continue
                             verified_nodes[i] = (h_ino, h_att)
                     if len(verified_nodes) < total_nodes - 1 and (time.monotonic() > verify_dl or queue.stop.wait(1)):
                         raise TimeoutError("Waiting for helper asset verification")
-                if (control / f"cancel_{queue.run_uuid}.json").exists() or queue.stop.is_set():
+                def _cancel_exists_safe():
+                    for _ci in range(5):
+                        try:
+                            return (control / f"cancel_{queue.run_uuid}.json").exists()
+                        except OSError:
+                            if _ci < 4:
+                                time.sleep(0.2)
+                    return False
+
+                if _cancel_exists_safe() or queue.stop.is_set():
                     raise InterruptedError("Helper aborted before releasing cluster asset verification")
                 for i in range(1, total_nodes):
                     hl = control / f"helper_{i}.claim"
                     h_ino, h_att = verified_nodes[i]
-                    if (
-                        (not hl.is_file())
-                        or (time.time() - hl.stat().st_mtime > 600.0)
-                        or not _owns_inode(hl, h_ino, h_att)
-                    ):
+                    hl_ok = False
+                    for _hi in range(5):
+                        try:
+                            if hl.is_file() and (time.time() - hl.stat().st_mtime <= 600.0) and _owns_inode(hl, h_ino, h_att):
+                                hl_ok = True
+                                break
+                        except OSError:
+                            pass
+                        if _hi < 4:
+                            time.sleep(0.2)
+                    if not hl_ok:
                         raise RuntimeError(f"Helper {i} lease changed or missing before releasing cluster asset verification")
                 write_json(
                     control / f"cluster_verified_{queue.run_uuid}.json",
@@ -4705,13 +4782,23 @@ def main(argv=None):
                 daemon=True,
             )
             watcher.start()
-            if (control / f"cancel_{queue.run_uuid}.json").exists() or queue.stop.is_set():
+
+            def _is_cancelled_safe():
+                for _ci in range(5):
+                    try:
+                        return bool(queue.run_uuid and (control / f"cancel_{queue.run_uuid}.json").exists())
+                    except OSError:
+                        if _ci < 4:
+                            time.sleep(0.2)
+                return False
+
+            if _is_cancelled_safe() or queue.stop.is_set():
                 raise InterruptedError("Cluster aborted before starting work")
             if not args.train_only:
                 with ThreadPoolExecutor(len(queue.ids)) as pool:
                     list(pool.map(probe, queue.ids))
             run_experiment(args, recipes, queue, sync, data, recipes_ready=recipes_ready, verified_launch=verified_launch)
-            complete = (not queue.stop.is_set()) and (not (control / f"cancel_{queue.run_uuid}.json").exists())
+            complete = (not queue.stop.is_set()) and (not _is_cancelled_safe())
             if not complete:
                 queue.cancel()
         except BaseException as exc:
@@ -4727,7 +4814,20 @@ def main(argv=None):
             if primary:
                 in_exception = sys.exc_info()[0] is not None
                 delivery_ok = False
-                cancel_fn = lambda: bool(queue.run_uuid and (control / f"cancel_{queue.run_uuid}.json").exists()) or queue.stop.is_set()
+
+                def cancel_fn():
+                    if queue.stop.is_set():
+                        return True
+                    if not queue.run_uuid:
+                        return False
+                    for _ci in range(5):
+                        try:
+                            return (control / f"cancel_{queue.run_uuid}.json").exists()
+                        except OSError:
+                            if _ci < 4:
+                                time.sleep(0.2)
+                    return False
+
                 final_ok = bool(complete and not in_exception and not cancel_fn() and sync.fatal is None)
 
                 def _final_integrity():

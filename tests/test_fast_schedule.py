@@ -769,6 +769,130 @@ def test_v27_multinode_nas_schedule_and_done_guards(tmp_path, monkeypatch):
     assert assemble_packs._resolve_archive_root(nested / "packs_v63") == nested / "packs_v63" / "v63_hw_egl_256"
 
 
+def test_round2_real_lease_no_deadlock_and_strict_publish_and_retire(tmp_path, monkeypatch):
+    import contextlib
+    from caf_vla import train_stage1_slow as slow_mod
+    from scripts import cluster
+
+    out_dir = tmp_path / "slow_out"
+    out_dir.mkdir()
+    ctrl_dir = tmp_path / "ctrl"
+    ctrl_dir.mkdir()
+    claim_p = ctrl_dir / "job.claim"
+
+    class _FakeAcc:
+        is_main_process = True
+
+        def __init__(self, include_rng1=True):
+            self.include_rng1 = include_rng1
+
+        def wait_for_everyone(self):
+            pass
+
+        def save_state(self, dst):
+            p = Path(dst)
+            (p / "custom_checkpoint_0.pkl").write_bytes(b"sched")
+            (p / "random_states_0.pkl").write_bytes(b"rng0")
+            if self.include_rng1:
+                (p / "random_states_1.pkl").write_bytes(b"rng1")
+            sub = p / "global_step2000"
+            sub.mkdir(exist_ok=True)
+            (sub / "mp_rank_00_model_states.pt").write_bytes(b"model")
+            (sub / "bf16_zero_pp_rank_0_mp_rank_00_optim_states.pt").write_bytes(b"opt0")
+            (sub / "bf16_zero_pp_rank_1_mp_rank_00_optim_states.pt").write_bytes(b"opt1")
+
+    monkeypatch.setattr(slow_mod, "host_save_lock", lambda: contextlib.nullcontext())
+    if os.name == "nt":
+        monkeypatch.setattr(slow_mod, "_sync_file", lambda p: None)
+        monkeypatch.setattr(Path, "symlink_to", lambda self, target, target_is_directory=False: self.write_text(str(target), encoding="utf-8"))
+
+        def _nt_managed_target(link, *, retries=3, retry_delay=0.2):
+            if not link.is_file():
+                return None
+            return (link.parent / link.read_text(encoding="utf-8").strip()).resolve()
+
+        monkeypatch.setattr(slow_mod, "_managed_resume_target", _nt_managed_target)
+
+    errors = []
+
+    def _run_leased_cycle():
+        try:
+            with cluster.claim(claim_p) as lease:
+                assert lease is not None
+                monkeypatch.setenv("CAF_JOB_LEASE", lease.identity())
+                meta1 = {"world_size": 2, "successful_steps": 2000, "attempted_steps": 2000, "skipped_steps": 0}
+                slow_mod.save_resume(_FakeAcc(True), out_dir, dict(meta1))
+                slot1 = slow_mod.discover_resume_state(out_dir, resume_save_every_steps=2000)
+                assert slot1 is not None and slot1.is_dir()
+
+                partial = out_dir / ".resume-interrupted-step4000"
+                partial.mkdir()
+                (partial / slow_mod._RESUME_STAGING_MARKER).write_text(partial.name, encoding="utf-8")
+                (partial / "bf16_zero_pp_rank_0_mp_rank_00_optim_states.pt").write_bytes(b"partial_opt")
+                slow_mod.retire_interrupted_saves(out_dir, protected_slot=slot1)
+                assert not partial.exists() and slot1.is_dir()
+
+                with pytest.raises(RuntimeError, match="random_states_1.pkl"):
+                    slow_mod.save_resume(_FakeAcc(False), out_dir, dict(meta1, successful_steps=4000))
+                assert slow_mod._managed_resume_target(out_dir / "resume_state") == slot1.resolve() and slot1.is_dir()
+
+                meta2 = {"world_size": 2, "successful_steps": 4000, "attempted_steps": 4000, "skipped_steps": 0}
+                slow_mod.save_resume(_FakeAcc(True), out_dir, dict(meta2))
+                slot2 = slow_mod.discover_resume_state(out_dir, resume_save_every_steps=2000)
+                assert slot2 is not None and slot2 != slot1 and (not slot1.exists())
+
+                (out_dir / "TRAINING_COMPLETE.json").write_text("{}", encoding="utf-8")
+                with cluster.job_fence():
+                    slow_mod.discard_resume(out_dir)
+                assert not (out_dir / "resume_state").exists() and (not slot2.exists())
+        except BaseException as exc:
+            errors.append(exc)
+
+    th = threading.Thread(target=_run_leased_cycle, daemon=True)
+    th.start()
+    th.join(timeout=15.0)
+    assert not th.is_alive(), "Deadlock detected in leased save_resume/discard_resume cycle"
+    if errors:
+        raise errors[0]
+
+    neg_dir = tmp_path / "nas_neg_cache"
+    neg_dir.mkdir()
+    hidden = neg_dir / ".resume-hidden-valid"
+    hidden.mkdir()
+    (hidden / slow_mod._RESUME_STAGING_MARKER).write_text(hidden.name, encoding="utf-8")
+    opt_p = hidden / "bf16_zero_pp_rank_0_mp_rank_00_optim_states.pt"
+    opt_p.write_bytes(b"precious_opt")
+    slow_mod.retire_interrupted_saves(neg_dir, protected_slot=None)
+    assert opt_p.is_file()
+    slow_mod.retire_interrupted_saves(neg_dir, protected_slot=hidden)
+    assert opt_p.is_file()
+
+    ddp_slot = tmp_path / "ddp_bad"
+    ddp_slot.mkdir()
+    (ddp_slot / "custom_checkpoint_0.pkl").write_bytes(b"sched")
+    (ddp_slot / "random_states_0.pkl").write_bytes(b"rng0")
+    (ddp_slot / "optimizer.bin").write_bytes(b"opt")
+    with pytest.raises(RuntimeError, match="missing model or optimizer"):
+        slow_mod._validate_resume_slot_files(
+            ddp_slot,
+            {"slot_files": ["custom_checkpoint_0.pkl", "random_states_0.pkl", "optimizer.bin"]},
+            expected_world_size=1,
+            no_deepspeed=True,
+        )
+
+    bad_done_root = tmp_path / "bad_done_root"
+    bad_done = bad_done_root / "control" / "stage" / "job.done"
+    bad_done.parent.mkdir(parents=True)
+    bad_done.write_text("[]", encoding="utf-8")
+    assert cluster.verify_job_outputs(bad_done) is False
+
+    rc_only = tmp_path / "rc_only_data"
+    (rc_only / "packs_v63" / "rc24_shards").mkdir(parents=True)
+    assert pipeline._find_packs_archive_dir(rc_only, require_rc=False, require_mg=True) is None
+    assert pipeline._find_packs_archive_dir(rc_only, require_rc=True, require_mg=False) == rc_only / "packs_v63"
+
+
+
 
 
 
