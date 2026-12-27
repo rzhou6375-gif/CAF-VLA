@@ -1163,7 +1163,11 @@ class HuggingFaceResultsSync:
                     self.delivery = None
 
         with self.snapshot_lock:
-            paths = self.snapshot()
+            try:
+                paths = self.snapshot()
+            except OSError as exc:
+                print(f"[SYNC WARN] Snapshot skipped after transient NAS error: {exc}", file=sys.stderr, flush=True)
+                return
             self.latest = paths
             self.refresh.set()
             if self.delivery is None:

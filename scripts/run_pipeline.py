@@ -2404,7 +2404,7 @@ def _valid_done_marker(path):
         doc = read_json(path)
     except (OSError, ValueError, TypeError):
         return False
-    return isinstance(doc, dict) and isinstance(doc.get("outputs"), dict)
+    return isinstance(doc, dict) and isinstance(doc.get("outputs"), dict) and bool(doc.get("outputs"))
 
 
 def _largest_fitting_width(preferred, local_gpus):
@@ -2424,6 +2424,8 @@ def _resolve_train_only_schedule(args, root, recipes, local_gpus, *, adopt_launc
     if adopt_launch and launch_p.is_file():
         try:
             ldoc = read_json(launch_p)
+            if not isinstance(ldoc, dict):
+                ldoc = {}
             if isinstance(ldoc.get("fast_schedule"), bool):
                 launch_fast = ldoc["fast_schedule"]
             raw_w = ldoc.get("rc_job_widths")
@@ -4068,59 +4070,73 @@ def watch_cancellation(queue, finished, *, is_helper=False):
     path = queue.control / f"cancel_{queue.run_uuid}.json"
     done_path = queue.control / f"done_{queue.run_uuid}.json"
     launch_path = queue.control / "launch.json"
-    dead_since = None
+    last_ok_mono = time.monotonic()
     while not finished.is_set():
-        if path.exists():
-            queue.stop.set()
-            return
-        if is_helper and not done_path.is_file():
-            if not launch_path.is_file():
-                primary_gone = True
-            else:
+        try:
+            if path.exists():
+                queue.stop.set()
+                return
+        except OSError:
+            pass
+        if is_helper:
+            try:
+                done_now = done_path.is_file()
+            except OSError:
+                done_now = False
+            if not done_now:
+                primary_ok = False
                 try:
-                    active = read_json(launch_path)
-                    primary_gone = active.get("run_uuid") != queue.run_uuid or (
-                        bool(active.get("primary_inode")) and _primary_claim_is_dead(queue.control, active)
-                    )
-                except OSError:
-                    if finished.wait(1):
-                        return
-                    continue
-                except ValueError:
-                    primary_gone = True
-            if primary_gone:
-                if dead_since is None:
-                    dead_since = time.monotonic()
-                elif time.monotonic() - dead_since > 600.0:
+                    if launch_path.is_file():
+                        active = read_json(launch_path)
+                        if isinstance(active, dict) and active.get("run_uuid") == queue.run_uuid:
+                            if (not active.get("primary_inode")) or (not _primary_claim_is_dead(queue.control, active)):
+                                primary_ok = True
+                except (OSError, ValueError, TypeError):
+                    primary_ok = False
+                if primary_ok:
+                    last_ok_mono = time.monotonic()
+                elif (time.monotonic() - last_ok_mono) > 600.0:
                     queue.stop.set()
                     return
-            else:
-                dead_since = None
         if finished.wait(1):
             return
 
 
-def _find_packs_archive_dir(data):
+def _find_packs_archive_dir(data, *, require_rc=True):
     cands = []
     env_arch = os.environ.get("CAF_PACKS_ARCHIVE_DIR", "").strip()
     if env_arch:
         cands.append(Path(env_arch))
+    ds_root = dataset_root(data)
     cands.extend(
         [
             data / "CAF-VLA-packs",
             data / "packs_v63",
             data / "benchmarks" / "packs_v63",
-            dataset_root(data) / "packs_v63",
+            data.parent / "CAF-VLA-packs",
+            data.parent / "packs_v63",
+            ds_root / "packs_v63",
+            ds_root.parent / "packs_v63",
             ROOT / "DATA" / "CAF-VLA-packs",
         ]
     )
+    partial_match = None
+    seen = set()
     for cand in cands:
+        key = str(cand)
+        if key in seen:
+            continue
+        seen.add(key)
         if not cand.is_dir():
             continue
         for sub in (cand, cand / "v63_hw_egl_256"):
-            if (sub / "mg12").is_dir() or (sub / "rc24_shards").is_dir():
+            has_mg = (sub / "mg12").is_dir()
+            has_rc = (sub / "rc24_shards").is_dir()
+            if has_mg and ((not require_rc) or has_rc):
                 return cand
-    return None
+            if (has_mg or has_rc) and partial_match is None:
+                partial_match = cand
+    return partial_match
 
 
 def _all_packs_prematerialized(recipes, *, eval_deferred=False):
@@ -4177,7 +4193,7 @@ def main(argv=None):
         and _all_packs_prematerialized(recipes, eval_deferred=args.eval_deferred)
     )
     packs_archive_dir = (
-        _find_packs_archive_dir(data)
+        _find_packs_archive_dir(data, require_rc=(not args.mg_only))
         if (args.train_only and (not args.smoke) and (not packs_prematerialized))
         else None
     )

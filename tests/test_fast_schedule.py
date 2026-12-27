@@ -106,7 +106,7 @@ def test_resolve_train_only_schedule_topologies_and_fallbacks(tmp_path, monkeypa
     assert widths == {"motion": 4, "cmd": 4, "csdw": 4}
 
     rd_done4 = tmp_path / "done_w4"
-    write_json(rd_done4 / "cluster_queue" / "slow_4" / "rc24_motion_42.done", {"outputs": {}})
+    write_json(rd_done4 / "cluster_queue" / "slow_4" / "rc24_motion_42.done", {"outputs": {"slow.pt": 1}})
     (fast, widths), recs = _mk(16, 8, root_dir=rd_done4)
     assert fast is True
     assert recs["rc24"].width == 4
@@ -505,7 +505,7 @@ def test_snapshot_concurrent_request_sweep_and_backoff_and_launch_adoption(tmp_p
     assert fast is True and widths == {"motion": 8, "cmd": 8, "csdw": 8}
 
     rd_mix = tmp_path / "mixed_done"
-    write_json(rd_mix / "cluster_queue" / "slow_4" / "rc24_motion_42.done", {"outputs": {}})
+    write_json(rd_mix / "cluster_queue" / "slow_4" / "rc24_motion_42.done", {"outputs": {"slow.pt": 1}})
     write_json(rd_mix / "slow" / "rc24" / "cmd_42" / "resume_state" / "resume_meta.json", {"world_size": 8})
     monkeypatch.delenv("CAF_FAST_SCHEDULE", raising=False)
     recs_m = {
@@ -622,6 +622,44 @@ def test_codex_p0_p1_p2_guards(tmp_path, monkeypatch):
             time.sleep(0.05)
     assert utime_calls["n"] >= 4
     assert not lost_events
+
+    class _SimClock:
+        def __init__(self):
+            self.now = 0.0
+
+        def is_set(self):
+            return self.now > 700.0
+
+        def wait(self, dt):
+            self.now += float(dt)
+            return False
+
+    q_w = _make_queue(tmp_path / "watcher_oserr", ["0"], run_uuid="u_watch")
+    write_json(q_w.control / "launch.json", {})
+    clk = _SimClock()
+    monkeypatch.setattr(pipeline.time, "monotonic", lambda: clk.now)
+    monkeypatch.setattr(pipeline, "read_json", lambda *a, **kw: (_ for _ in ()).throw(OSError("persistent nas fail")))
+    pipeline.watch_cancellation(q_w, clk, is_helper=True)
+    assert q_w.stop.is_set()
+    assert 600.0 < clk.now <= 605.0
+
+    monkeypatch.undo()
+    empty_done = tmp_path / "empty.done"
+    write_json(empty_done, {"outputs": {}})
+    assert pipeline._valid_done_marker(empty_done) is False
+    nonempty_done = tmp_path / "ok.done"
+    write_json(nonempty_done, {"outputs": {"a.pt": 1}})
+    assert pipeline._valid_done_marker(nonempty_done) is True
+
+    p_root = tmp_path / "packs_priority"
+    data_d = p_root / "ds"
+    (data_d / "packs_v63" / "mg12").mkdir(parents=True)
+    (p_root / "packs_v63" / "v63_hw_egl_256" / "mg12").mkdir(parents=True)
+    (p_root / "packs_v63" / "v63_hw_egl_256" / "rc24_shards").mkdir(parents=True)
+    monkeypatch.delenv("CAF_PACKS_ARCHIVE_DIR", raising=False)
+    assert pipeline._find_packs_archive_dir(data_d, require_rc=True) == p_root / "packs_v63"
+    assert pipeline._find_packs_archive_dir(data_d, require_rc=False) == data_d / "packs_v63"
+
 
 
 
