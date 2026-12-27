@@ -4123,7 +4123,7 @@ def generation_barrier(
                     raise TimeoutError("Waiting for the current primary asset check")
                 continue
             done_doc_cur = _safe_read_dict(done_p)
-            if done_doc_cur is not None:
+            if done_doc_cur is not None and isinstance(done_doc_cur.get("complete"), bool):
                 if current == queue.run_uuid:
                     raise RuntimeError("Primary finished before helper exited generation barrier")
                 if time.monotonic() > deadline or queue.stop.wait(1):
@@ -4172,16 +4172,18 @@ def generation_barrier(
                 ):
                     if parts.get(str(rank)) == nonce:
                         return active
+                    done_cur_r = _safe_read_dict(done_p)
                     if (rank_lease and rank_lease.path == control / f"helper_{rank}.claim"
                             and active.get("contract_sha") == queue.contract_sha
                             and str(rank) in parts
                             and not _safe_exists(control / f"cancel_{current}.json")
-                            and not _safe_exists(done_p)):
-                        with rank_lease.fence(), contextlib.suppress(FileNotFoundError, OSError, ValueError):
-                            if (not queue.stop.is_set() and _safe_read_dict(launch) == active
-                                    and _safe_read_dict(marker) == ready
-                                    and not _primary_claim_is_dead(control, active)):
-                                return active
+                            and not (done_cur_r is not None and isinstance(done_cur_r.get("complete"), bool))):
+                        with contextlib.suppress(FileNotFoundError, OSError, ValueError):
+                            with rank_lease.fence():
+                                if (not queue.stop.is_set() and _safe_read_dict(launch) == active
+                                        and _safe_read_dict(marker) == ready
+                                        and not _primary_claim_is_dead(control, active)):
+                                    return active
             if current == queue.run_uuid and active.get("primary_inode"):
                 if _primary_claim_is_dead(control, active):
                     if joined_dead_since is None:
@@ -4511,7 +4513,7 @@ def main(argv=None):
                         "--rc-action-mode",
                         args.rc_action_mode or "12d",
                     ]
-                    if args.mg_only:
+                    if args.mg_only or (not need_rc_arch):
                         asm_args.append("--mg-only")
                     asm_cmd = command("train", "scripts.assemble_packs", *asm_args)
                     check_cli(asm_cmd)

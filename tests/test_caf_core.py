@@ -1346,7 +1346,7 @@ def test_resume_slot_files_synced_before_retirement(tmp_path, monkeypatch):
     stage = train_stage1_slow
     slot = tmp_path / ".resume-new"
     slot.mkdir()
-    (slot / "resume_meta.json").write_text("{}", encoding="utf-8")
+    (slot / "resume_meta.json").write_text(json.dumps({"slot_files": ["shard"]}), encoding="utf-8")
     (slot / "shard").write_bytes(b"weights")
     old, link = tmp_path / ".resume-old", tmp_path / "resume_state"
     events = []

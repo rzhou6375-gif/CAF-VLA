@@ -476,17 +476,31 @@ def _validate_resume_slot_files(
             if not any(f == rng_name or f.endswith("/" + rng_name) for f in check_files):
                 raise RuntimeError(f"Resume slot missing per-rank RNG file: {rng_name}")
         if not no_deepspeed:
-            if not any(f.endswith("model_states.pt") for f in check_files):
+            model_dirs = {Path(f).parent.as_posix() for f in check_files if f.endswith("model_states.pt")}
+            if not model_dirs:
                 raise RuntimeError("DeepSpeed resume slot missing model_states.pt")
-            opt_shards = {f for f in check_files if f.endswith("optim_states.pt")}
-            if len(opt_shards) < ws:
+            matched_dir = False
+            for mdir in model_dirs:
+                dir_opts = [
+                    Path(f).name
+                    for f in check_files
+                    if Path(f).parent.as_posix() == mdir and f.endswith("optim_states.pt")
+                ]
+                if all(any(f"_rank_{r_idx}_" in name for name in dir_opts) for r_idx in range(ws)):
+                    matched_dir = True
+                    break
+            if not matched_dir:
                 raise RuntimeError(
-                    f"DeepSpeed resume slot has {len(opt_shards)} optim_states.pt shard(s), expected at least {ws}"
+                    f"DeepSpeed resume slot missing complete per-rank optim_states.pt shards (0..{ws - 1}) alongside model_states.pt"
                 )
         else:
             has_model = any(
                 (Path(f).name in ("model.safetensors", "pytorch_model.bin")
-                 or (f.endswith((".safetensors", ".bin", ".pt")) and "optim" not in Path(f).name.lower()))
+                 or (
+                     f.endswith((".safetensors", ".bin", ".pt"))
+                     and "optim" not in Path(f).name.lower()
+                     and "sched" not in Path(f).name.lower()
+                 ))
                 for f in check_files
             )
             has_opt = any("optimizer" in Path(f).name.lower() or "optim" in Path(f).name.lower() for f in check_files)
@@ -701,14 +715,23 @@ def _verify_restored_training_state(
 def _retire_slot(slot):
     receipt = slot / "resume_meta.json"
     owned = json.loads(receipt.read_text(encoding="utf-8"))["slot_files"]
-    directories = set()
+    slot_res = slot.resolve()
+    directories = {slot}
     for name in owned:
         path = slot / name
-        if not path.resolve().is_relative_to(slot.resolve()) or path.is_symlink():
+        if not path.resolve().is_relative_to(slot_res) or path.is_symlink():
             raise RuntimeError("Unsafe resume artifact")
         directories.update(parent for parent in path.parents if parent.is_relative_to(slot))
         path.unlink(missing_ok=True)
-    receipt.unlink()
+    for extra in list(slot.rglob("*")):
+        if extra.is_symlink():
+            raise RuntimeError("Unsafe resume artifact")
+        if extra.is_file() and _is_checkpoint_artifact_name(extra.name):
+            if not extra.resolve().is_relative_to(slot_res):
+                raise RuntimeError("Unsafe resume artifact")
+            directories.update(parent for parent in extra.parents if parent.is_relative_to(slot))
+            extra.unlink(missing_ok=True)
+    receipt.unlink(missing_ok=True)
     (slot / _RESUME_STAGING_MARKER).unlink(missing_ok=True)
     for directory in sorted(directories, key=lambda x: len(x.parts), reverse=True):
         directory.rmdir()
@@ -725,20 +748,19 @@ def publish_resume(staging, link, *, expected_world_size: Optional[int] = None, 
     ):
         raise ValueError("Incomplete resume slot")
     meta_doc = json.loads((staging / "resume_meta.json").read_text(encoding="utf-8"))
-    if not isinstance(meta_doc, dict):
+    if not isinstance(meta_doc, dict) or "slot_files" not in meta_doc:
         raise ValueError("Incomplete resume slot metadata")
-    if "slot_files" in meta_doc:
-        exp_ws = expected_world_size
-        if exp_ws is None and type(meta_doc.get("world_size")) is int and meta_doc["world_size"] > 0:
-            exp_ws = int(meta_doc["world_size"])
-        eff_no_ds = bool(no_deepspeed or meta_doc.get("no_deepspeed", False) or meta_doc.get("smoke_run", False))
-        _validate_resume_slot_files(
-            staging,
-            meta_doc,
-            expected_world_size=exp_ws,
-            no_deepspeed=eff_no_ds,
-            require_in_manifest=True,
-        )
+    exp_ws = expected_world_size
+    if exp_ws is None and type(meta_doc.get("world_size")) is int and meta_doc["world_size"] > 0:
+        exp_ws = int(meta_doc["world_size"])
+    eff_no_ds = bool(no_deepspeed or meta_doc.get("no_deepspeed", False) or meta_doc.get("smoke_run", False))
+    _validate_resume_slot_files(
+        staging,
+        meta_doc,
+        expected_world_size=exp_ws,
+        no_deepspeed=eff_no_ds,
+        require_in_manifest=True,
+    )
     for directory, subdirs, files in os.walk(staging, topdown=False):
         folder = Path(directory)
         if any((folder / name).is_symlink() for name in files + subdirs):
@@ -1381,7 +1403,17 @@ def main() -> None:
         import shutil
         from caf_vla.ckpt_io import _dir_size_bytes, _local_cache_root, prune_unpinned_cache, unpin_ckpt_for_pid
 
-        with host_save_lock() if accelerator.is_main_process else nullcontext():
+        resume_lock_cm = None
+        resume_lock_err = None
+        if accelerator.is_main_process:
+            try:
+                resume_lock_cm = host_save_lock()
+                resume_lock_cm.__enter__()
+            except BaseException as exc:
+                resume_lock_cm = None
+                resume_lock_err = f"resume host_save_lock failed: {type(exc).__name__}: {exc}"
+        try:
+            _sync_rank_error(resume_lock_err)
             accelerator.wait_for_everyone()
             res_src = Path(args.resume_from_state_dir)
             req_nastk = os.environ.get("CAF_REQUIRE_NASTK", "0").strip() == "1"
@@ -1462,6 +1494,9 @@ def main() -> None:
             if accelerator.is_main_process and not use_direct_resume:
                 prune_unpinned_cache()
             accelerator.wait_for_everyone()
+        finally:
+            if resume_lock_cm is not None:
+                resume_lock_cm.__exit__(None, None, None)
     num_workers = 0 if args.smoke else int(cfg.datasets.vla_data.get("num_workers", 2))
     if not 0 <= num_workers <= 2:
         raise ValueError("Use zero to two loader workers")
