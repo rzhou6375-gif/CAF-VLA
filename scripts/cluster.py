@@ -498,7 +498,13 @@ def find_free_port_block(width=3, max_port=65532):
 def slot_env(ids, slot, base=None):
     env = dict(os.environ if base is None else base)
     env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-    ids = resolve_gpu_indices(ids, uuid_map=env.get("CAF_GPU_UUID_MAP"))
+    if isinstance(ids, str):
+        ids = [s.strip() for s in ids.split(",")]
+    if env.get("CAF_SKIP_EGL_ENV") == "1" and ids and all(d.startswith("GPU-") for d in ids):
+        if not all(map(valid_device_id, ids)) or len(set(map(str.lower, ids))) != len(ids):
+            raise ValueError("Invalid or duplicate CUDA UUIDs")
+    else:
+        ids = resolve_gpu_indices(ids, uuid_map=env.get("CAF_GPU_UUID_MAP"))
     prefix = Path("/tmp") / f"caf_{os.getpid()}_{slot}_{ids[0]}"
     port = find_free_port_block()
     _sl_default = "online" if env.get("SWANLAB_API_KEY", "").strip() else "offline"

@@ -15,6 +15,19 @@ from scripts import cluster
 from scripts.async_tracking import AsyncTracker
 
 
+def test_train_only_uuid_no_smi(monkeypatch):
+    monkeypatch.setattr(cluster.subprocess, "check_output", lambda *a, **kw: pytest.fail("called nvidia-smi"))
+    monkeypatch.setattr(cluster, "find_free_port_block", lambda: 23990)
+    ids = ["GPU-01234567-0000-0000-0000-000000000000", "GPU-0abc4567-0000-0000-0000-000000000000"]
+    env = {"CAF_SKIP_EGL_ENV": "1"}
+    assert cluster.slot_env(ids, 0, env)["CUDA_VISIBLE_DEVICES"] == ",".join(ids)
+    assert cluster.slot_env(["6", "2"], 1, env)["CUDA_VISIBLE_DEVICES"] == "6,2"
+    with pytest.raises(ValueError):
+        cluster.slot_env([ids[0], ids[0]], 0, env)
+    with pytest.raises(ValueError):
+        cluster.slot_env(["GPU-unknown"], 0, env)
+
+
 def test_slow_export_uses_stream_digest_then_unchanged_receipt(tmp_path, monkeypatch):
     out = tmp_path / "slow/rc24/cmd_42"
     folder = out / "checkpoints"

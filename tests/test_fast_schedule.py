@@ -764,7 +764,13 @@ def test_v27_multinode_nas_schedule_and_done_guards(tmp_path, monkeypatch):
         j = q.control / "join_1.json"
         for _ in range(160):
             if j.is_file():
-                jd = orig_read(j)
+                try:
+                    jd = orig_read(j)
+                except OSError as exc:
+                    if not pipeline._is_barrier_json_read_transient(exc):
+                        raise
+                    time.sleep(0.05)
+                    continue
                 write_json(
                     q.control / "ready.json",
                     {
