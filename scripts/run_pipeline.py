@@ -2259,6 +2259,16 @@ def heartbeat(queue, sync, event, prune):
         event.wait(900)
 
 
+def _local_fast_train(args):
+    return (
+        bool(getattr(args, "train_only", False))
+        and bool(getattr(args, "local_only", False))
+        and bool(getattr(args, "offline_assets", False))
+        and not (getattr(args, "smoke", False) or getattr(args, "eval_deferred", False) or getattr(args, "track_c", False))
+        and os.environ.get("CAF_FAST_VERIFY", "1").strip() == "1"
+    )
+
+
 def init_context(args, root, data):
     interpreter = ROOT / ".venv_rua/bin/python"
     if not os.environ.get("CAF_RUA_SERVER_PYTHON") and interpreter.is_file() and os.access(interpreter, os.X_OK):
@@ -2268,6 +2278,7 @@ def init_context(args, root, data):
     env.setdefault("CAF_FAST_VERIFY", "1")
     if bool(getattr(args, "train_only", False)):
         env["CAF_SKIP_EGL_ENV"] = "1"
+    env["CAF_LOCAL_FAST_TRAIN"] = "1" if _local_fast_train(args) else "0"
     env.update(
         CAF_BASE_VLM=str(data / QWEN),
         CAF_VLACT_CKPT=str(data / VLACT),
@@ -4840,9 +4851,14 @@ def main(argv=None):
         templates = [recipes[MG12[0]], rc]
     fresh = os.environ.get("CAF_FRESH_INPUTS") == "1"
     n = sum(preflight_cli(r, data) for r in templates) if args.plan or not fresh else 0
+    local_fast = _local_fast_train(args)
+    shared_inputs = fresh and local_fast
+    shared_helper = shared_inputs and not args.plan and detect_cluster()[0] != 0
     packs_prematerialized = bool(
-        (args.train_only or args.eval_deferred)
-        and _all_packs_prematerialized(recipes, eval_deferred=args.eval_deferred)
+        shared_helper or (
+            (args.train_only or args.eval_deferred)
+            and _all_packs_prematerialized(recipes, eval_deferred=args.eval_deferred)
+        )
     )
     offline_packs = bool(pack_training and args.offline_assets and packs_prematerialized and not args.track_c)
     if fresh and not offline_packs:
@@ -5156,35 +5172,39 @@ def main(argv=None):
             saved_prov = _read_dict_retry(prov_path, "assets_provenance.json")
             prov_sha = _contract_provenance_sha(saved_prov)
             if not primary:
-                allow_missing_rcpt = args.offline_assets and (os.environ.get("STRICT_MODEL_RECEIPT", "0").strip() != "1")
-                if offline_packs:
-                    local_prov = verified_training_assets(data, prepare_links=False, stop=_AssetStop(queue), snapshot=asset_snapshot)
+                if shared_inputs:
+                    if not saved_prov or not _retry_control_io(data.is_dir):
+                        raise FileNotFoundError(f"Missing shared training inputs at {data}")
                 else:
-                    local_prov = build_assets_provenance(
-                        data,
-                        raw,
-                        skip_rua=not args.track_c,
-                        strict=not args.smoke,
-                        skip_raw=packs_prematerialized,
-                        allow_missing_receipt=allow_missing_rcpt,
-                        **verification_options,
-                    )
-                if packs_prematerialized or ("packs_manifest_sha256" in saved_prov):
-                    loc_pm = {}
-                    for t_pk, r_pk in sorted(recipes.items()):
-                        ent = {"manifest": sha256_file(r_pk.pack / "manifest.json")}
-                        for k_f, fn_f in (("fit_stats", "fit_stats_singletask.json"), ("csdw", "csdw_weights_gamma0p37.npz")):
-                            fp_f = r_pk.pack / fn_f
-                            if fp_f.is_file():
-                                ent[k_f] = sha256_file(fp_f)
-                        loc_pm[t_pk] = ent
-                    local_prov["packs_manifest_sha256"] = loc_pm
-                try:
-                    merged_local = _merge_and_check_provenance(saved_prov, local_prov)
-                except ValueError as exc:
-                    raise ValueError("Cluster asset provenance differs") from exc
-                if merged_local != saved_prov:
-                    raise ValueError("Cluster asset provenance differs")
+                    allow_missing_rcpt = args.offline_assets and (os.environ.get("STRICT_MODEL_RECEIPT", "0").strip() != "1")
+                    if offline_packs:
+                        local_prov = verified_training_assets(data, prepare_links=False, stop=_AssetStop(queue), snapshot=asset_snapshot)
+                    else:
+                        local_prov = build_assets_provenance(
+                            data,
+                            raw,
+                            skip_rua=not args.track_c,
+                            strict=not args.smoke,
+                            skip_raw=packs_prematerialized,
+                            allow_missing_receipt=allow_missing_rcpt,
+                            **verification_options,
+                        )
+                    if packs_prematerialized or ("packs_manifest_sha256" in saved_prov):
+                        loc_pm = {}
+                        for t_pk, r_pk in sorted(recipes.items()):
+                            ent = {"manifest": sha256_file(r_pk.pack / "manifest.json")}
+                            for k_f, fn_f in (("fit_stats", "fit_stats_singletask.json"), ("csdw", "csdw_weights_gamma0p37.npz")):
+                                fp_f = r_pk.pack / fn_f
+                                if fp_f.is_file():
+                                    ent[k_f] = sha256_file(fp_f)
+                            loc_pm[t_pk] = ent
+                        local_prov["packs_manifest_sha256"] = loc_pm
+                    try:
+                        merged_local = _merge_and_check_provenance(saved_prov, local_prov)
+                    except ValueError as exc:
+                        raise ValueError("Cluster asset provenance differs") from exc
+                    if merged_local != saved_prov:
+                        raise ValueError("Cluster asset provenance differs")
                 write_json(
                     control / f"node_verified_{rank}.json",
                     {
@@ -5364,7 +5384,7 @@ def main(argv=None):
             if not args.train_only:
                 with ThreadPoolExecutor(len(queue.ids)) as pool:
                     list(pool.map(probe, queue.ids))
-            if offline_packs:
+            if offline_packs and not shared_inputs:
                 check_training_asset_snapshot(asset_snapshot, stop=_AssetStop(queue))
             run_experiment(args, recipes, queue, sync, data, recipes_ready=recipes_ready, verified_launch=verified_launch)
             post_cancel_st = _check_cancel_with_grace(unknown_grace_s)
@@ -5397,11 +5417,38 @@ def main(argv=None):
                 def _final_integrity():
                     if args.smoke or not recipes_ready.is_set():
                         return
+                    def train_done(marker, digest=None, expected_paths=None):
+                        if local_fast:
+                            return _retry_control_io(lambda: verify_job_outputs(
+                                marker, queue.contract_sha, raise_on_io=True, sizes_only=True, expected_paths=expected_paths,
+                            ))
+                        return verify_job_outputs(marker, queue.contract_sha, digest)
+
+                    if local_fast:
+                        manifest = _read_control_json(root / "train_only_manifest.json")
+                        if manifest.get("phase") != "full_portfolio_train":
+                            raise ArtifactMismatch("Missing full train-only manifest")
+                        widths = manifest.get("rc_job_widths", {})
                     for t_s, k_s, s_s in slow_schedule(recipes, args.rc_include_csdw):
                         ck_s = recipes[t_s].ckpt(k_s, s_s)
                         tc_p = recipes[t_s].slow_dir(k_s, s_s) / "TRAINING_COMPLETE.json"
                         if not tc_p.is_file():
                             raise ArtifactMismatch(f"Slow TRAINING_COMPLETE missing before final delivery: {t_s}/{k_s}_{s_s}")
+                        if local_fast:
+                            recipe = recipes[t_s]
+                            width = widths.get(k_s, recipe.width) if recipe.rc else recipe.width
+                            stage = "slow_csdw" if k_s == "csdw" else "slow"
+                            marker = control / f"{stage}_{width}" / f"{t_s}_{k_s}_{s_s}.done"
+                            record = _read_control_json(tc_p)
+                            if (
+                                record.get("successful_steps") != recipe.steps or record.get("max_steps") != recipe.steps
+                                or record.get("seed") != s_s or record.get("allow_tf32") is not False
+                                or record.get("target_type") != ("motion" if k_s == "motion" else "cmd")
+                                or record.get("use_csdw_weights") is not (k_s == "csdw")
+                                or not train_done(marker, expected_paths=(tc_p, ck_s))
+                            ):
+                                raise ArtifactMismatch(f"Incomplete slow training: {t_s}/{k_s}_{s_s}")
+                            continue
                         record = read_json(tc_p)
                         try:
                             ck_sha = slow_checkpoint_sha(ck_s, record)
@@ -5429,12 +5476,14 @@ def main(argv=None):
                                 g_tr[r_fin.robot].append(r_fin)
                             for rob, grp in g_tr.items():
                                 spo_m = control / "spindle_offline" / f"{rob}.done"
-                                if not spo_m.is_file() or not verify_job_outputs(
-                                    spo_m, queue.contract_sha, _spindle_inputs_digest(root, grp, include_pack_stats=True)
+                                if not spo_m.is_file() or not train_done(
+                                    spo_m, None if local_fast else _spindle_inputs_digest(root, grp, include_pack_stats=True)
                                 ):
                                     raise ArtifactMismatch(f"Offline spindle artifact missing before train-only finish: {rob}")
 
                         def _fin_digest(paths, extra=()):
+                            if local_fast:
+                                return None
                             entries = [
                                 *extra,
                                 *((p.relative_to(root).as_posix(), _weight_sha_or_archived(p)) for p in sorted(set(paths))),
@@ -5501,7 +5550,7 @@ def main(argv=None):
                                     for kp_k, exp_in_sha in key_digests.items():
                                         ok_kp = any(
                                             (control / st_c / f"{kp_k}.done").is_file()
-                                            and verify_job_outputs(control / st_c / f"{kp_k}.done", queue.contract_sha, exp_in_sha)
+                                            and train_done(control / st_c / f"{kp_k}.done", exp_in_sha)
                                             for st_c in stage_cands
                                         )
                                         if not ok_kp:
@@ -5510,8 +5559,8 @@ def main(argv=None):
                                             )
                             else:
                                 bt_m = control / "benchmark_train" / f"{t_fin}.done"
-                                if not bt_m.is_file() or not verify_job_outputs(
-                                    bt_m, queue.contract_sha, _mg12_train_inputs_digest(root, r_fin, portfolio_fin)
+                                if not bt_m.is_file() or not train_done(
+                                    bt_m, None if local_fast else _mg12_train_inputs_digest(root, r_fin, portfolio_fin)
                                 ):
                                     raise ArtifactMismatch(f"Benchmark train artifact missing before train-only finish: {t_fin}")
                         return
@@ -5589,6 +5638,7 @@ def main(argv=None):
                         cancel_check=cancel_fn,
                         pre_receipt_hook=prune if final_ok else None,
                         integrity_check=_final_integrity if final_ok else None,
+                        **({"local_metadata_only": True} if local_fast else {}),
                         execution_mode="smoke" if args.smoke else ("train_only" if args.train_only else "full"),
                         lease=acquired,
                     )

@@ -1290,6 +1290,7 @@ class HuggingFaceResultsSync:
         integrity_check=None,
         execution_mode="full",
         lease=None,
+        local_metadata_only=False,
     ):
         if not self.primary:
             return
@@ -1311,6 +1312,7 @@ class HuggingFaceResultsSync:
             )
             return arch_sha
 
+        local_metadata_only = bool(local_metadata_only and execution_mode == "train_only" and not self.enabled and integrity_check is not None)
         required_slow_shas = {}
         if execution_mode == "smoke":
             checked_stages = ("smoke",)
@@ -1353,7 +1355,7 @@ class HuggingFaceResultsSync:
             if isinstance(self.fatal, PermissionError):
                 raise self.fatal
             complete = complete and self.fatal is None and (not _cancel_is_active_or_unknown(cancel_check))
-            if complete:
+            if complete and not local_metadata_only:
                 slow_root = self.root / "slow"
                 if slow_root.is_dir():
                     for p in sorted(slow_root.rglob("*.pt")):
@@ -1410,7 +1412,7 @@ class HuggingFaceResultsSync:
                                 pass
                         verified_by_rel[rel_v] = rec
                         files.append(rec)
-            if complete:
+            if complete and not local_metadata_only:
                 slow_root = self.root / "slow"
                 if slow_root.is_dir():
                     for p in sorted(slow_root.rglob("*.pt")):
@@ -1452,6 +1454,9 @@ class HuggingFaceResultsSync:
                 if integrity_check is not None:
                     integrity_check()
                 complete = complete and self.fatal is None and (not _cancel_is_active_or_unknown(cancel_check))
+            if complete and local_metadata_only:
+                integrity_check()
+                complete = self.fatal is None and not _cancel_is_active_or_unknown(cancel_check)
             pending = sorted(self.pending - {receipt.name})
             delivery_done = bool(complete and not pending)
             train_phase = None
@@ -1654,7 +1659,8 @@ def _subprocess_stall_limit_s():
 
 
 def run_streaming(command, env, log, cancelled):
-    check_cli(command)
+    if env.get("CAF_LOCAL_FAST_TRAIN") != "1":
+        check_cli(command)
     stall_limit_s = _subprocess_stall_limit_s()
     if command.module != "scripts.download_assets":
         env = {
@@ -2080,7 +2086,7 @@ def output_shas(root, paths):
     return shas
 
 
-def verify_job_outputs(done, expected_contract=None, inputs_sha=None, *, raise_on_io=False):
+def verify_job_outputs(done, expected_contract=None, inputs_sha=None, *, raise_on_io=False, sizes_only=False, expected_paths=None):
     root = done.parents[2]
     try:
         record = read_json(done)
@@ -2093,6 +2099,8 @@ def verify_job_outputs(done, expected_contract=None, inputs_sha=None, *, raise_o
         sizes = record["outputs"]
         if not sizes or output_sizes(root, (root / rel for rel in sizes)) != sizes:
             return False
+        if sizes_only:
+            return expected_paths is None or set(sizes) == {p.relative_to(root).as_posix() for p in expected_paths}
         hashed_rels = [rel for rel in sizes if rel.endswith((".json", ".jsonl", ".pt"))]
         if hashed_rels:
             shas = record.get("output_sha256")
@@ -2213,7 +2221,7 @@ def _run_attempt(cmd, env, log, stop, lease):
             except OSError as exc:
                 if exc.errno not in (errno.EXDEV, errno.EPERM, errno.EMLINK, errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
                     raise
-                shutil.copyfile(target, temp)
+                shutil.copy2(target, temp)
         run_streaming(replace(cmd, args=tuple(args)), env, log, stop)
         if stop.is_set():
             raise InterruptedError(cmd.module)
