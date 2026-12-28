@@ -1908,7 +1908,7 @@ def _save_with_digest(payload, path):
 
 def _publish_initial_head(path, model, expected, config_sha, *, local=None, action_config=None):
     import shutil
-    from scripts.cluster import current_cancel_file, job_fence, write_json
+    from scripts.cluster import _lease_guard, job_fence, write_json
 
     path.parent.mkdir(parents=True, exist_ok=True)
     state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
@@ -1923,19 +1923,19 @@ def _publish_initial_head(path, model, expected, config_sha, *, local=None, acti
         with job_fence():
             if path.exists():
                 return
-            if current_cancel_file() is not None:
-                os.replace(tmp, path)
-            else:
-                try:
-                    os.link(tmp, path)
-                except FileExistsError:
-                    return
-                except OSError as exc:
-                    if exc.errno not in {errno.ENOSYS, errno.EOPNOTSUPP, errno.EXDEV, errno.EPERM, errno.EMLINK, errno.EINVAL}:
-                        raise
+            try:
+                os.link(tmp, path)
+            except FileExistsError:
+                return
+            except OSError as exc:
+                if exc.errno not in {errno.ENOSYS, errno.EOPNOTSUPP, getattr(errno, "ENOTSUP", errno.EOPNOTSUPP), errno.EXDEV, errno.EPERM, errno.EMLINK, errno.EINVAL}:
+                    raise
+                with _lease_guard(path):
                     if path.exists():
                         return
                     os.replace(tmp, path)
+                    write_json(path.with_suffix(".meta.json"), meta)
+                return True
             write_json(path.with_suffix(".meta.json"), meta)
             return True
 
@@ -2698,10 +2698,12 @@ def main() -> None:
             except OSError as prune_exc:
                 print(f"[WARN] Non-fatal prune_unpinned_cache error: {prune_exc}", flush=True)
         accelerator.wait_for_everyone()
-    num_workers = 0 if args.smoke else int(os.environ.get("CAF_NUM_WORKERS", "8"))
+    raw_nw = os.environ.get("CAF_NUM_WORKERS", "").strip()
+    num_workers = 0 if args.smoke else int(raw_nw or "8")
     if not 0 <= num_workers <= 8:
         raise ValueError("CAF_NUM_WORKERS must be between zero and eight")
-    prefetch_factor = int(os.environ.get("CAF_PREFETCH_FACTOR", "8")) if num_workers > 0 else None
+    raw_pf = os.environ.get("CAF_PREFETCH_FACTOR", "").strip()
+    prefetch_factor = int(raw_pf or "8") if num_workers > 0 else None
     if prefetch_factor is not None and prefetch_factor <= 0:
         raise ValueError("CAF_PREFETCH_FACTOR must be positive")
     cfg.datasets.vla_data.num_workers = num_workers

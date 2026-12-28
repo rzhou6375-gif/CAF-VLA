@@ -505,6 +505,34 @@ def _stat_sig(p: Path) -> Tuple[int, int, int, int, int]:
     return (int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns), int(st.st_ctime_ns))
 
 
+class _CombinedStop:
+    def __init__(self, primary, secondary):
+        self._primary = primary
+        self._secondary = secondary
+
+    def is_set(self) -> bool:
+        return (self._primary is not None and self._primary.is_set()) or self._secondary.is_set()
+
+    def wait(self, timeout=None) -> bool:
+        if self.is_set():
+            return True
+        if self._primary is None:
+            return self._secondary.wait(timeout)
+        deadline = None if timeout is None else time.monotonic() + float(timeout)
+        while True:
+            if self.is_set():
+                return True
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                step = min(0.05, rem)
+            else:
+                step = 0.05
+            if self._secondary.wait(step):
+                return True
+
+
 def _copy_one_file(
     src_real: Path,
     dst_file: Path,
@@ -605,6 +633,9 @@ def _copy_one_file(
         return "local copy"
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+_BASE_COPY_ONE_FILE = _copy_one_file
 
 
 def copy_model_input(source: Path, target: Path, stop) -> Path:
@@ -858,6 +889,9 @@ def _stage(path: Union[str, Path], *, force: bool = False, prepare_resume: bool 
         try:
             nastk_bin = resolve_nastk_bin()
             nastk_failed = Event()
+            abort = Event()
+            worker_stop = _CombinedStop(stop, abort) if workers > 1 else stop
+            pass_stop = (worker_stop is not None) and (stop is not None or _copy_one_file is _BASE_COPY_ONE_FILE)
             resume_probe = Lock() if prepare_resume and stop is not None and not require_nastk else None
             t0 = time.monotonic()
 
@@ -873,7 +907,7 @@ def _stage(path: Union[str, Path], *, force: bool = False, prepare_resume: bool 
                 if report_copy:
                     print(f"{tag} phase=copy_start", flush=True)
                 try:
-                    options = {"stop": stop} if stop is not None else {}
+                    options = {"stop": worker_stop} if pass_stop else {}
                     method = None
                     if use_nastk and nastk_bin is not None:
                         with resume_probe if resume_probe is not None else nullcontext():
@@ -881,14 +915,15 @@ def _stage(path: Union[str, Path], *, force: bool = False, prepare_resume: bool 
                                 try:
                                     method = _copy_one_file(f_real, dst_f, expected_sig, nastk_bin, **options)
                                 except _NastkTransferError:
-                                    _check_stop(stop)
+                                    _check_stop(worker_stop)
                                     nastk_failed.set()
                                     print(f"[WARN] {tag} nastk failed, continuing via mounted filesystem", flush=True)
                     if method is None:
                         method = _copy_one_file(f_real, dst_f, expected_sig, None, **options)
-                    _check_stop(stop)
-                except (CkptStageError, OSError, ValueError, subprocess.SubprocessError) as exc:
-                    if report_copy:
+                    _check_stop(worker_stop)
+                except BaseException as exc:
+                    abort.set()
+                    if report_copy and isinstance(exc, (CkptStageError, OSError, ValueError, subprocess.SubprocessError)):
                         print(f"{tag} phase=copy_failed elapsed_s={time.monotonic() - copy_start:.2f} error={type(exc).__name__}", flush=True)
                     raise
                 if report_copy:
@@ -901,6 +936,7 @@ def _stage(path: Union[str, Path], *, force: bool = False, prepare_resume: bool 
                         _checkpoint_file_sha256(dst_f) != _checkpoint_file_sha256(f_real)
                         or _stat_sig(f_real) != expected_sig
                     ):
+                        abort.set()
                         raise CkptStageError(f"Rebuilt checkpoint differs from its source: {f_real}")
                     if report_copy:
                         print(f"{tag} phase=rebuild_verify_done elapsed_s={time.monotonic() - verify_start:.2f}", flush=True)
@@ -910,11 +946,40 @@ def _stage(path: Union[str, Path], *, force: bool = False, prepare_resume: bool 
                 methods = set(map(copy_file, enumerate(files, 1)))
             else:
                 pool = ThreadPoolExecutor(max_workers=workers)
+                copies = []
+                failed = False
                 try:
                     copies = [pool.submit(copy_file, item) for item in enumerate(files, 1)]
-                    methods = {copy.result() for copy in as_completed(copies)}
+                    methods = set()
+                    for copy in as_completed(copies):
+                        try:
+                            methods.add(copy.result())
+                        except BaseException:
+                            failed = True
+                            abort.set()
+                            break
+                except BaseException:
+                    abort.set()
+                    raise
                 finally:
                     pool.shutdown(wait=True, cancel_futures=True)
+                if failed:
+                    non_abort_errs = []
+                    abort_errs = []
+                    for copy in copies:
+                        if copy.cancelled():
+                            continue
+                        exc = copy.exception()
+                        if exc is None:
+                            continue
+                        if isinstance(exc, InterruptedError) and (stop is None or not stop.is_set()):
+                            abort_errs.append(exc)
+                        else:
+                            non_abort_errs.append(exc)
+                    if non_abort_errs:
+                        raise non_abort_errs[0]
+                    if abort_errs:
+                        raise abort_errs[0]
 
             _check_stop(stop)
             used_nastk = all(method == "nastk cp" for method, nas in methods if nas)

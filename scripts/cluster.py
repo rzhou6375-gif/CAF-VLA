@@ -2881,6 +2881,24 @@ def _transient_tracking_error(exc):
     return False
 
 
+def _is_fs_log_dir_error(exc):
+    if not isinstance(exc, OSError):
+        return False
+    if getattr(exc, "errno", None) is None:
+        return False
+    if getattr(exc, "request", None) is not None or getattr(exc, "response", None) is not None:
+        return False
+    if isinstance(exc, (ConnectionError, TimeoutError, socket.gaierror, socket.herror)):
+        return False
+    for cls in type(exc).__mro__:
+        mod = getattr(cls, "__module__", "") or ""
+        if mod.startswith(("requests", "urllib", "httpx", "http", "ssl")):
+            return False
+    if _transient_tracking_error(exc):
+        return False
+    return True
+
+
 class _DirectTracker:
     def __init__(self, *, project, name, log_dir, config=None, enabled=True, retry_online=False):
         self._run = None
@@ -2911,11 +2929,28 @@ class _DirectTracker:
         base_sdir = Path(os.environ.get("SWANLAB_LOG_DIR", "").strip() or (Path(log_dir) / "swanlog"))
         safe_nm = re.sub(r"[^A-Za-z0-9._-]+", "_", str(name)).strip("._")[:64] or "run"
         sdir = base_sdir / f"{safe_nm}_{os.getpid()}"
+        using_local_fallback_dir = False
+
+        def _switch_to_local_sdir():
+            nonlocal sdir, using_local_fallback_dir
+            if using_local_fallback_dir:
+                return False
+            uid = os.getuid() if hasattr(os, "getuid") else 0
+            fb_dir = Path(tempfile.gettempdir()) / f"swanlab_fallback_{uid}" / f"{safe_nm}_{os.getpid()}_{uuid.uuid4().hex[:6]}"
+            fb_dir.mkdir(parents=True, exist_ok=True)
+            sdir = fb_dir
+            using_local_fallback_dir = True
+            print(f"[SWANLAB] state=log_dir_fallback dir={sdir}", flush=True)
+            return True
+
         try:
             sdir.mkdir(parents=True, exist_ok=True)
         except OSError:
-            print("[SWANLAB] state=unavailable reason=log_dir", flush=True)
-            return
+            try:
+                _switch_to_local_sdir()
+            except OSError:
+                print("[SWANLAB] state=unavailable reason=log_dir", flush=True)
+                return
         os.environ.setdefault("SWANLAB_ON_ONLINE_ERROR", "offline")
         if (
             mode == "online"
@@ -3003,6 +3038,20 @@ class _DirectTracker:
                         if active or (retry_online and attempt_mode == "online" and active is None):
                             print("[SWANLAB] state=unavailable reason=sdk_run_state", flush=True)
                             return
+                        if _is_fs_log_dir_error(exc):
+                            try:
+                                if _switch_to_local_sdir():
+                                    self._run = _try_init(attempt_mode)
+                                    if self._run is not None:
+                                        self._backend = swanlab
+                                        print(f"[SWANLAB] state=initialized requested_mode={attempt_mode}", flush=True)
+                                        return
+                            except Exception as retry_exc:
+                                exc = retry_exc
+                                active = _active_run()
+                                if active or (retry_online and attempt_mode == "online" and active is None):
+                                    print("[SWANLAB] state=unavailable reason=sdk_run_state", flush=True)
+                                    return
                         if not legacy and attempt < len(delays) and _transient_tracking_error(exc):
                             print(f"[SWANLAB] state=retrying phase=init attempt={attempt + 1}", flush=True)
                             time.sleep(delays[attempt])
@@ -3108,11 +3157,24 @@ class _DirectTracker:
         self._backend = None
 
 
-def OptionalWandbRun(**options):
-    import os
+def _is_swanlab_online_mode():
+    if (
+        os.environ.get("SWANLAB_DISABLED", "").strip().lower() in ("1", "true", "yes")
+        or os.environ.get("WANDB_DISABLED", "").strip().lower() in ("1", "true", "yes")
+    ):
+        return False
+    raw_mode = os.environ.get("SWANLAB_MODE", "").strip().lower()
+    if raw_mode == "disabled":
+        return False
+    if raw_mode in ("online", "cloud"):
+        return True
+    if raw_mode in ("offline", "local"):
+        return False
+    return bool(os.environ.get("SWANLAB_API_KEY", "").strip())
 
-    if (options.get("enabled", True) and os.environ.get("SWANLAB_ASYNC") == "1"
-            and os.environ.get("SWANLAB_MODE", "").strip().lower() in ("online", "cloud")):
+
+def OptionalWandbRun(**options):
+    if options.get("enabled", True) and os.environ.get("SWANLAB_ASYNC") == "1" and _is_swanlab_online_mode():
         from scripts.async_tracking import AsyncTracker
 
         return AsyncTracker(_DirectTracker, dict(options, retry_online=True))

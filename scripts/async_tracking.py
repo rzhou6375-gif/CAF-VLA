@@ -1,3 +1,4 @@
+import os
 import queue
 import threading
 
@@ -55,6 +56,10 @@ class AsyncTracker:
 
     def finish(self):
         self._done.set()
-        self._worker.join(timeout=2.0)
+        try:
+            timeout_s = max(1.0, float(os.environ.get("SWANLAB_FINISH_TIMEOUT_S", "").strip() or "15.0"))
+        except ValueError:
+            timeout_s = 15.0
+        self._worker.join(timeout=timeout_s)
         if self._worker.is_alive():
             print("[SWANLAB] state=finish_pending", flush=True)

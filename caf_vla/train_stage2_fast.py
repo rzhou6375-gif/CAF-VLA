@@ -872,6 +872,10 @@ def train_fast_compensator(
         sampler = WeightedRandomSampler(
             weights=sample_weights, num_samples=len(ds), replacement=True, generator=gen
         )
+        raw_pf = os.environ.get("CAF_PREFETCH_FACTOR", "").strip()
+        fast_prefetch = int(raw_pf or "8") if num_workers > 0 else None
+        if fast_prefetch is not None and fast_prefetch <= 0:
+            raise ValueError("CAF_PREFETCH_FACTOR must be positive")
         loader = DataLoader(
             ds,
             batch_size=batch_size,
@@ -880,7 +884,7 @@ def train_fast_compensator(
             num_workers=num_workers,
             pin_memory=device.startswith("cuda"),
             persistent_workers=num_workers > 0,
-            prefetch_factor=4 if num_workers > 0 else None,
+            prefetch_factor=fast_prefetch,
             worker_init_fn=_seed_worker,
             drop_last=True,
         )
