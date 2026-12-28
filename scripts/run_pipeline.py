@@ -9,6 +9,7 @@ import hashlib
 import json
 import math
 import os
+import pickle
 import re
 import shutil
 import signal
@@ -46,6 +47,7 @@ from scripts.cluster import (
     read_json,
     redact,
     sha256_file,
+    slow_checkpoint_sha,
     valid_device_id,
     verify_archived_slow_receipt,
     verify_job_outputs,
@@ -57,9 +59,11 @@ from scripts.download_assets import (
     RUA,
     VLACT,
     build_assets_provenance,
+    check_training_asset_snapshot,
     dataset_root,
     resolve_raw_dir,
     unpack_kitchen,
+    verified_training_assets,
 )
 
 MG12 = (
@@ -309,6 +313,11 @@ class Recipe:
             extra.extend(
                 ["--use_csdw_weights", "--csdw_weights_path", self.pack / "csdw_weights_gamma0p37.npz"]
             )
+        rc24_schedule = not self.smoke and self.task == "rc24" and self.mode == "12d" and self.steps == 75000
+        resume_save_steps = 1 if self.smoke else 2000
+        if rc24_schedule:
+            extra.extend(["--resume_first_save_steps", 5000])
+            resume_save_steps = int(os.environ.get("CAF_RESUME_SAVE_EVERY_STEPS", "5000"))
         return command(
             "train",
             "caf_vla.train_stage1_slow",
@@ -333,7 +342,7 @@ class Recipe:
             "--init_action_head_ckpt",
             self.init_path(seed),
             "--resume_save_every_steps",
-            1 if self.smoke else 2000,
+            resume_save_steps,
             *extra,
             ranks=self.width,
         )
@@ -706,24 +715,7 @@ def _companion_paths(kind, folder):
 
 def _fast_ckpt_sha256(path):
     p = Path(path)
-    info = p.stat()
-    if info.st_size >= (64 << 20):
-        tc = p.parent.parent / "TRAINING_COMPLETE.json"
-        if tc.is_file():
-            try:
-                tc_doc = read_json(tc)
-                rec_sha = tc_doc.get("final_ckpt_sha256")
-                rec_sz = tc_doc.get("final_ckpt_size")
-                if (
-                    isinstance(rec_sha, str)
-                    and len(rec_sha) == 64
-                    and (rec_sz is None or int(rec_sz) == info.st_size)
-                    and info.st_mtime_ns <= tc.stat().st_mtime_ns + 1_000_000_000
-                ):
-                    return rec_sha
-            except (OSError, ValueError, TypeError):
-                pass
-    return sha256_file(p)
+    return slow_checkpoint_sha(p) if p.parent.name == "checkpoints" else sha256_file(p)
 
 
 def _weight_sha_or_archived(path):
@@ -1170,6 +1162,9 @@ def _contract_provenance_sha(prov):
         "resnet_sha256": prov.get("resnet_sha256", ""),
         "models": prov.get("models", {}),
     }
+    if "verification" in prov:
+        core["verification"] = prov["verification"]
+        core["weight_file_sizes"] = prov["weight_file_sizes"]
     if "packs_manifest_sha256" in prov:
         core["packs_manifest_sha256"] = prov["packs_manifest_sha256"]
     else:
@@ -1178,7 +1173,9 @@ def _contract_provenance_sha(prov):
 
 
 def _merge_and_check_provenance(old_prov, new_prov):
-    for key in ("vlact_sha256", "resnet_sha256", "models"):
+    if old_prov.get("verification") != new_prov.get("verification"):
+        raise ValueError("Asset verification mode differs. Use the original verification mode or choose a new run tag.")
+    for key in ("vlact_sha256", "resnet_sha256", "models", "weight_file_sizes"):
         if old_prov.get(key) != new_prov.get(key):
             raise ValueError("Asset provenance differs. Choose a new run tag.")
     old_raw = str(old_prov.get("raw_manifest_sha256") or "")
@@ -1325,6 +1322,87 @@ def _control_stat(path):
     return _retry_control_io(lambda: _stat_if_present(path))
 
 
+@contextlib.contextmanager
+def _prepare_slow_launch(cmd, folder, width):
+    if os.environ.get("CAF_STAGE_RESUME", "0").strip() != "1":
+        yield cmd
+        return
+
+    from caf_vla import ckpt_io
+    from caf_vla.train_stage1_slow import (
+        _managed_resume_target, _validate_resume_for_load, discover_resume_state,
+    )
+
+    def check_source():
+        with job_fence():
+            if _managed_resume_target(folder / "resume_state") != source:
+                raise RuntimeError("Active resume slot changed during pre-launch staging")
+
+    started = time.monotonic()
+    interval = int(cmd.args[cmd.args.index("--resume_save_every_steps") + 1])
+    first_save = int(cmd.args[cmd.args.index("--resume_first_save_steps") + 1]) if "--resume_first_save_steps" in cmd.args else interval
+    with job_fence():
+        source = discover_resume_state(
+            folder, resume_save_every_steps=interval, resume_first_save_steps=first_save,
+            expected_world_size=width, no_deepspeed=False, verify_payloads=False,
+        )
+    if source is None:
+        fresh = dataclasses.replace(cmd, args=(*cmd.args, "--expect_no_resume"))
+        check_cli(fresh)
+        yield fresh
+        return
+    if not ckpt_io.is_nas_path(source):
+        yield cmd
+        return
+    max_steps = int(cmd.args[cmd.args.index("--max_steps_override") + 1])
+    target = cmd.args[cmd.args.index("--target_type") + 1]
+    seed = int(cmd.args[cmd.args.index("--seed") + 1])
+    expected = dict(world_size=width, max_steps=max_steps, seed=seed, target_type=target)
+    print(f"[PERF] phase=prelaunch_resume task={folder.name} width={width}", flush=True)
+    for attempt in range(2):
+        check_source()
+        staged = ckpt_io.stage_ckpt_for_load(source, force=True, allow_direct_fallback=False, stop=current_stop_event())
+        if staged == source or ckpt_io.is_nas_path(staged):
+            raise RuntimeError("Refusing to launch all ranks against an unstaged NAS checkpoint")
+        try:
+            check_source()
+            try:
+                ckpt_io.pin_prepared_resume(source, staged, owner_pid=os.getpid())
+                meta = _validate_resume_for_load(
+                    staged, source, expected, world_size=width, no_deepspeed=False, rank_filter=None,
+                    stop_at_step=max_steps, prelaunch=True,
+                )
+            except (ValueError, RuntimeError, FileNotFoundError, EOFError, KeyError, pickle.UnpicklingError) as exc:
+                if attempt:
+                    raise
+                check_source()
+                _retry_control_io(lambda: ckpt_io.confirm_prepared_source(source, staged), stop=current_stop_event())
+                _validate_resume_for_load(
+                    source, source, expected, world_size=width, no_deepspeed=False, rank_filter=None,
+                    stop_at_step=max_steps, prelaunch=True,
+                )
+                check_source()
+                ckpt_io.reject_staged_resume(staged, source)
+                print(f"[WARN] Rebuilding invalid local resume once ({type(exc).__name__})", flush=True)
+                continue
+            _retry_control_io(lambda: ckpt_io.confirm_prepared_source(source, staged), stop=current_stop_event())
+            check_source()
+            print(
+                f"[PERF] phase=prelaunch_ready task={folder.name} step={meta['successful_steps']} "
+                f"duration_s={time.monotonic() - started:.2f}",
+                flush=True,
+            )
+            prepared = dataclasses.replace(cmd, args=(*cmd.args,
+                "--prepared_resume_source", str(source), "--prepared_resume_local", str(staged),
+                "--prepared_resume_parent", str(os.getpid()),
+            ))
+            check_cli(prepared)
+            yield prepared
+            return
+        finally:
+            ckpt_io.unpin_ckpt_for_pid(staged)
+
+
 def train_slow(r, kind, seed, sync, run):
     slow_lock = r.root / "cluster_queue" / "slow_locks" / f"{r.task}_{kind}_{seed}.lock"
     stop_ev = current_stop_event()
@@ -1411,7 +1489,9 @@ def train_slow(r, kind, seed, sync, run):
                         hard_floor_gib=20,
                         warn_only=bool(getattr(sync, "warn_only_space", False)),
                     )
-                    run(r.slow(kind, seed))
+                    cmd = r.slow(kind, seed)
+                    with _prepare_slow_launch(cmd, folder, int(r.width)) as prepared:
+                        run(prepared)
             if not _retry_control_io(complete_path.is_file) or not _retry_control_io(path.is_file):
                 raise RuntimeError(f"Missing final slow export in {folder}")
             from caf_vla.train_stage1_slow import discard_resume, retire_interrupted_saves
@@ -1425,7 +1505,7 @@ def train_slow(r, kind, seed, sync, run):
                 or receipt["allow_tf32"] is not False
                 or receipt.get("use_csdw_weights") is not (kind == "csdw")
                 or receipt.get("smoke_run") is not r.smoke
-                or receipt.get("final_ckpt_sha256") != _retry_control_io(lambda: sha256_file(path))
+                or receipt.get("final_ckpt_sha256") != _retry_control_io(lambda: slow_checkpoint_sha(path, receipt))
                 or not _retry_control_io(path.stat).st_size
             ):
                 raise ValueError("Unexpected slow completion metadata")
@@ -2178,6 +2258,7 @@ def init_context(args, root, data):
         os.environ["CAF_RUA_SERVER_PYTHON"] = str(interpreter)
     env = os.environ.copy()
     env.setdefault("SWANLAB_LOG_DIR", str(root / "swanlog"))
+    env.setdefault("CAF_FAST_VERIFY", "1")
     if bool(getattr(args, "train_only", False)):
         env["CAF_SKIP_EGL_ENV"] = "1"
     env.update(
@@ -2830,7 +2911,10 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
     if recipes_ready is not None:
         recipes_ready.set()
     if not args.eval_deferred:
+        head_start = time.monotonic()
+        print(f"[PERF] phase=heads jobs={len(heads)}", flush=True)
         queue.run("heads", heads, outputs=lambda key: [root / "init" / (key + ".pt")])
+        print(f"[PERF] phase=heads_ready duration_s={time.monotonic() - head_start:.2f}", flush=True)
     if args.smoke:
         queue.run("smoke", {t: partial(smoke_task, r, sync) for t, r in recipes.items()})
         write_json(root / "summary.json", dict(smoke_run=True, tasks=list(recipes), pool="smoke"))
@@ -2927,6 +3011,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
                 )
             if wave1_items:
                 wave1_items.sort(key=lambda tup: (tup[0], tup[1]))
+                print(f"[PERF] phase=slow_queue jobs={len(wave1_items)}", flush=True)
                 queue.run_mixed([tup[2] for tup in wave1_items])
         else:
             for width in (8, 4, 2):
@@ -3130,18 +3215,18 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
             need_m42_stage or (not _stage_jobs_verified_fast("kitchen_post_train", post_jobs, post_in_digests))
         )
 
-        stage2a_items = []
+        stage2_items = []
         if need_m42_stage or need_post_stage:
-            stage2a_items.append(
+            stage2_items.append(
                 MixedJob(stage="kitchen_caches", key="motion_42", action=_build_m42_cache_fast, width=1, refresh=True)
             )
         if need_cmd_stage:
-            stage2a_items.append(
+            stage2_items.append(
                 MixedJob(stage="kitchen_caches", key="cmd_42", action=_build_cmd_cache_fast, width=1, refresh=True)
             )
         if args.include_offline_calib_ablation:
             for robot, group in groups.items():
-                stage2a_items.append(
+                stage2_items.append(
                     MixedJob(
                         stage="spindle_offline",
                         key=robot,
@@ -3152,7 +3237,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
                     )
                 )
         for t_mg, r_mg in sorted(mg_recipes.items(), key=lambda kv: -kv[1].steps):
-            stage2a_items.append(
+            stage2_items.append(
                 MixedJob(
                     stage="benchmark_train",
                     key=t_mg,
@@ -3162,52 +3247,52 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
                     inputs_digest=(lambda r_cur=r_mg: _mg12_train_inputs_digest(root, r_cur, portfolio)),
                 )
             )
-        if stage2a_items:
-            queue.run_mixed(stage2a_items)
-
-        if need_cmd_stage or need_m42_stage or need_post_stage:
-            stage2b_items = []
-            if need_cmd_stage:
-                for k_c in ("a2c2", "cmd_fresh", "cmd_stale_trained"):
-                    stage2b_items.append(
-                        MixedJob(
-                            stage="kitchen_train",
-                            key=k_c,
-                            action=cmd_train_jobs[k_c],
-                            width=1,
-                            inputs_digest=cmd_in_digests[k_c],
-                        )
+        if need_cmd_stage:
+            for k_c in ("a2c2", "cmd_fresh", "cmd_stale_trained"):
+                stage2_items.append(
+                    MixedJob(
+                        stage="kitchen_train",
+                        key=k_c,
+                        action=cmd_train_jobs[k_c],
+                        width=1,
+                        inputs_digest=cmd_in_digests[k_c],
+                        deps=(("kitchen_caches", "cmd_42"),),
                     )
+                )
+        motion_cache_deps = (("kitchen_caches", "motion_42"),)
+        if need_m42_stage:
+            for k_m, fn_m in m42_jobs.items():
+                stage2_items.append(
+                    MixedJob(
+                        stage="kitchen_train",
+                        key=k_m,
+                        action=fn_m,
+                        width=1,
+                        inputs_digest=m42_in_digests[k_m],
+                        deps=motion_cache_deps,
+                    )
+                )
+        if need_post_stage:
+            post_deps = motion_cache_deps
             if need_m42_stage:
-                for k_m, fn_m in m42_jobs.items():
-                    stage2b_items.append(
-                        MixedJob(
-                            stage="kitchen_train",
-                            key=k_m,
-                            action=fn_m,
-                            width=1,
-                            inputs_digest=m42_in_digests[k_m],
-                        )
+                post_deps += (("kitchen_train", f"cand_{primary_cand}"),)
+            for k_p, fn_p in post_jobs.items():
+                stage2_items.append(
+                    MixedJob(
+                        stage="kitchen_post_train",
+                        key=k_p,
+                        action=fn_p,
+                        width=1,
+                        inputs_digest=post_in_digests[k_p],
+                        deps=post_deps,
                     )
-            if need_post_stage:
-                post_deps = (("kitchen_train", f"cand_{primary_cand}"),) if need_m42_stage else ()
-                for k_p, fn_p in post_jobs.items():
-                    stage2b_items.append(
-                        MixedJob(
-                            stage="kitchen_post_train",
-                            key=k_p,
-                            action=fn_p,
-                            width=1,
-                            inputs_digest=post_in_digests[k_p],
-                            deps=post_deps,
-                        )
-                    )
-            if stage2b_items:
-                queue.run_mixed(stage2b_items)
-            if need_post_stage and sync.primary and hasattr(sync, "send_many"):
-                rc_diags = [p for p in (r_rc.out / "qfixed.json", r_rc.out / "diag_parity.json") if p.is_file()]
-                if rc_diags:
-                    sync.send_many(rc_diags)
+                )
+        if stage2_items:
+            queue.run_mixed(stage2_items)
+        if need_post_stage and sync.primary and hasattr(sync, "send_many"):
+            rc_diags = [p for p in (r_rc.out / "qfixed.json", r_rc.out / "diag_parity.json") if p.is_file()]
+            if rc_diags:
+                sync.send_many(rc_diags)
         if sync.primary:
             with queue.rank_lease.fence() if queue.rank_lease else contextlib.nullcontext():
                 cleanup_features(r_rc, "cmd", 42)
@@ -4641,8 +4726,78 @@ def _all_packs_prematerialized(recipes, *, eval_deferred=False):
     return all(all((r_pk.pack / req).is_file() for req in reqs) for r_pk in recipes.values())
 
 
+def _training_pack_root(data):
+    return data / "CAF-VLA" / "raw_datasets"
+
+
+class _AssetStop:
+    def __init__(self, queue):
+        self.queue = queue
+        self.abort = threading.Event()
+        self.check_at = 0.0
+        self.guard = threading.Lock()
+
+    def is_set(self):
+        if self.abort.is_set() or self.queue.stop.is_set():
+            return True
+        run = getattr(self.queue, "run_uuid", "")
+        if run and time.monotonic() >= self.check_at and self.guard.acquire(blocking=False):
+            try:
+                self.check_at = time.monotonic() + 5.0
+                if _check_cancel_state(self.queue.control, run, retries=1) == "cancelled" and self.queue.run_uuid == run:
+                    self.abort.set()
+            finally:
+                self.guard.release()
+        return self.abort.is_set() or self.queue.stop.is_set()
+
+    def wait(self, seconds):
+        return self.abort.wait(seconds) or self.is_set()
+
+
+def _verify_local_training_assets(queue, data, contract_path, *, snapshot=None, fresh=False):
+    result = None
+    stop = _AssetStop(queue)
+
+    def verify(_run):
+        nonlocal result
+        with job_fence():
+            pass
+        result = verified_training_assets(data, prepare_links=not fresh, stop=stop, snapshot=snapshot)
+        with job_fence():
+            pass
+
+    queue.run("assets", {"download": verify}, refresh=True, outputs=lambda _: [contract_path])
+    if result is None:
+        result = verified_training_assets(data, prepare_links=False, stop=stop, snapshot=snapshot)
+    return result
+
+
+def _join_with_asset_prefetch(queue, data, rank, total_nodes, *, prefetch, **kwargs):
+    if not prefetch:
+        return generation_barrier(queue, rank, total_nodes, **kwargs)
+    from concurrent.futures import ThreadPoolExecutor
+
+    stop = _AssetStop(queue)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(verified_training_assets, data, prepare_links=False, stop=stop)
+        try:
+            launch = generation_barrier(queue, rank, total_nodes, **kwargs)
+        except BaseException:
+            stop.abort.set()
+            raise
+        try:
+            future.result()
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            if stop.is_set():
+                raise InterruptedError("Asset verification cancelled") from exc
+            print(f"[PERF] phase=asset_prefetch_retry reason={type(exc).__name__}", flush=True)
+        return launch
+
+
 def main(argv=None):
     args = parse_args(argv)
+    fast_assets = args.offline_assets and os.environ.get("CAF_FAST_VERIFY", "1").strip() == "1"
+    verification_options = {"fast_verify": True} if fast_assets else {}
     if args.results_hf_repo:
         os.environ["RESULTS_HF_REPO"] = args.results_hf_repo.strip()
     if args.results_prefix:
@@ -4650,7 +4805,8 @@ def main(argv=None):
     data = args.data_dir.resolve()
     tag = ("smoke-" if args.smoke else "") + args.run_tag
     root = args.work_dir.resolve() / tag
-    raw = resolve_raw_dir(data)
+    pack_training = args.train_only and not args.smoke
+    raw = _training_pack_root(data) if pack_training else resolve_raw_dir(data, **verification_options)
     if args.smoke:
         recipes = {
             "Stack_D1": Recipe(root, raw, "Stack_D1", 2, "7d", 1, "Panda", True),
@@ -4677,13 +4833,18 @@ def main(argv=None):
         (args.train_only or args.eval_deferred)
         and _all_packs_prematerialized(recipes, eval_deferred=args.eval_deferred)
     )
-    missing_mg_tasks = [
+    offline_packs = bool(pack_training and args.offline_assets and packs_prematerialized and not args.track_c)
+    fresh = os.environ.get("CAF_FRESH_INPUTS") == "1"
+    if fresh and not offline_packs:
+        raise ValueError("Fresh offline training requires complete input packs and offline training assets")
+    asset_snapshot = {}
+    missing_mg_tasks = [] if packs_prematerialized else [
         t_pk
         for t_pk, r_pk in recipes.items()
         if (not r_pk.rc) and (not _all_packs_prematerialized({t_pk: r_pk}, eval_deferred=False))
     ]
     need_mg_arch = bool(missing_mg_tasks)
-    need_rc_arch = any(
+    need_rc_arch = not packs_prematerialized and any(
         r_pk.rc and (not _all_packs_prematerialized({t_pk: r_pk}, eval_deferred=False))
         for t_pk, r_pk in recipes.items()
     )
@@ -4782,6 +4943,12 @@ def main(argv=None):
     finished = threading.Event()
     lock = control / ("primary.claim" if primary else f"helper_{rank}.claim")
     cur_launch_mode = "train_only" if args.train_only else ("eval_deferred" if args.eval_deferred else "full")
+    startup_start = time.monotonic()
+
+    def startup_phase(phase):
+        print(f"[PERF] rank={rank} phase={phase} elapsed_s={time.monotonic() - startup_start:.2f}", flush=True)
+
+    startup_phase("rank_claim")
     if _wait_for_stale_rank_lock(
         control, lock, primary=primary, rank=rank, contract_sha=base_contract_sha, launch_mode=cur_launch_mode
     ) == "done":
@@ -4866,12 +5033,17 @@ def main(argv=None):
             prov_sha = ""
             total_nodes = args.gpus // len(queue.ids)
             if primary:
+                startup_phase("assets")
                 sync.preflight_verify()
                 if sync.enabled:
                     reporter = threading.Thread(target=heartbeat, args=(queue, sync, finished, prune), daemon=True)
                     reporter.start()
-                queue.run("assets", {"download": lambda run: run(download)}, refresh=True,
-                          outputs=lambda _: [contract_path])
+                if offline_packs:
+                    prov = _verify_local_training_assets(queue, data, contract_path, snapshot=asset_snapshot, fresh=fresh)
+                else:
+                    queue.run("assets", {"download": lambda run: run(download)}, refresh=True,
+                              outputs=lambda _: [contract_path])
+                startup_phase("assets_ready")
                 if will_assemble_packs and not _all_packs_prematerialized(recipes, eval_deferred=False):
                     asm_args = [
                         "--archive-root",
@@ -4898,16 +5070,20 @@ def main(argv=None):
                         outputs=lambda _: [r_pk.pack / "manifest.json" for r_pk in recipes.values()],
                     )
                     packs_prematerialized = _all_packs_prematerialized(recipes, eval_deferred=False)
-                raw = resolve_raw_dir(data)
+                raw = (_training_pack_root(data) if pack_training and packs_prematerialized
+                       else resolve_raw_dir(data, **verification_options))
                 allow_missing_rcpt = args.offline_assets and (os.environ.get("STRICT_MODEL_RECEIPT", "0").strip() != "1")
-                prov = build_assets_provenance(
-                    data,
-                    raw,
-                    skip_rua=not args.track_c,
-                    strict=not args.smoke,
-                    skip_raw=packs_prematerialized,
-                    allow_missing_receipt=allow_missing_rcpt,
-                )
+                startup_phase("primary_provenance")
+                if not offline_packs:
+                    prov = build_assets_provenance(
+                        data,
+                        raw,
+                        skip_rua=not args.track_c,
+                        strict=not args.smoke,
+                        skip_raw=packs_prematerialized,
+                        allow_missing_receipt=allow_missing_rcpt,
+                        **verification_options,
+                    )
                 def _packs_prov_map():
                     out_pm = {}
                     for t_pk, r_pk in sorted(recipes.items()):
@@ -4926,10 +5102,13 @@ def main(argv=None):
                     prov = _merge_and_check_provenance(old_prov, prov)
                 write_json(prov_path, prov, lease=acquired)
                 prov_sha = _contract_provenance_sha(prov)
-            barrier_launch = generation_barrier(
+            startup_phase("generation_barrier")
+            barrier_launch = _join_with_asset_prefetch(
                 queue,
+                data,
                 rank,
                 total_nodes,
+                prefetch=offline_packs and not primary,
                 rank_lease=acquired,
                 assets_provenance_sha=prov_sha,
                 launch_mode=cur_launch_mode,
@@ -4938,9 +5117,11 @@ def main(argv=None):
                 eval_non_primary_pool=str(args.eval_non_primary_pool),
             )
             verified_launch = launch_doc if primary else barrier_launch
+            startup_phase("node_verification")
             if not packs_prematerialized and (args.train_only or args.eval_deferred):
                 packs_prematerialized = _all_packs_prematerialized(recipes, eval_deferred=args.eval_deferred)
-            raw = resolve_raw_dir(data)
+            raw = (_training_pack_root(data) if pack_training and packs_prematerialized
+                   else resolve_raw_dir(data, **verification_options))
             recipes = {t: dataclasses.replace(r, raw=raw) for t, r in recipes.items()}
             if not primary and not args.mg_only and (not args.train_only):
                 unpack_kitchen(raw, ROOT / "third_party/robocasa/robocasa/models/assets")
@@ -4965,14 +5146,18 @@ def main(argv=None):
             prov_sha = _contract_provenance_sha(saved_prov)
             if not primary:
                 allow_missing_rcpt = args.offline_assets and (os.environ.get("STRICT_MODEL_RECEIPT", "0").strip() != "1")
-                local_prov = build_assets_provenance(
-                    data,
-                    raw,
-                    skip_rua=not args.track_c,
-                    strict=not args.smoke,
-                    skip_raw=packs_prematerialized,
-                    allow_missing_receipt=allow_missing_rcpt,
-                )
+                if offline_packs:
+                    local_prov = verified_training_assets(data, prepare_links=False, stop=_AssetStop(queue), snapshot=asset_snapshot)
+                else:
+                    local_prov = build_assets_provenance(
+                        data,
+                        raw,
+                        skip_rua=not args.track_c,
+                        strict=not args.smoke,
+                        skip_raw=packs_prematerialized,
+                        allow_missing_receipt=allow_missing_rcpt,
+                        **verification_options,
+                    )
                 if packs_prematerialized or ("packs_manifest_sha256" in saved_prov):
                     loc_pm = {}
                     for t_pk, r_pk in sorted(recipes.items()):
@@ -5151,6 +5336,7 @@ def main(argv=None):
                     lease=acquired,
                 )
             queue.contract_sha = hashlib.sha256(f"{base_contract_sha}:{prov_sha}".encode()).hexdigest()
+            startup_phase("cluster_verified")
             watcher = threading.Thread(
                 target=watch_cancellation,
                 args=(queue, finished),
@@ -5167,6 +5353,8 @@ def main(argv=None):
             if not args.train_only:
                 with ThreadPoolExecutor(len(queue.ids)) as pool:
                     list(pool.map(probe, queue.ids))
+            if offline_packs:
+                check_training_asset_snapshot(asset_snapshot, stop=_AssetStop(queue))
             run_experiment(args, recipes, queue, sync, data, recipes_ready=recipes_ready, verified_launch=verified_launch)
             post_cancel_st = _check_cancel_with_grace(unknown_grace_s)
             if post_cancel_st == "unknown":
@@ -5200,8 +5388,12 @@ def main(argv=None):
                         return
                     for t_s, k_s, s_s in slow_schedule(recipes, args.rc_include_csdw):
                         ck_s = recipes[t_s].ckpt(k_s, s_s)
+                        tc_p = recipes[t_s].slow_dir(k_s, s_s) / "TRAINING_COMPLETE.json"
+                        if not tc_p.is_file():
+                            raise ArtifactMismatch(f"Slow TRAINING_COMPLETE missing before final delivery: {t_s}/{k_s}_{s_s}")
+                        record = read_json(tc_p)
                         try:
-                            ck_sha = sha256_file(ck_s)
+                            ck_sha = slow_checkpoint_sha(ck_s, record)
                         except FileNotFoundError:
                             if not sync.enabled:
                                 raise ArtifactMismatch(f"Required local slow checkpoint missing in offline mode: {t_s}/{k_s}_{s_s}")
@@ -5212,8 +5404,7 @@ def main(argv=None):
                                 remote_prefix=sync.remote_prefix,
                                 check_remote_identity=True,
                             )
-                        tc_p = recipes[t_s].slow_dir(k_s, s_s) / "TRAINING_COMPLETE.json"
-                        if not tc_p.is_file() or read_json(tc_p).get("final_ckpt_sha256") != ck_sha:
+                        if record.get("final_ckpt_sha256") != ck_sha:
                             raise ArtifactMismatch(f"Slow TRAINING_COMPLETE mismatch before final delivery: {t_s}/{k_s}_{s_s}")
                     portfolio_fin = parse_candidates_spec(args.candidates, args.champion)
                     primary_fin = primary_candidate_for(portfolio_fin)

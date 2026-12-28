@@ -13,8 +13,9 @@ from caf_vla.precision import enforce_strict_fp32_no_tf32
 def _file_sha256(p: Path) -> str:
     h = hashlib.sha256()
     with open(p, "rb") as f:
-        for b in iter(lambda: f.read(1 << 20), b""):
-            h.update(b)
+        buf = memoryview(bytearray(min(1 << 20, max(4096, os.fstat(f.fileno()).st_size))))
+        while n := f.readinto(buf):
+            h.update(buf[:n])
     return h.hexdigest()
 
 
@@ -28,7 +29,8 @@ def _state_dict_sha256(sd: dict) -> str:
             t = v.detach().cpu().contiguous()
             h.update(str(t.dtype).encode("utf-8"))
             h.update(str(tuple(t.shape)).encode("utf-8"))
-            h.update(t.reshape(-1).view(torch.uint8).numpy().tobytes())
+            raw_u8 = t.as_strided((t.numel(),), (1,)).view(torch.uint8)
+            h.update(memoryview(raw_u8.numpy()))
         else:
             h.update(repr(v).encode("utf-8"))
         h.update(b"\x00")

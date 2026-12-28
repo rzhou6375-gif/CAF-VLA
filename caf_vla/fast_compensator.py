@@ -67,6 +67,10 @@ class DeepStackWristExtractor(nn.Module):
         self.register_buffer(
             "img_std", torch.tensor(image_std, dtype=torch.float32).view(1, 3, 1, 1), persistent=False
         )
+        grid_side = 256 // self.patch_size
+        self.register_buffer(
+            "_patch_grid_256", torch.tensor([[1, grid_side, grid_side]], dtype=torch.long), persistent=False
+        )
         if (
             not torch.isfinite(self.img_mean).all()
             or not torch.isfinite(self.img_std).all()
@@ -158,11 +162,15 @@ class DeepStackWristExtractor(nn.Module):
         x = img_uint8_bhwc.permute(0, 3, 1, 2).float()
         scale = 1.0 / (1.0 / 255.0)
         x = (x - mean * scale) / (std * scale)
-        x = x.unsqueeze(1).repeat(1, tp, 1, 1, 1)
+        x = x.unsqueeze(1).expand(-1, tp, -1, -1, -1)
         x = x.reshape(B, tp, 3, gh // ms, ms, ps, gw // ms, ms, ps)
         x = x.permute(0, 3, 6, 4, 7, 2, 1, 5, 8).contiguous()
         pixel_values = x.reshape(B * gh * gw, 3 * tp * ps * ps)
-        grid_thw = torch.tensor([[1, gh, gw]], device=device, dtype=torch.long).repeat(B, 1)
+        if self._patch_grid_256.device == device:
+            grid_thw = self._patch_grid_256.repeat(B, 1)
+        else:
+            grid_thw = torch.full((B, 3), gh, device=device, dtype=torch.long)
+            grid_thw[:, 0] = 1
         return (pixel_values, grid_thw)
 
     @torch.no_grad()

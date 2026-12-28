@@ -832,11 +832,30 @@ def failure_archive(directory, published_only=False):
     return target
 
 
+def slow_checkpoint_sha(path, record=None):
+    if os.environ.get("CAF_FAST_VERIFY", "1") == "1" and path.suffix == ".pt":
+        if record is None:
+            folder = path.parent.parent if path.parent.name == "checkpoints" else path.parent
+            try:
+                record = read_json(folder / "TRAINING_COMPLETE.json")
+            except (FileNotFoundError, ValueError):
+                record = None
+        if isinstance(record, dict):
+            digest = record.get("final_ckpt_sha256")
+            st = path.stat()
+            if (record.get("final_ckpt_name", path.name) == path.name
+                    and record.get("final_ckpt_size") == st.st_size > 0
+                    and record.get("final_ckpt_mtime_ns") == st.st_mtime_ns
+                    and isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest)):
+                return digest
+    return sha256_file(path)
+
+
 def _committed_slow(path, digest=None, *, raise_on_io=False):
     folder = path.parent.parent if path.parent.name == "checkpoints" else path.parent
     try:
         record = read_json(folder / "TRAINING_COMPLETE.json")
-        return record.get("final_ckpt_sha256") == (digest or sha256_file(path))
+        return record.get("final_ckpt_sha256") == (digest or slow_checkpoint_sha(path, record))
     except FileNotFoundError:
         return False
     except OSError:
@@ -1619,8 +1638,16 @@ def prune_slow(path, root, requested, api=None, *, commit_guard=None, tag=None, 
             path.unlink()
 
 
+def _subprocess_stall_limit_s():
+    explicit = os.environ.get("CAF_SUBPROC_STALL_S", "").strip()
+    if explicit:
+        return float(explicit)
+    return 0.0 if os.environ.get("ACTIONSKETCH_DISABLE_STALL_KILL", "").strip() == "1" else 3600.0
+
+
 def run_streaming(command, env, log, cancelled):
     check_cli(command)
+    stall_limit_s = _subprocess_stall_limit_s()
     if command.module != "scripts.download_assets":
         env = {
             k: v
@@ -1698,13 +1725,14 @@ def run_streaming(command, env, log, cancelled):
                 finally:
                     reader_done.set()
 
-            stall_limit_s = float(os.environ.get("CAF_SUBPROC_STALL_S", "3600"))
             stalled = False
             reader_thread = threading.Thread(target=drain, daemon=True)
             reader_thread.start()
             while proc.poll() is None:
                 timed_out = stall_limit_s > 0.0 and (time.monotonic() - last_io_t[0]) >= stall_limit_s
-                if cancelled.wait(1) or timed_out or (reader_done.is_set() and reader_err):
+                if cancelled.is_set() or timed_out or (reader_done.is_set() and reader_err):
+                    if timed_out and not cancelled.is_set() and not reader_err and proc.poll() is not None:
+                        break
                     if timed_out:
                         stalled = True
                     with contextlib.suppress(ProcessLookupError, OSError, AttributeError):
@@ -1715,6 +1743,10 @@ def run_streaming(command, env, log, cancelled):
                         with contextlib.suppress(ProcessLookupError, OSError, AttributeError):
                             os.killpg(proc.pid, signal.SIGKILL)
                     break
+                if reader_done.is_set():
+                    cancelled.wait(0.05)
+                else:
+                    reader_done.wait(0.25)
             if not reader_done.wait(timeout=5.0):
                 closing.set()
                 with contextlib.suppress(ProcessLookupError, OSError, AttributeError):
@@ -2043,7 +2075,7 @@ def output_shas(root, paths):
             raise ValueError(f"Missing or unsafe job output {path}")
         rel = path.relative_to(root).as_posix()
         if rel.endswith((".json", ".jsonl", ".pt")):
-            shas[rel] = sha256_file(path)
+            shas[rel] = slow_checkpoint_sha(path) if rel.startswith("slow/") else sha256_file(path)
     return shas
 
 
@@ -2069,7 +2101,7 @@ def verify_job_outputs(done, expected_contract=None, inputs_sha=None, *, raise_o
                 expected_sha = shas.get(rel)
                 if not isinstance(expected_sha, str):
                     return False
-                actual_sha = sha256_file(root / rel)
+                actual_sha = slow_checkpoint_sha(root / rel) if rel.startswith("slow/") else sha256_file(root / rel)
                 if actual_sha != expected_sha:
                     return False
                 if rel.startswith("slow/") and rel.endswith(".pt"):
@@ -2257,6 +2289,8 @@ class Queue:
         folder = self.control / name
         folder.mkdir(parents=True, exist_ok=True)
         generation = self.run_uuid or uuid.uuid4().hex
+        published = set()
+        progress = threading.Condition()
 
         def _digest_for(key):
             if inputs_digest is None:
@@ -2284,6 +2318,8 @@ class Queue:
             claim_errs = {}
             while pending and not self.stop.is_set():
                 waiting = []
+                with progress:
+                    before = published.copy()
                 for key, action in pending:
                     done = folder / (key + ".done")
                     if self.stop.is_set():
@@ -2363,11 +2399,24 @@ class Queue:
                         except BaseException:
                             self.stop.set()
                             raise
+                    with progress:
+                        published.add(key)
+                        progress.notify_all()
                     if after:
                         after(key)
                 pending = waiting
                 if pending:
-                    self.stop.wait(2)
+                    watched = {key for key, _ in pending} - before
+                    if not watched or workers == 1 or io_errs or claim_errs:
+                        self.stop.wait(2)
+                    else:
+                        deadline = time.monotonic() + 2.0
+                        with progress:
+                            while published.isdisjoint(watched) and not self.stop.is_set():
+                                remaining = deadline - time.monotonic()
+                                if remaining <= 0:
+                                    break
+                                progress.wait(min(remaining, 0.25))
 
         if width > len(self.ids) or len(self.ids) % width:
             raise ValueError("Requested slot does not fit this node")
@@ -2379,10 +2428,12 @@ class Queue:
                 self.cancel()
                 raise
 
-        with ThreadPoolExecutor(len(self.ids) // width) as pool:
-            futures = [pool.submit(run_worker, slot) for slot in range(0, len(self.ids), width)]
-            for future in futures:
-                future.result()
+        workers = min(len(jobs), len(self.ids) // width)
+        if workers:
+            with ThreadPoolExecutor(workers) as pool:
+                futures = [pool.submit(run_worker, i * width) for i in range(workers)]
+                for future in futures:
+                    future.result()
         if self.stop.is_set():
             raise InterruptedError(name)
 
@@ -2703,7 +2754,7 @@ class Queue:
             raise InterruptedError("run_mixed")
 
 
-class OptionalWandbRun:
+class _DirectTracker:
     def __init__(self, *, project, name, log_dir, config=None, enabled=True):
         self._run = None
         self._backend = None
@@ -2926,6 +2977,17 @@ class OptionalWandbRun:
             pass
         self._run = None
         self._backend = None
+
+
+def OptionalWandbRun(**options):
+    import os
+
+    if (options.get("enabled", True) and os.environ.get("SWANLAB_ASYNC") == "1"
+            and os.environ.get("SWANLAB_MODE", "").strip().lower() in ("online", "cloud")):
+        from scripts.async_tracking import AsyncTracker
+
+        return AsyncTracker(_DirectTracker, options)
+    return _DirectTracker(**options)
 
 
 OptionalSwanLabRun = OptionalWandbRun

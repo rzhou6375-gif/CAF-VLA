@@ -408,7 +408,6 @@ def test_run_experiment_train_only_fast_schedule_and_fallback(tmp_path, monkeypa
     monkeypatch.setenv("CAF_FAST_SCHEDULE", fast_env)
     monkeypatch.setattr(pipeline, "require_space", lambda *a, **k: None)
     monkeypatch.setattr(cluster, "slot_env", lambda ids, slot, base=None: {"CUDA_VISIBLE_DEVICES": ",".join(ids), "SLOT": str(slot)})
-    monkeypatch.setattr(cluster, "_run_attempt", _make_fake_run_attempt(tmp_path))
 
     root = tmp_path / f"run_{fast_env}"
     raw = tmp_path / "raw"
@@ -419,6 +418,42 @@ def test_run_experiment_train_only_fast_schedule_and_fallback(tmp_path, monkeypa
     _seed_fake_packs(root, recipes)
     q = _make_queue(root, [str(i) for i in range(8)])
     sync = cluster.HuggingFaceResultsSync(root, f"t_{fast_env}", enabled=False, primary=True)
+    fake_attempt = _make_fake_run_attempt(tmp_path)
+    cmd_fast_started = threading.Event()
+    motion_fast_started = threading.Event()
+    mg_benchmark_active = threading.Event()
+    cmd_cache_done = q.control / "kitchen_caches" / "cmd_42.done"
+    motion_cache_done = q.control / "kitchen_caches" / "motion_42.done"
+    primary_fast_done = q.control / "kitchen_train" / "cand_Dynamic.done"
+    original_benchmark_train = pipeline.benchmark_train
+
+    def controlled_benchmark_train(*args):
+        mg_benchmark_active.set()
+        assert motion_fast_started.wait(timeout=15), "RC motion Fast did not start while MG training was active"
+        return original_benchmark_train(*args)
+
+    def controlled_attempt(cmd, env, log, stop, lease):
+        if exp_fast:
+            stage = log.parent.name
+            if stage == "kitchen_caches" and log.stem == "motion_42":
+                assert cmd_fast_started.wait(timeout=15), "RC cmd Fast waited for the unrelated motion cache"
+            if stage == "kitchen_train" and log.stem == "a2c2":
+                assert cmd_cache_done.is_file()
+                assert not motion_cache_done.is_file()
+                cmd_fast_started.set()
+            if stage == "kitchen_train" and log.stem == "cand_Dynamic":
+                assert motion_cache_done.is_file()
+                assert mg_benchmark_active.wait(timeout=15)
+                assert not (q.control / "benchmark_train" / "Stack_D1.done").is_file()
+                motion_fast_started.set()
+            if stage == "kitchen_post_train":
+                assert motion_cache_done.is_file()
+                assert primary_fast_done.is_file()
+        return fake_attempt(cmd, env, log, stop, lease)
+
+    if exp_fast:
+        monkeypatch.setattr(pipeline, "benchmark_train", controlled_benchmark_train)
+    monkeypatch.setattr(cluster, "_run_attempt", controlled_attempt)
     args = SimpleNamespace(
         rc_mode="rc24",
         rc_action_mode="12d",
@@ -462,15 +497,43 @@ def test_run_experiment_train_only_fast_schedule_and_fallback(tmp_path, monkeypa
     assert not (root / "features" / "rc24" / "cmd_42" / "anchor.h5").exists()
     assert not (root / "features" / "rc24" / "cmd_42" / "wrist.npy").exists()
     if exp_fast:
-        assert len(mixed_calls) == 4
+        assert cmd_fast_started.is_set() and motion_fast_started.is_set()
+        assert len(mixed_calls) == 3
         assert ("slow_8", "rc24_motion_42", 8) in mixed_calls[0]
         assert ("slow_2", "Stack_D1_motion_42", 2) in mixed_calls[0]
         assert ("kitchen_caches", "motion_42", 1) in mixed_calls[1]
         assert ("benchmark_train", "Stack_D1", 1) in mixed_calls[1]
-        assert ("kitchen_train", "a2c2", 1) in mixed_calls[2]
-        assert ("kitchen_post_train", "motion_rpred", 1) in mixed_calls[2]
-        assert ("slow_csdw_8", "rc24_csdw_42", 8) in mixed_calls[3]
-        assert ("slow_csdw_2", "Stack_D1_csdw_42", 2) in mixed_calls[3]
+        assert ("kitchen_train", "a2c2", 1) in mixed_calls[1]
+        assert ("kitchen_post_train", "motion_rpred", 1) in mixed_calls[1]
+        assert ("slow_csdw_8", "rc24_csdw_42", 8) in mixed_calls[2]
+        assert ("slow_csdw_2", "Stack_D1_csdw_42", 2) in mixed_calls[2]
+
+        legacy_primary_done = q.control / "kitchen_motion_42_train" / primary_fast_done.name
+        legacy_primary_done.parent.mkdir()
+        primary_fast_done.rename(legacy_primary_done)
+        qfixed = recipes["rc24"].out / "qfixed.json"
+        assert qfixed.read_bytes() == b"{}"
+        qfixed.write_bytes(b"[]")
+        resumed_queue = _make_queue(root, q.ids, run_uuid="gen2")
+        resumed_calls = []
+
+        def resumed_attempt(cmd, env, log, stop, lease):
+            resumed_calls.append((log.parent.name, log.stem))
+            if log.parent.name == "kitchen_post_train":
+                assert read_json(motion_cache_done)["run_uuid"] == resumed_queue.run_uuid
+                assert cluster.verify_job_outputs(legacy_primary_done, resumed_queue.contract_sha)
+            return fake_attempt(cmd, env, log, stop, lease)
+
+        monkeypatch.setattr(cluster, "_run_attempt", resumed_attempt)
+        pipeline.run_experiment(args, recipes, resumed_queue, sync, tmp_path)
+        assert resumed_calls == [
+            ("kitchen_caches", "motion_42"),
+            ("kitchen_caches", "motion_42"),
+            ("kitchen_post_train", "diag_qfixed"),
+        ]
+        assert qfixed.read_bytes() == b"{}"
+        assert read_json(cmd_cache_done)["run_uuid"] == q.run_uuid
+        assert not (root / "features" / "rc24" / "motion_42" / "wrist.npy").exists()
     else:
         assert mixed_calls == []
 
@@ -790,17 +853,20 @@ def test_round2_real_lease_no_deadlock_and_strict_publish_and_retire(tmp_path, m
             pass
 
         def save_state(self, dst):
+            import torch
+
             p = Path(dst)
             (p / "latest").write_text("pytorch_model", encoding="utf-8")
-            (p / "custom_checkpoint_0.pkl").write_bytes(b"sched")
-            (p / "random_states_0.pkl").write_bytes(b"rng0")
+            step = 4000 if (out_dir / "resume_state").exists() else 2000
+            torch.save({"last_epoch": step, "base_lrs": [1e-4]}, p / "custom_checkpoint_0.pkl")
+            torch.save(slow_mod._snapshot_rng_state(), p / "random_states_0.pkl")
             if self.include_rng1:
-                (p / "random_states_1.pkl").write_bytes(b"rng1")
+                torch.save(slow_mod._snapshot_rng_state(), p / "random_states_1.pkl")
             sub = p / "pytorch_model"
             sub.mkdir(exist_ok=True)
-            (sub / "mp_rank_00_model_states.pt").write_bytes(b"model")
-            (sub / "bf16_zero_pp_rank_0_mp_rank_00_optim_states.pt").write_bytes(b"opt0")
-            (sub / "bf16_zero_pp_rank_1_mp_rank_00_optim_states.pt").write_bytes(b"opt1")
+            torch.save({"module": {}}, sub / "mp_rank_00_model_states.pt")
+            for rank in range(2):
+                torch.save({"step": step}, sub / f"bf16_zero_pp_rank_{rank}_mp_rank_00_optim_states.pt")
 
     monkeypatch.setattr(slow_mod, "host_save_lock", lambda: contextlib.nullcontext())
     if os.name == "nt":

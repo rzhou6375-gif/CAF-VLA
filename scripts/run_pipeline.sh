@@ -41,10 +41,11 @@ if [[ -n "${SWANLAB_API_KEY:-}" ]]; then
     _DEFAULT_SWANLAB_MODE="online"
 fi
 export SWANLAB_MODE="${SWANLAB_MODE:-${_DEFAULT_SWANLAB_MODE}}"
+export SWANLAB_ASYNC="${SWANLAB_ASYNC:-1}"
 export SWANLAB_ON_ONLINE_ERROR="${SWANLAB_ON_ONLINE_ERROR:-offline}"
 export CAF_NAS_PREFIXES="${CAF_NAS_PREFIXES:-/mnt/bn/}"
 export CAF_REQUIRE_NASTK="${CAF_REQUIRE_NASTK:-0}"
-export CAF_STAGE_CKPT="${CAF_STAGE_CKPT:-auto}"
+export CAF_STAGE_CKPT="${CAF_STAGE_CKPT:-0}"
 export CAF_LOCAL_CKPT_DIR="${CAF_LOCAL_CKPT_DIR:-/tmp/caf_vla_ckpt_cache_$(id -u)}"
 export CAF_LOCAL_CKPT_MAX_GB="${CAF_LOCAL_CKPT_MAX_GB:-250}"
 export STARVLA_ROOT="$REPO_DIR/third_party/starVLA"

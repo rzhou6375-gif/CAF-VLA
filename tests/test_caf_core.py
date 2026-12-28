@@ -18,7 +18,7 @@ from caf_vla import train_stage2_fast as train
 from caf_vla.fast_compensator import DeepStackWristExtractor
 from caf_vla.precision import enforce_strict_fp32_no_tf32, peak10_milestones
 import itertools
-from caf_vla import build_pack, data_pack, robocasa_adapter, train_stage1_slow
+from caf_vla import build_pack, data_pack, robocasa_adapter, starvla_slow, train_stage1_slow
 from caf_vla.geometry import compute_split_sha256, fit_b1_clean, transform_world_eef_to_base_local
 from caf_vla.starvla_slow import left_pad_tokens, make_language_tokenizer
 
@@ -1286,6 +1286,75 @@ def test_stage1_rgb_collate_single_contiguous_batch(views):
     batch[0]["image"] = batch[0]["image"].astype(np.float32)
     with pytest.raises(ValueError, match="RGB"):
         train_stage1_slow.collate_starvla_list(batch)
+
+
+@pytest.mark.parametrize("weight_field", [None, "csdw_weight", "csdw_weight_chunk"])
+def test_stage1_packed_batch_matches_legacy_forward(weight_field, monkeypatch):
+    samples = []
+    for item in range(2):
+        example = {
+            "image": np.full((3, 256, 256, 3), item, dtype=np.uint8),
+            "lang": f"task {item}",
+            "action": np.full((16, 12), item + 1, dtype=np.float64),
+            "state": np.full(11, item + 2, dtype=np.float64),
+            "action_valid_mask": np.arange(16) < item + 13,
+        }
+        if weight_field == "csdw_weight":
+            example[weight_field] = item + 1.5
+        elif weight_field == "csdw_weight_chunk":
+            example[weight_field] = np.arange(16) + item + 1.5
+        samples.append(example)
+
+    captured = []
+
+    def loss(**kwargs):
+        captured.append(kwargs)
+        return kwargs["actions"].sum()
+
+    hidden = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
+
+    def encode(images, instructions):
+        assert list(instructions) == ["task 0", "task 1"]
+        assert len(images) == 2
+        return hidden, {"attention_mask": torch.tensor([[0, 1, 1], [1, 1, 1]])}
+
+    model = SimpleNamespace(
+        base=SimpleNamespace(
+            config=SimpleNamespace(framework=SimpleNamespace(action_model={"repeated_diffusion_steps": 8})),
+            action_model=object(),
+        ),
+        expected_action_horizon=16,
+        expected_action_dim=12,
+        expected_state_dim=11,
+        _encode_vlm=encode,
+    )
+    monkeypatch.setattr(starvla_slow, "compute_shared_fm_loss", loss)
+    packed = train_stage1_slow.collate_starvla_list(samples)
+    assert all(example["action"] is original["action"] for example, original in zip(packed["examples"], samples))
+    assert packed["actions"].dtype == packed["states"].dtype == packed["action_valid_mask"].dtype == torch.float32
+    forward = starvla_slow.QwenGR00TCAFSlow.forward
+    legacy_loss = forward(model, samples)["action_loss"]
+    assert forward(model, {"rgb": packed["rgb"], "examples": packed["examples"]})["action_loss"] == legacy_loss
+    monkeypatch.setattr(starvla_slow, "pack_slow_training_examples", lambda _: pytest.fail("Repacked pinned tensors"))
+    assert forward(model, packed)["action_loss"] == legacy_loss
+    for key, value in captured[0].items():
+        if torch.is_tensor(value):
+            assert torch.equal(captured[-1][key], value)
+        else:
+            assert captured[-1][key] is value
+
+
+def test_stage1_gradient_checkpointing_auto_memory_boundary_and_overrides():
+    resolve = train_stage1_slow.resolve_gradient_checkpointing
+    threshold = 70 << 30
+    assert not resolve("auto", True, [threshold])
+    assert resolve("auto", True, [threshold + 1, threshold - 1])
+    assert resolve("auto", True, [])
+    assert not resolve("auto", False, [1])
+    assert resolve("1", False, [threshold + 1])
+    assert not resolve("0", True, [1])
+    with pytest.raises(ValueError, match="CAF_GRAD_CKPT"):
+        resolve("other", True, [threshold])
 
 
 def test_wrist_writer_cleans_crash_and_dead_pid_only(tmp_path, monkeypatch):

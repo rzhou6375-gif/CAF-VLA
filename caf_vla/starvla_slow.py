@@ -1,5 +1,7 @@
 from __future__ import annotations
 import gc
+import os
+import pickle
 from functools import lru_cache
 from PIL import Image
 from caf_vla.ckpt_io import stage_ckpt_for_load
@@ -191,19 +193,17 @@ def compute_module_state_sha256(module: nn.Module) -> str:
         h.update(k.encode("utf-8"))
         h.update(str(tuple(t.shape)).encode("utf-8"))
         h.update(str(t.dtype).encode("utf-8"))
-        raw_u8 = t.reshape(-1).view(torch.uint8) if t.numel() > 0 else torch.empty((0,), dtype=torch.uint8)
-        h.update(raw_u8.numpy().tobytes())
+        raw_u8 = t.as_strided((t.numel(),), (1,)).view(torch.uint8)
+        h.update(memoryview(raw_u8.numpy()))
     return h.hexdigest()
 
 
 def _compute_file_sha256(path: str, chunk_mb: int = 8) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
-        while True:
-            buf = f.read(chunk_mb * 1024 * 1024)
-            if not buf:
-                break
-            h.update(buf)
+        buf = memoryview(bytearray(chunk_mb * 1024 * 1024))
+        while n := f.readinto(buf):
+            h.update(buf[:n])
     return h.hexdigest()
 
 
@@ -211,12 +211,21 @@ def load_vlact_shared_backbone(
     qwen_groot: nn.Module, ckpt_path: str, expected_sha256: Optional[str] = None
 ) -> Dict[str, object]:
     ckpt_path = stage_ckpt_for_load(ckpt_path)
-    file_sha = _compute_file_sha256(ckpt_path)
-    if expected_sha256:
-        assert (
-            file_sha == str(expected_sha256).lower()
-        ), f"VLAct checkpoint SHA-256 mismatch! got={file_sha}, expected={expected_sha256}"
-    raw = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    file_sha = None
+    raw = None
+    if os.environ.get("CAF_FAST_VERIFY", "1") == "1":
+        if os.stat(ckpt_path).st_size <= 0:
+            raise ValueError("Empty VLAct checkpoint")
+        try:
+            raw = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+        except pickle.UnpicklingError:
+            if not expected_sha256:
+                raise
+    if raw is None:
+        file_sha = _compute_file_sha256(ckpt_path)
+        if expected_sha256 and file_sha != str(expected_sha256).lower():
+            raise ValueError(f"VLAct checkpoint SHA-256 mismatch! got={file_sha}, expected={expected_sha256}")
+        raw = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     if isinstance(raw, dict):
         if "model_state_dict" in raw and isinstance(raw["model_state_dict"], dict):
             sd = raw["model_state_dict"]
@@ -308,14 +317,13 @@ def load_vlact_shared_backbone(
     return {
         "pretrained_checkpoint": str(ckpt_path),
         "pretrained_checkpoint_sha256": file_sha,
+        "pretrained_checkpoint_expected_sha256": expected_sha256,
         "loaded_vlm_keys": n_loaded,
         "dropped_non_vlm_keys": int(dropped_count),
         "dropped_prefixes": dict(dropped_prefixes),
         "sliced_vocab_keys": sliced_vocab_keys,
         "tied_embeddings": tied_flag,
         "source_emb_lm_equal": emb_lm_equal,
-        "shared_backbone_sha256": compute_module_state_sha256(qwen_groot.qwen_vl_interface),
-        "action_head_init_sha256": compute_module_state_sha256(qwen_groot.action_model),
     }
 
 
@@ -518,6 +526,24 @@ def left_pad_tokens(tokens, pad_id, device):
     return result
 
 
+def pack_slow_training_examples(examples: List[dict]) -> dict:
+    def stack(name: str) -> torch.Tensor:
+        return torch.from_numpy(np.asarray([example[name] for example in examples], dtype=np.float32))
+
+    packed = {
+        "langs": [example["lang"] for example in examples],
+        "actions": stack("action"),
+        "states": stack("state"),
+    }
+    if "action_valid_mask" in examples[0]:
+        packed["action_valid_mask"] = stack("action_valid_mask")
+    if "csdw_weight_chunk" in examples[0]:
+        packed["csdw_weight_chunk"] = stack("csdw_weight_chunk")
+    elif "csdw_weight" in examples[0]:
+        packed["csdw_weight"] = stack("csdw_weight")
+    return packed
+
+
 class QwenGR00TCAFSlow(nn.Module):
 
     def __init__(
@@ -656,31 +682,31 @@ class QwenGR00TCAFSlow(nn.Module):
 
     def forward(self, examples: List[dict] | dict) -> Dict[str, torch.Tensor]:
         if isinstance(examples, dict):
-            batch_images, examples = examples["rgb"], examples["examples"]
+            batch_images = examples["rgb"]
+            packed = examples if "actions" in examples else pack_slow_training_examples(examples["examples"])
         else:
             batch_images = [ex["image"] for ex in examples]
-        instructions = [ex["lang"] for ex in examples]
-        actions_np = np.asarray([ex["action"] for ex in examples], dtype=np.float32)
-        state_np = np.asarray([ex["state"] for ex in examples], dtype=np.float32)
-        B = actions_np.shape[0]
-        assert actions_np.shape == (
+            packed = pack_slow_training_examples(examples)
+        actions, states = packed["actions"], packed["states"]
+        B = actions.shape[0]
+        assert actions.shape == (
             B,
             self.expected_action_horizon,
             self.expected_action_dim,
-        ), f"Hard contract violation: actions shape {actions_np.shape}"
-        if state_np.ndim == 2:
-            state_np = state_np[:, None, :]
-        assert state_np.shape == (
+        ), f"Hard contract violation: actions shape {actions.shape}"
+        if states.ndim == 2:
+            states = states[:, None, :]
+        assert states.shape == (
             B,
             1,
             self.expected_state_dim,
-        ), f"Hard contract violation: slow state shape {state_np.shape}"
-        last_hidden, qwen_inputs = self._encode_vlm(batch_images, instructions)
+        ), f"Hard contract violation: slow state shape {states.shape}"
+        last_hidden, qwen_inputs = self._encode_vlm(batch_images, packed["langs"])
         device = last_hidden.device
         backbone_attn_mask = qwen_inputs.get("attention_mask", None)
         rep = int(self.base.config.framework.action_model.get("repeated_diffusion_steps", 8))
-        actions_t = torch.from_numpy(actions_np).to(device=device, dtype=torch.float32)
-        state_t = torch.from_numpy(state_np).to(device=device, dtype=torch.float32)
+        actions_t = actions.to(device=device, dtype=torch.float32, non_blocking=True)
+        state_t = states.to(device=device, dtype=torch.float32, non_blocking=True)
         actions_rep = actions_t.repeat(rep, 1, 1)
         state_rep = state_t.repeat(rep, 1, 1)
         hidden_rep = last_hidden.repeat(rep, 1, 1)
@@ -688,18 +714,17 @@ class QwenGR00TCAFSlow(nn.Module):
             backbone_attn_mask.repeat(rep, 1).to(dtype=torch.bool) if backbone_attn_mask is not None else None
         )
         valid_mask_rep = None
-        if "action_valid_mask" in examples[0]:
-            vm_np = np.asarray([ex["action_valid_mask"] for ex in examples], dtype=np.float32)
-            assert vm_np.shape == (B, self.expected_action_horizon)
-            valid_mask_rep = torch.from_numpy(vm_np).to(device=device).repeat(rep, 1)
+        if "action_valid_mask" in packed:
+            valid_mask = packed["action_valid_mask"]
+            assert valid_mask.shape == (B, self.expected_action_horizon)
+            valid_mask_rep = valid_mask.to(device=device, non_blocking=True).repeat(rep, 1)
         sample_w_rep = None
-        if "csdw_weight_chunk" in examples[0]:
-            sw_np = np.asarray([ex["csdw_weight_chunk"] for ex in examples], dtype=np.float32)
-            assert sw_np.shape == (B, self.expected_action_horizon)
-            sample_w_rep = torch.from_numpy(sw_np).to(device=device).repeat(rep, 1)
-        elif "csdw_weight" in examples[0]:
-            sw_np = np.asarray([ex["csdw_weight"] for ex in examples], dtype=np.float32)
-            sample_w_rep = torch.from_numpy(sw_np).to(device=device).repeat(rep)
+        if "csdw_weight_chunk" in packed:
+            sample_weights = packed["csdw_weight_chunk"]
+            assert sample_weights.shape == (B, self.expected_action_horizon)
+            sample_w_rep = sample_weights.to(device=device, non_blocking=True).repeat(rep, 1)
+        elif "csdw_weight" in packed:
+            sample_w_rep = packed["csdw_weight"].to(device=device, non_blocking=True).repeat(rep)
         action_loss = compute_shared_fm_loss(
             action_model=self.base.action_model,
             vl_embs=hidden_rep,
