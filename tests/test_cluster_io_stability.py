@@ -214,10 +214,11 @@ def test_atomic_replace_eio_is_reconciled_without_replaying(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("when", ["after-child", "before-done-replace"])
-def test_remote_cancel_blocks_publication_without_local_watcher(tmp_path, monkeypatch, when):
+def test_explicit_publication_fence_blocks_publication_without_local_watcher(tmp_path, monkeypatch, when):
     queue = cluster.Queue(tmp_path, ["0"], {})
     peer = cluster.Queue(tmp_path, ["1"], {})
     queue.run_uuid = peer.run_uuid = "test"
+    monkeypatch.setenv("CAF_CANCEL_FILE", str(queue.control / "cancel_test.json"))
     monkeypatch.setattr(cluster, "slot_env", Mock(return_value={}))
     final = tmp_path / "eval.json"
     marker = queue.control / "evaluate" / "job.done"
@@ -254,10 +255,11 @@ def test_remote_cancel_blocks_publication_without_local_watcher(tmp_path, monkey
     assert final.exists() is (when == "before-done-replace")
 
 
-def test_trace_batches_allow_remote_cancel_before_remaining_publication(tmp_path, monkeypatch):
+def test_trace_batches_honor_explicit_fence_before_remaining_publication(tmp_path, monkeypatch):
     queue = cluster.Queue(tmp_path, ["0"], {})
     peer = cluster.Queue(tmp_path, ["1"], {})
     queue.run_uuid = peer.run_uuid = "test"
+    monkeypatch.setenv("CAF_CANCEL_FILE", str(queue.control / "cancel_test.json"))
     monkeypatch.setattr(cluster, "slot_env", Mock(return_value={}))
     final = tmp_path / "eval.json"
     traces = tmp_path / "failures"

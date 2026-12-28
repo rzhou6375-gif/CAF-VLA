@@ -351,7 +351,7 @@ def _sync_file(path):
         _sync_read_fd(handle.fileno())
 
 
-def durable_replace(src, dst, *, expected_text=None):
+def durable_replace(src, dst, *, expected_text=None, fence=None):
     from scripts.cluster import job_fence
 
     if not src.is_symlink():
@@ -359,7 +359,7 @@ def durable_replace(src, dst, *, expected_text=None):
             _sync_file(src)
         else:
             _retry_resume_io(_sync_file, src)
-    with job_fence():
+    with (fence or job_fence)():
         try:
             os.replace(src, dst)
         except OSError as exc:
@@ -427,6 +427,16 @@ def _gather_resume_values(value):
     gathered = [None] * dist.get_world_size()
     dist.all_gather_object(gathered, value)
     return gathered
+
+
+def _sync_main_publication(held_lease, error):
+    status = [(held_lease, error)]
+    if dist.is_initialized():
+        dist.broadcast_object_list(status, src=0)
+    held_lease, error = status[0]
+    if error is not None:
+        raise RuntimeError(error)
+    return held_lease
 
 
 class _ResumeContractMismatch(ValueError):
@@ -1524,13 +1534,13 @@ def publish_resume(
     try:
         if verified_shards:
             checked_shas()
-        durable_replace(temporary, link)
+        with job_fence():
+            durable_replace(temporary, link)
+            if old is not None and old != staging.resolve():
+                _retire_slot(old)
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
-    if old is not None and old != staging.resolve():
-        with job_fence():
-            _retire_slot(old)
 
 
 def discard_resume(out_dir, *, after_completion=False):
@@ -1561,9 +1571,20 @@ def _warn_resume_cleanup(out_dir, exc):
     print(f"[WARN] Could not finish resume cleanup after completion in {out_dir}: {exc}", file=sys.stderr, flush=True)
 
 
-def _publish_training_completion(out_dir: Path, receipt: dict) -> None:
+def _publish_training_completion(out_dir: Path, receipt: dict, *, checkpoint=None) -> None:
+    from contextlib import nullcontext
     from scripts.cluster import job_fence
 
+    if checkpoint is not None:
+        pending_ckpt, final_ckpt = checkpoint
+        _sync_file(pending_ckpt)
+        final_stat = _retry_resume_read(pending_ckpt.stat)
+        receipt = dict(
+            receipt,
+            final_ckpt_size=int(final_stat.st_size),
+            final_ckpt_mtime_ns=int(final_stat.st_mtime_ns),
+            final_ckpt_name=final_ckpt.name,
+        )
     done_tag = f"{socket.gethostname()}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
     tmp_done = out_dir / f".TRAINING_COMPLETE.json.{done_tag}.tmp"
     published = False
@@ -1571,7 +1592,12 @@ def _publish_training_completion(out_dir: Path, receipt: dict) -> None:
         payload = json.dumps(receipt, indent=2)
         _retry_resume_io(_write_resume_text, tmp_done, payload)
         with job_fence():
-            durable_replace(tmp_done, out_dir / "TRAINING_COMPLETE.json", expected_text=payload)
+            if checkpoint is None:
+                durable_replace(tmp_done, out_dir / "TRAINING_COMPLETE.json", expected_text=payload)
+            else:
+                os.replace(pending_ckpt, final_ckpt)
+                _sync_dir(final_ckpt.parent)
+                durable_replace(tmp_done, out_dir / "TRAINING_COMPLETE.json", expected_text=payload, fence=nullcontext)
             published = True
             discard_resume(out_dir, after_completion=True)
     finally:
@@ -1580,6 +1606,27 @@ def _publish_training_completion(out_dir: Path, receipt: dict) -> None:
                 _retry_resume_io(tmp_done.unlink, missing_ok=True)
             except OSError as exc:
                 print(f"[WARN] Could not remove incomplete receipt {tmp_done}: {exc}", file=sys.stderr, flush=True)
+
+
+def _finish_training_export(out_dir, pending_ckpt, final_ckpt, receipt, held_lease):
+    from scripts.cluster import LeaseLost
+
+    if held_lease:
+        try:
+            _publish_training_completion(out_dir, receipt, checkpoint=(pending_ckpt, final_ckpt))
+            return True
+        except LeaseLost:
+            if not pending_ckpt.is_file():
+                raise
+    attempt = out_dir / f".unpublished-{receipt['run_attempt_uuid']}"
+    attempt.mkdir()
+    retained = attempt / final_ckpt.name
+    _sync_file(pending_ckpt)
+    os.replace(pending_ckpt, retained)
+    _sync_dir(attempt)
+    _sync_dir(out_dir)
+    print(f"[WARN] Retained unpublished Stage-1 weights at {retained}", file=sys.stderr, flush=True)
+    return False
 
 
 def retire_interrupted_saves(out_dir, *, protected_slot=None, after_completion=False):
@@ -1636,22 +1683,27 @@ def _retire_interrupted_saves(out_dir, *, protected_slot, after_completion):
         _retry_resume_io(_remove_empty_resume_dir, slot)
 
 
-def save_resume(accelerator, out_dir, meta, *, no_deepspeed: bool = False, verify_payloads: bool = False):
-    from scripts.cluster import job_fence
+def save_resume(accelerator, out_dir, meta, *, no_deepspeed: bool = False, verify_payloads: bool = False) -> Optional[bool]:
+    from scripts.cluster import LeaseLost, LeaseUnavailable, job_fence
 
     tag = [uuid.uuid4().hex if accelerator.is_main_process else None]
     if dist.is_initialized():
         dist.broadcast_object_list(tag, src=0)
     staging = out_dir / (".resume-" + tag[0])
     prep_err = None
+    held_lease = True
     if accelerator.is_main_process:
         try:
             with job_fence():
                 staging.mkdir()
                 (staging / _RESUME_STAGING_MARKER).write_text(staging.name, encoding="utf-8")
+        except LeaseLost as exc:
+            held_lease = None if isinstance(exc, LeaseUnavailable) else False
         except BaseException as exc:
             prep_err = f"save_resume staging init failed: {type(exc).__name__}: {exc}"
-    _sync_rank_error(prep_err)
+    held_lease = _sync_main_publication(held_lease, prep_err)
+    if not held_lease:
+        return held_lease
     accelerator.wait_for_everyone()
     accelerator.save_state(str(staging))
     accelerator.wait_for_everyone()
@@ -1806,10 +1858,19 @@ def save_resume(accelerator, out_dir, meta, *, no_deepspeed: bool = False, verif
                 )
             else:
                 publish_resume(staging, out_dir / "resume_state")
+        except LeaseLost as exc:
+            held_lease = None if isinstance(exc, LeaseUnavailable) else False
+            try:
+                unpublished = staging.with_name(f".unpublished-resume-{tag[0]}")
+                _retry_resume_io(os.replace, staging, unpublished)
+            except OSError as exc:
+                try:
+                    print(f"[WARN] Unpublished checkpoint remains at {staging}: {exc}", file=sys.stderr, flush=True)
+                except OSError:
+                    pass
         except BaseException as exc:
             pub_err = f"save_resume publish failed: {type(exc).__name__}: {exc}"
-    _sync_rank_error(pub_err)
-    accelerator.wait_for_everyone()
+    return _sync_main_publication(held_lease, pub_err)
 
 
 def _save_with_digest(payload, path):
@@ -2713,6 +2774,7 @@ def main() -> None:
     running_loss = 0.0
     n_loss = 0
     _jsonl_pending: List[str] = []
+    held_lease = True
     iter_start = time.perf_counter()
     data_iter = iter(loader)
     if accelerator.is_main_process:
@@ -2771,6 +2833,7 @@ def main() -> None:
                     continue
                 consecutive_skips = 0
                 successful_steps += 1
+                training_record = None
                 if successful_steps % log_every == 0 or successful_steps == start_succ_steps + 1:
                     alloc_gb = (
                         float(torch.cuda.max_memory_allocated()) / 1024.0**3 if torch.cuda.is_available() else 0.0
@@ -2840,17 +2903,19 @@ def main() -> None:
                         window_step = successful_steps
                         log_start = time.perf_counter()
                         print(f"[Stage-1] {json.dumps(rec)}", flush=True)
-                        _append_jsonl_resilient(out_dir / "train_log.jsonl", rec, _jsonl_pending)
+                        training_record = rec
                         wb.log(rec, step=successful_steps)
                         last_log_s = time.perf_counter() - log_start
                     data_wait = save_time = 0.0
                     running_loss = 0.0
                     n_loss = 0
-                if _should_save_resume(successful_steps, stop_at_step, max_steps, first_resume_save_step, args.resume_save_every_steps):
+                if held_lease and _should_save_resume(
+                    successful_steps, stop_at_step, max_steps, first_resume_save_step, args.resume_save_every_steps
+                ):
                     save_start = time.perf_counter()
                     if accelerator.is_main_process:
                         print(f"[PERF] phase=resume_save_start step={successful_steps}", flush=True)
-                    save_resume(
+                    saved = save_resume(
                         accelerator,
                         out_dir,
                         {
@@ -2862,10 +2927,19 @@ def main() -> None:
                         no_deepspeed=bool(args.no_deepspeed),
                         verify_payloads=verify_resume,
                     )
+                    held_lease = saved if successful_steps == stop_at_step else saved is not False
                     save_elapsed = time.perf_counter() - save_start
                     save_time += save_elapsed
                     if accelerator.is_main_process:
-                        print(f"[PERF] phase=resume_save_done step={successful_steps} save_s={save_elapsed:.2f}", flush=True)
+                        if saved:
+                            print(f"[PERF] phase=resume_save_done step={successful_steps} save_s={save_elapsed:.2f}", flush=True)
+                        else:
+                            print(f"[WARN] Stage-1 checkpoint not published at step {successful_steps}. Continuing training.",
+                                  file=sys.stderr, flush=True)
+                if training_record is not None and held_lease and successful_steps < max_steps:
+                    log_start = time.perf_counter()
+                    _append_jsonl_resilient(out_dir / "train_log.jsonl", training_record, _jsonl_pending)
+                    last_log_s += time.perf_counter() - log_start
                 if successful_steps == max_steps:
                     final_start = time.perf_counter()
                     if accelerator.is_main_process:
@@ -2927,25 +3001,21 @@ def main() -> None:
                         )
                         ckpt_path = ckpt_dir / f"steps_{successful_steps}_pytorch_model.pt"
                         tmp_ckpt = ckpt_dir / f".{ckpt_path.name}.{run_attempt_uuid}.tmp"
-                        final_digest = _save_with_digest({**base_meta, "model_state_dict": clean_sd}, tmp_ckpt)
-                        durable_replace(tmp_ckpt, ckpt_path)
-                        final_stat = _retry_resume_read(ckpt_path.stat)
-                        print(f"[PERF] phase=final_saved save_s={time.perf_counter() - final_start:.2f}", flush=True)
-                    accelerator.wait_for_everyone()
     finally:
         wb.finish()
     assert successful_steps == stop_at_step, f"Stage-1 exited early: {successful_steps} != {stop_at_step}!"
     completion_error = None
+    published = False
     if accelerator.is_main_process and successful_steps == max_steps:
         try:
-            _publish_training_completion(
+            final_digest = _save_with_digest({**base_meta, "model_state_dict": clean_sd}, tmp_ckpt)
+            published = _finish_training_export(
                 out_dir,
+                tmp_ckpt,
+                ckpt_path,
                 {
                     **training_identity,
                     "final_ckpt_sha256": final_digest,
-                    "final_ckpt_size": int(final_stat.st_size),
-                    "final_ckpt_mtime_ns": int(final_stat.st_mtime_ns),
-                    "final_ckpt_name": ckpt_path.name,
                     "run_attempt_uuid": run_attempt_uuid,
                     "successful_steps": successful_steps,
                     "attempted_steps": attempted_steps,
@@ -2959,13 +3029,21 @@ def main() -> None:
                     "manifest_sha256": dataset.manifest["manifest_sha256"],
                     "normalizer_sha256": dataset.normalizer_sha256,
                 },
+                held_lease,
             )
+            if published:
+                print(f"[PERF] phase=final_saved save_s={time.perf_counter() - final_start:.2f}", flush=True)
+                if training_record is not None:
+                    _append_jsonl_resilient(out_dir / "train_log.jsonl", training_record, _jsonl_pending)
         except Exception as exc:
             if not dist.is_initialized():
                 raise
             completion_error = f"Training completion failed: {type(exc).__name__}: {exc}"
     if successful_steps == max_steps:
-        _sync_rank_error(completion_error)
+        if not _sync_main_publication(published, completion_error):
+            raise RuntimeError("Stage-1 reached its final step after losing its publishing lease")
+    elif not held_lease:
+        raise RuntimeError("Stage-1 reached its stop step without publishing a resume checkpoint")
     elif dist.is_initialized():
         dist.barrier()
 

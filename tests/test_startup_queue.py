@@ -9,11 +9,11 @@ import pytest
 from scripts import cluster, download_assets
 
 
-@pytest.mark.parametrize("disable,override,expect_kill", [
-    (None, None, True), ("0", None, True), ("1", None, False),
-    ("1", "25", True), ("0", "0", False), ("1", "7200", False),
+@pytest.mark.parametrize("disable,override", [
+    (None, None), ("0", None), ("1", None),
+    ("1", "25"), ("0", "0"), ("1", "7200"),
 ])
-def test_real_supervisor_silent_child_and_explicit_policy(tmp_path, monkeypatch, disable, override, expect_kill):
+def test_silent_child_is_never_killed(tmp_path, monkeypatch, disable, override):
     for name, value in [("ACTIONSKETCH_DISABLE_STALL_KILL", disable), ("CAF_SUBPROC_STALL_S", override)]:
         if value is None:
             monkeypatch.delenv(name, raising=False)
@@ -28,13 +28,8 @@ def test_real_supervisor_silent_child_and_explicit_policy(tmp_path, monkeypatch,
     monkeypatch.setattr(cluster.os, "killpg", kill, raising=False)
     monkeypatch.setattr(cluster, "time", Mock(monotonic=Mock(side_effect=[0.0, 4000.0, 4000.0])))
     cmd = cluster.Command("train", "fake", ())
-    if expect_kill:
-        with pytest.raises(TimeoutError, match="stalled"):
-            cluster.run_streaming(cmd, {}, tmp_path / "silent.log", threading.Event())
-        kill.assert_called_once_with(process.pid, cluster.signal.SIGTERM)
-    else:
-        cluster.run_streaming(cmd, {}, tmp_path / "silent.log", threading.Event())
-        kill.assert_not_called()
+    cluster.run_streaming(cmd, {}, tmp_path / "silent.log", threading.Event())
+    kill.assert_not_called()
 
 
 @pytest.mark.parametrize("jobs,width,expected", [(0, 1, []), (1, 1, [1]), (2, 4, [2]), (5, 4, [2])])
@@ -98,13 +93,15 @@ def test_reader_completion_and_group_cleanup(tmp_path, monkeypatch, outcome):
     monkeypatch.setattr(cluster.subprocess, "Popen", Mock(return_value=process))
     monkeypatch.setattr(cluster.os, "killpg", kill, raising=False)
     cmd = cluster.Command("train", "fake", ())
-    if outcome == "success":
+    if outcome != "nonzero":
         cluster.run_streaming(cmd, {}, tmp_path / "test.log", stop)
-        assert (tmp_path / "test.log").read_text() == "ok\n"
+        if outcome != "read_error":
+            assert (tmp_path / "test.log").read_text() == "ok\n"
     else:
-        with pytest.raises(OSError if outcome == "read_error" else RuntimeError):
+        with pytest.raises(RuntimeError, match="exited with code 9"):
             cluster.run_streaming(cmd, {}, tmp_path / "test.log", stop)
-    assert kill.call_count == int(outcome in ("cancel", "read_error"))
+    kill.assert_not_called()
+    process.wait.assert_called()
     assert not any(w >= 1 for w in waits)
 
 

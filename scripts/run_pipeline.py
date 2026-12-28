@@ -1441,7 +1441,6 @@ def train_slow(r, kind, seed, sync, run):
     stop_ev = current_stop_event()
     with claim(
         slow_lock,
-        on_lost=(stop_ev.set if stop_ev is not None else None),
         acquire_stop=stop_ev if stop_ev is not None else threading.Event(),
     ) as slow_lease:
         if not slow_lease:
@@ -5085,7 +5084,7 @@ def main(argv=None):
             raise RuntimeError("This node rank is already running")
         queue.rank_lease = acquired
         for signum in (signal.SIGINT, signal.SIGTERM):
-            signal.signal(signum, lambda *_: queue.stop.set())
+            signal.signal(signum, queue.request_interrupt)
         contract_path = root / "contract.json"
         if primary:
             has_contract = _control_stat(contract_path) is not None
@@ -5123,14 +5122,18 @@ def main(argv=None):
             write_json(control / "launch.json", launch_doc, lease=acquired)
         else:
             launch_doc = None
-        from scripts.cluster import run_streaming, slot_env
+        from scripts.cluster import _job_stop_event, run_streaming, slot_env
         from concurrent.futures import ThreadPoolExecutor
 
         def probe(device):
             for suite in ("mg",) if args.mg_only else ("mg", "rc"):
                 cmd = command(suite, "scripts.egl_preflight", "--suite", suite)
                 log = root / "logs" / f"egl_{rank}_{device}_{suite}.log"
-                run_streaming(cmd, slot_env([device], device, queue.env), log, queue.stop)
+                token = _job_stop_event.set(queue.interrupt)
+                try:
+                    run_streaming(cmd, slot_env([device], device, queue.env), log, queue.stop)
+                finally:
+                    _job_stop_event.reset(token)
                 write_json(log.with_suffix(".finished"), {"run_uuid": queue.run_uuid})
 
         recipes_ready = threading.Event()

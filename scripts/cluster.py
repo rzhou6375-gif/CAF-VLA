@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import os
+import queue as log_queue
 import random
 import re
 import signal
@@ -58,7 +59,6 @@ def redact(text):
 
 _job_lease = ContextVar("job_lease", default=None)
 _aux_job_lease = ContextVar("aux_job_lease", default=None)
-_job_cancel_file = ContextVar("job_cancel_file", default=None)
 _job_stop_event = ContextVar("job_stop_event", default=None)
 
 
@@ -67,9 +67,6 @@ def current_stop_event():
 
 
 def current_cancel_file():
-    val = _job_cancel_file.get()
-    if val is not None:
-        return Path(val)
     env_p = os.environ.get("CAF_CANCEL_FILE", "").strip()
     return Path(env_p) if env_p else None
 
@@ -1651,17 +1648,9 @@ def prune_slow(path, root, requested, api=None, *, commit_guard=None, tag=None, 
             path.unlink()
 
 
-def _subprocess_stall_limit_s():
-    explicit = os.environ.get("CAF_SUBPROC_STALL_S", "").strip()
-    if explicit:
-        return float(explicit)
-    return 0.0 if os.environ.get("ACTIONSKETCH_DISABLE_STALL_KILL", "").strip() == "1" else 3600.0
-
-
 def run_streaming(command, env, log, cancelled):
     if env.get("CAF_LOCAL_FAST_TRAIN") != "1":
         check_cli(command)
-    stall_limit_s = _subprocess_stall_limit_s()
     if command.module != "scripts.download_assets":
         env = {
             k: v
@@ -1683,109 +1672,116 @@ def run_streaming(command, env, log, cancelled):
         env["HF_DATASETS_OFFLINE"] = "1"
     env = dict(env, PATH=str(ROOT / f".venv_{command.venv}" / "bin") + os.pathsep + env.get("PATH", ""))
 
+    slow = command.module == "caf_vla.train_stage1_slow"
+    interrupt = current_stop_event()
+    if cancelled.is_set():
+        raise InterruptedError(command.module)
+    if slow:
+        with contextlib.suppress(OSError, ValueError):
+            print(f"[PERF] phase=slow_spawn task={log.stem} ranks={command.ranks}", flush=True)
+    proc = subprocess.Popen(
+        command.argv(env),
+        env=env,
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        start_new_session=True,
+    )
+    lines = log_queue.Queue(maxsize=512)
+    reader_done = threading.Event()
+    dropped = 0
+
+    def read_output():
+        nonlocal dropped
+        try:
+            for line in proc.stdout:
+                try:
+                    lines.put_nowait(line)
+                except log_queue.Full:
+                    dropped += 1
+        except Exception as exc:
+            with contextlib.suppress(log_queue.Full):
+                lines.put_nowait(f"[LOG WARN] Output stream failed: {type(exc).__name__}\n")
+            with contextlib.suppress(OSError, ValueError, TypeError, AttributeError):
+                fd = proc.stdout.fileno()
+                while os.read(fd, 65536):
+                    pass
+        finally:
+            reader_done.set()
+            with contextlib.suppress(log_queue.Full):
+                lines.put_nowait(None)
+            with contextlib.suppress(OSError, ValueError, AttributeError):
+                proc.stdout.close()
+
     def open_log():
-        if cancelled.is_set():
-            raise InterruptedError(command.module)
         log.parent.mkdir(parents=True, exist_ok=True)
         return log.open("a", encoding="utf-8", newline="\n")
 
-    out = _retry_control_io(open_log, stop=cancelled)
-    try:
-        if cancelled.is_set():
-            raise InterruptedError(command.module)
-        slow = command.module == "caf_vla.train_stage1_slow"
-        if slow:
-            print(f"[PERF] phase=slow_spawn task={log.stem} ranks={command.ranks}", flush=True)
-        proc = subprocess.Popen(
-            command.argv(env),
-            env=env,
-            cwd=ROOT,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            start_new_session=True,
-        )
+    def write_log():
+        out = None
         try:
-
-            last_io_t = [time.monotonic()]
-            reader_done = threading.Event()
-            reader_err = []
-            closing = threading.Event()
-
-            def drain():
-                log_warned = False
-                try:
-                    for line in proc.stdout:
-                        last_io_t[0] = time.monotonic()
-                        txt = redact(line)
-                        if slow and txt.startswith("[PERF] phase="):
-                            with contextlib.suppress(OSError, ValueError):
-                                print(f"[{log.stem}] {txt.rstrip()}", flush=True)
-                        try:
-                            out.write(txt)
-                            out.flush()
-                            log_warned = False
-                        except (OSError, ValueError) as exc:
-                            if closing.is_set():
-                                break
-                            if not log_warned:
-                                print(
-                                    f"[LOG WARN] Transient error writing {log.name} (training continues): {exc}",
-                                    file=sys.stderr,
-                                    flush=True,
-                                )
-                                log_warned = True
-                except (OSError, ValueError) as exc:
-                    if not closing.is_set():
-                        reader_err.append(exc)
-                except Exception as exc:
-                    reader_err.append(exc)
-                finally:
-                    reader_done.set()
-
-            stalled = False
-            reader_thread = threading.Thread(target=drain, daemon=True)
-            reader_thread.start()
-            while proc.poll() is None:
-                timed_out = stall_limit_s > 0.0 and (time.monotonic() - last_io_t[0]) >= stall_limit_s
-                if cancelled.is_set() or timed_out or (reader_done.is_set() and reader_err):
-                    if timed_out and not cancelled.is_set() and not reader_err and proc.poll() is not None:
-                        break
-                    if timed_out:
-                        stalled = True
-                    with contextlib.suppress(ProcessLookupError, OSError, AttributeError):
-                        os.killpg(proc.pid, signal.SIGTERM)
-                    try:
-                        proc.wait(timeout=15)
-                    except subprocess.TimeoutExpired:
-                        with contextlib.suppress(ProcessLookupError, OSError, AttributeError):
-                            os.killpg(proc.pid, signal.SIGKILL)
+            out = _retry_control_io(open_log)
+            warned = False
+            while True:
+                line = lines.get()
+                if line is None:
                     break
-                if reader_done.is_set():
-                    cancelled.wait(0.05)
-                else:
-                    reader_done.wait(0.25)
-            if not reader_done.wait(timeout=5.0):
-                closing.set()
-                with contextlib.suppress(ProcessLookupError, OSError, AttributeError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                reader_done.wait(timeout=0.5)
-            closing.set()
-            if reader_err and not stalled:
-                raise reader_err[0]
-            if stalled:
-                raise TimeoutError(f"{command.module} stalled with no output for >= {stall_limit_s:.0f}s. See {log}")
-            if proc.wait() or cancelled.is_set():
-                raise RuntimeError(f"{command.module} failed. See {log}")
+                txt = redact(line)
+                if slow and txt.startswith("[PERF] phase="):
+                    with contextlib.suppress(OSError, ValueError):
+                        print(f"[{log.stem}] {txt.rstrip()}", flush=True)
+                try:
+                    out.write(txt)
+                    out.flush()
+                    warned = False
+                except (OSError, ValueError) as exc:
+                    if not warned:
+                        with contextlib.suppress(OSError, ValueError):
+                            print(f"[LOG WARN] {log.name}: {exc}", file=sys.stderr, flush=True)
+                    warned = True
+                if reader_done.is_set() and lines.empty():
+                    break
+            if dropped:
+                out.write(f"[LOG WARN] Dropped {dropped} lines while log output was backlogged.\n")
+        except (OSError, ValueError) as exc:
+            with contextlib.suppress(OSError, ValueError):
+                print(f"[LOG WARN] {log.name}: {exc}", file=sys.stderr, flush=True)
         finally:
-            if reader_done.is_set():
+            if out is not None:
                 with contextlib.suppress(OSError, ValueError):
-                    proc.stdout.close()
-    finally:
-        with contextlib.suppress(OSError):
-            out.close()
+                    out.close()
+
+    writer = threading.Thread(target=write_log, daemon=True)
+    threading.Thread(target=read_output, daemon=True).start()
+    writer.start()
+    while proc.poll() is None:
+        if interrupt is not None and interrupt.is_set():
+            with contextlib.suppress(OSError, AttributeError):
+                if os.name == "nt":
+                    proc.terminate()
+                else:
+                    os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(OSError, AttributeError):
+                    if os.name == "nt":
+                        proc.kill()
+                    else:
+                        os.killpg(proc.pid, signal.SIGKILL)
+            break
+        try:
+            proc.wait(timeout=0.25)
+        except subprocess.TimeoutExpired:
+            continue
+        break
+    rc = proc.wait()
+    writer.join(timeout=5.0)
+    if rc:
+        raise RuntimeError(f"{command.module} exited with code {rc}. See {log}")
 
 
 _LEASE_GUARD_LOCKS_META = threading.Lock()
@@ -1846,6 +1842,10 @@ def _owns_inode(path, expected_ino, token):
 
 
 class LeaseLost(RuntimeError):
+    pass
+
+
+class LeaseUnavailable(LeaseLost):
     pass
 
 
@@ -2005,54 +2005,29 @@ def claim(path, stale_after=600, interval=30, on_lost=None, token=None, *, acqui
     stop = threading.Event()
 
     def renew():
-        transient_errs = 0
         while not stop.wait(interval):
             try:
                 with lease.fence():
                     os.utime(path, None)
-                transient_errs = 0
             except LeaseLost:
                 if stop.wait(2.0):
                     return
                 try:
-                    still_ours = _owns_inode(path, lease.inode, lease.attempt_id)
-                except OSError as exc:
-                    transient_errs += 1
-                    print(
-                        f"[LEASE WARN] Transient NAS error checking {path.name} ({transient_errs}/10): {exc}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                    if transient_errs < 10:
+                    if _owns_inode(path, lease.inode, lease.attempt_id):
                         continue
-                    still_ours = False
-                if still_ours:
-                    transient_errs = 0
+                except OSError:
                     continue
                 lease.lost.set()
                 if on_lost:
                     on_lost()
                 return
-            except OSError as exc:
-                transient_errs += 1
-                print(
-                    f"[LEASE WARN] Transient NAS error renewing {path.name} ({transient_errs}/10): {exc}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                if transient_errs >= 10:
-                    lease.lost.set()
-                    if on_lost:
-                        on_lost()
-                    return
-            except RuntimeError:
-                lease.lost.set()
-                if on_lost:
-                    on_lost()
-                return
+            except (OSError, RuntimeError) as exc:
+                with contextlib.suppress(OSError, ValueError):
+                    print(f"[LEASE WARN] {path.name}: {exc}", file=sys.stderr, flush=True)
 
-    thread = threading.Thread(target=renew, daemon=True)
-    thread.start()
+    thread = threading.Thread(target=renew, daemon=True) if interval is not None else None
+    if thread is not None:
+        thread.start()
 
     def release():
         with contextlib.suppress(FileNotFoundError):
@@ -2064,8 +2039,9 @@ def claim(path, stale_after=600, interval=30, on_lost=None, token=None, *, acqui
         yield lease
         _retry_control_io(lease.check)
     finally:
-        stop.set()
-        thread.join()
+        if thread is not None:
+            stop.set()
+            thread.join()
         _retry_control_io(release)
 
 
@@ -2151,7 +2127,13 @@ def job_fence():
             if key not in seen:
                 seen.add(key)
                 leases.append(item)
-    with _publication_fence(leases, current_cancel_file(), stop):
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(_publication_fence(leases, current_cancel_file(), stop))
+        except OSError as exc:
+            if not leases or not _is_transient_control_io(exc):
+                raise
+            raise LeaseUnavailable(str(exc)) from exc
         yield
 
 
@@ -2183,6 +2165,8 @@ def _publication_fence(leases, cancel_path, stop):
 
 
 def _run_attempt(cmd, env, log, stop, lease):
+    dispatch_stop = stop
+    stop = current_stop_event() or stop
     _retry_control_io(lease.check, stop=stop)
     aux = _aux_job_lease.get()
     if aux is not None:
@@ -2191,7 +2175,7 @@ def _run_attempt(cmd, env, log, stop, lease):
     args = list(cmd.args)
     flag = next((f for f in ("--out_json", "--out_h5", "--out_pt", "--output_dir") if f in args), None)
     if not flag or cmd.module == "caf_vla.train_stage1_slow":
-        run_streaming(cmd, env, log, stop)
+        run_streaming(cmd, env, log, dispatch_stop)
         _retry_control_io(lease.check, stop=stop)
         if aux is not None:
             _retry_control_io(aux.check, stop=stop)
@@ -2228,7 +2212,7 @@ def _run_attempt(cmd, env, log, stop, lease):
                 if exc.errno not in (errno.EXDEV, errno.EPERM, errno.EMLINK, errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
                     raise
                 shutil.copy2(target, temp)
-        run_streaming(replace(cmd, args=tuple(args)), env, log, stop)
+        run_streaming(replace(cmd, args=tuple(args)), env, log, dispatch_stop)
         if stop.is_set():
             raise InterruptedError(cmd.module)
         if calibration:
@@ -2286,9 +2270,20 @@ class Queue:
         self.env = env
         self.control = root / "cluster_queue"
         self.stop = threading.Event()
+        self.interrupt = threading.Event()
+        self.fresh = os.environ.get("CAF_FRESH_INPUTS") == "1"
         self.contract_sha = None
         self.run_uuid = None
         self.rank_lease = None
+
+    def request_interrupt(self, *_):
+        self.interrupt.set()
+        self.stop.set()
+
+    def _claim_job(self, path):
+        if self.fresh:
+            return _try_claim_soft(path, stale_after=float("inf"), interval=None)
+        return _try_claim_soft(path, on_lost=self.stop.set)
 
     def cancel(self):
         self.stop.set()
@@ -2301,7 +2296,7 @@ class Queue:
     def _publish_done(self, done, record, lease, cancel_path):
         write_json(
             done, record, lease=lease,
-            fence=lambda: _publication_fence((lease,), cancel_path, self.stop),
+            fence=lambda: _publication_fence((lease,), cancel_path, self.interrupt),
         )
 
     def run(self, name, work, width=1, *, outputs=None, after=None, refresh=False, inputs_digest=None):
@@ -2356,7 +2351,7 @@ class Queue:
                     if is_done_pre:
                         continue
                     lock = folder / (key + ".lock")
-                    with _try_claim_soft(lock, on_lost=self.stop.set) as (acquired, claim_err):
+                    with self._claim_job(lock) as (acquired, claim_err):
                         if claim_err is not None:
                             claim_errs[key] = claim_errs.get(key, 0) + 1
                             if claim_errs[key] >= 20:
@@ -2366,6 +2361,8 @@ class Queue:
                         if not acquired:
                             waiting.append((key, action))
                             continue
+                        if self.stop.is_set():
+                            break
                         claim_errs.pop(key, None)
                         try:
                             is_done_in = completed(done, key)
@@ -2383,30 +2380,26 @@ class Queue:
                         inputs_sha = _digest_for(key)
                         env = slot_env(ids, slot, self.env)
                         env["CAF_JOB_LEASE"] = acquired.identity()
-                        cancel_path = self.control / f"cancel_{generation}.json"
-                        env["CAF_CANCEL_FILE"] = str(cancel_path)
                         log = self.root / "logs" / name / (key + ".log")
                         try:
                             scope = _job_lease.set(acquired)
-                            c_scope = _job_cancel_file.set(cancel_path)
-                            s_scope = _job_stop_event.set(self.stop)
+                            s_scope = _job_stop_event.set(self.interrupt)
                             try:
                                 result = action(lambda cmd: _run_attempt(cmd, env, log, self.stop, acquired))
                             finally:
                                 _job_stop_event.reset(s_scope)
-                                _job_cancel_file.reset(c_scope)
                                 _job_lease.reset(scope)
-                            if self.stop.is_set():
+                            if self.interrupt.is_set():
                                 raise InterruptedError(name)
                             paths = outputs(key) if outputs else result
                             paths = tuple(paths or ())
-                            sizes = _retry_control_io(lambda: output_sizes(self.root, paths), stop=self.stop)
+                            sizes = _retry_control_io(lambda: output_sizes(self.root, paths), stop=self.interrupt)
                             if not sizes:
                                 raise ValueError(f"No job output for {name}/{key}")
                             if inputs_sha is not None and _digest_for(key) != inputs_sha:
                                 raise RuntimeError(f"Inputs changed during {name}/{key}")
                             out_shas = _retry_control_io(
-                                lambda: output_shas(self.root, (self.root / rel for rel in sizes)), stop=self.stop,
+                                lambda: output_shas(self.root, (self.root / rel for rel in sizes)), stop=self.interrupt,
                             )
                             record = dict(finished=time.time(), host=socket.gethostname(), slot=slot,
                                           contract_sha=self.contract_sha, run_uuid=generation,
@@ -2415,7 +2408,7 @@ class Queue:
                                 record["output_sha256"] = out_shas
                             if inputs_sha is not None:
                                 record["inputs_sha"] = inputs_sha
-                            self._publish_done(done, record, acquired, cancel_path)
+                            self._publish_done(done, record, acquired, current_cancel_file())
                         except BaseException:
                             self.stop.set()
                             raise
@@ -2539,7 +2532,7 @@ class Queue:
                 st = lock.stat()
             except OSError:
                 return False
-            return (time.time() - st.st_mtime) <= 600.0
+            return self.fresh or (time.time() - st.st_mtime) <= 600.0
 
         def _alloc_gpus(width):
             if len(free_slots) < width:
@@ -2582,7 +2575,7 @@ class Queue:
                         cond.notify_all()
 
             try:
-                with _try_claim_soft(lock, on_lost=self.stop.set) as (acquired, claim_err):
+                with self._claim_job(lock) as (acquired, claim_err):
                     if claim_err is not None:
                         with cond:
                             c_cnt = claim_io_errs.get(ident, 0) + 1
@@ -2620,29 +2613,25 @@ class Queue:
                     inputs_sha = _digest_for(it)
                     env = slot_env(gpu_ids, slot_id, self.env)
                     env["CAF_JOB_LEASE"] = acquired.identity()
-                    cancel_path = self.control / f"cancel_{generation}.json"
-                    env["CAF_CANCEL_FILE"] = str(cancel_path)
                     log = self.root / "logs" / it.stage / f"{it.key}.log"
                     scope = _job_lease.set(acquired)
-                    c_scope = _job_cancel_file.set(cancel_path)
-                    s_scope = _job_stop_event.set(self.stop)
+                    s_scope = _job_stop_event.set(self.interrupt)
                     try:
                         result = it.action(lambda cmd: _run_attempt(cmd, env, log, self.stop, acquired))
                     finally:
                         _job_stop_event.reset(s_scope)
-                        _job_cancel_file.reset(c_scope)
                         _job_lease.reset(scope)
-                    if self.stop.is_set():
+                    if self.interrupt.is_set():
                         raise InterruptedError(it.stage)
                     paths = it.outputs(it.key) if callable(it.outputs) else (it.outputs if it.outputs is not None else result)
                     paths = tuple(paths or ())
-                    sizes = _retry_control_io(lambda: output_sizes(self.root, paths), stop=self.stop)
+                    sizes = _retry_control_io(lambda: output_sizes(self.root, paths), stop=self.interrupt)
                     if not sizes:
                         raise ValueError(f"No job output for {it.stage}/{it.key}")
                     if inputs_sha is not None and _digest_for(it) != inputs_sha:
                         raise RuntimeError(f"Inputs changed during {it.stage}/{it.key}")
                     out_shas = _retry_control_io(
-                        lambda: output_shas(self.root, (self.root / rel for rel in sizes)), stop=self.stop,
+                        lambda: output_shas(self.root, (self.root / rel for rel in sizes)), stop=self.interrupt,
                     )
                     record = dict(
                         finished=time.time(),
@@ -2657,7 +2646,7 @@ class Queue:
                         record["output_sha256"] = out_shas
                     if inputs_sha is not None:
                         record["inputs_sha"] = inputs_sha
-                    self._publish_done(done, record, acquired, cancel_path)
+                    self._publish_done(done, record, acquired, current_cancel_file())
                 with cond:
                     done_ids.add(ident)
                     claim_backoff.pop(ident, None)
