@@ -30,6 +30,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from scripts.download_assets import sha256_file
+from scripts.shared_guard import shared_guard
 
 ROOT = Path(__file__).resolve().parents[1]
 RESULTS = "ZHOURU1/CAF-VLA-runs"
@@ -1807,29 +1808,22 @@ def _lease_guard(path):
         if tlock is None:
             tlock = threading.Lock()
             _LEASE_GUARD_LOCKS[key] = tlock
-    with tlock, guard_path.open("a+b") as guard:
+    backend = guard_path.open("a+b") if os.name == "nt" else shared_guard(guard_path)
+    with tlock, backend as guard:
         if os.name == "nt":
             import msvcrt
 
             guard.seek(0)
             msvcrt.locking(guard.fileno(), msvcrt.LK_LOCK, 1)
-            held.add(key)
-            try:
-                yield
-            finally:
-                held.discard(key)
+        held.add(key)
+        try:
+            yield
+        finally:
+            held.discard(key)
+            if os.name == "nt":
                 guard.seek(0)
                 with contextlib.suppress(OSError):
                     msvcrt.locking(guard.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(guard, fcntl.LOCK_EX)
-            held.add(key)
-            try:
-                yield
-            finally:
-                held.discard(key)
 
 
 def _owns_inode(path, expected_ino, token):
