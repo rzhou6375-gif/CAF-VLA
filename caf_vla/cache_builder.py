@@ -4,19 +4,20 @@ import hashlib
 import json
 import os
 import sys
+import uuid
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 import h5py
 import numpy as np
 import torch
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from caf_vla.precision import enforce_strict_fp32_no_tf32
 from caf_vla.ckpt_io import _pid_is_alive, stage_ckpt_for_load
 from caf_vla.data_pack import resolve_robot_by_task, resolve_stats_path, load_rgb_frames, read_manifest
 from caf_vla.geometry import resolve_stats_bundle
 from caf_vla.starvla_slow import QwenGR00TCAFSlow, get_vlm_hidden_size, resolve_vision_train_mode
 from caf_vla.train_stage2_fast import evaluate_c1_insample_collapse
-from scripts.cluster import slow_checkpoint_sha
+from scripts.cluster import job_fence, slow_checkpoint_sha
 
 enforce_strict_fp32_no_tf32()
 
@@ -46,16 +47,17 @@ def _write_wrist(out, shape, attrs):
     from scripts.cluster import claim
 
     out.parent.mkdir(parents=True, exist_ok=True)
-    with claim(out.with_name(f".{out.name}.lock")) as acquired:
+    managed = bool(os.environ.get("CAF_JOB_LEASE"))
+    with (nullcontext(True) if managed else claim(out.with_name(f".{out.name}.lock"))) as acquired:
         if not acquired:
             raise RuntimeError(f"Wrist cache writer already active for {out}")
         prefix = f".{out.name}."
-        for path in out.parent.iterdir():
+        for path in (() if managed else out.parent.iterdir()):
             if path.name.startswith(prefix) and path.suffix in (".tmp", ".json"):
-                pid = path.stem[len(prefix) :]
+                pid = path.stem[len(prefix) :].partition(".")[0]
                 if pid.isdecimal() and not _pid_is_alive(int(pid)):
                     path.unlink(missing_ok=True)
-        tmp = out.with_name(f"{prefix}{os.getpid()}.tmp")
+        tmp = out.with_name(f"{prefix}{os.getpid()}.{uuid.uuid4().hex}.tmp")
         meta_tmp = tmp.with_suffix(".json")
         try:
             if out.suffix == ".npy":
@@ -69,9 +71,10 @@ def _write_wrist(out, shape, attrs):
                 meta_tmp.write_text(
                     json.dumps({**attrs, "shape": list(shape), "complete": True}), encoding="utf-8"
                 )
-                meta.unlink(missing_ok=True)
-                os.replace(tmp, out)
-                os.replace(meta_tmp, meta)
+                with job_fence():
+                    meta.unlink(missing_ok=True)
+                    os.replace(tmp, out)
+                    os.replace(meta_tmp, meta)
             else:
                 with h5py.File(tmp, "w") as h5:
                     h5.attrs.update(attrs)
@@ -79,10 +82,29 @@ def _write_wrist(out, shape, attrs):
                         "deepstack_wrist", shape=shape, dtype="uint16", chunks=(1, *shape[1:])
                     )
                     h5.attrs["complete"] = True
-                os.replace(tmp, out)
+                with job_fence():
+                    os.replace(tmp, out)
         finally:
             tmp.unlink(missing_ok=True)
             meta_tmp.unlink(missing_ok=True)
+
+
+@contextmanager
+def _anchor_output(out, report=None):
+    suffix = uuid.uuid4().hex
+    tmp = out.with_name(f".{out.name}.{suffix}.tmp")
+    dest = Path(report) if report else None
+    sidecar = dest.with_name(f".{dest.name}.{suffix}.tmp") if dest else None
+    try:
+        yield tmp, sidecar
+        with job_fence():
+            os.replace(tmp, out)
+            if sidecar is not None:
+                os.replace(sidecar, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+        if sidecar is not None:
+            sidecar.unlink(missing_ok=True)
 
 
 def compute_file_sha256(path: str, chunk_mb: int = 8) -> str:
@@ -199,8 +221,11 @@ def build_anchor_cache_and_run_c1_audit(
     fit_ep_count_by_task: Dict[str, int] = {}
     out_p = Path(out_anchor_h5)
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    tmp_p = out_p.with_suffix(out_p.suffix + ".tmp")
-    with h5py.File(pdir / "fit_256.hdf5", "r") as h5_in, h5py.File(tmp_p, "w") as h5_out:
+    with (
+        _anchor_output(out_p, out_c1_json) as (tmp_p, tmp_report),
+        h5py.File(pdir / "fit_256.hdf5", "r") as h5_in,
+        h5py.File(tmp_p, "w") as h5_out,
+    ):
         ds_chunks = h5_out.create_dataset(
             "pred_norm_chunks",
             shape=(total_frames, num_rollouts_k, 16, 7),
@@ -346,31 +371,31 @@ def build_anchor_cache_and_run_c1_audit(
             c1_report["allow_tf32"] = bool(
                 torch.backends.cuda.matmul.allow_tf32 or torch.backends.cudnn.allow_tf32
             )
-            Path(out_c1_json).write_text(json.dumps(c1_report, indent=2), encoding="utf-8")
+            if tmp_report is not None:
+                tmp_report.write_text(json.dumps(c1_report, indent=2), encoding="utf-8")
             h5_out.attrs["c1_evaluated"] = True
             h5_out.attrs["c1_passed"] = bool(c1_report["c1_pass_two_stage_direct"])
             print(f"[C1 Check ({target_type})] {json.dumps(c1_report)}", flush=True)
+        elif tmp_report is not None:
+            tmp_report.write_text(
+                json.dumps(
+                    {
+                        "evaluated": False,
+                        "c1_evaluated": False,
+                        "c1_passed": False,
+                        "normalizer_sha256": normalizer_sha,
+                        "slow_ckpt_sha256": slow_ckpt_sha256,
+                        "has_holdout": has_holdout,
+                        "c1_reason": c1_reason,
+                        "reason": c1_reason,
+                        "manifest_sha256": manifest["manifest_sha256"],
+                        "target_type": target_type,
+                    }
+                ),
+                encoding="utf-8",
+            )
         h5_out.attrs["complete"] = True
-    os.replace(tmp_p, out_p)
     print(f"[cache] Atomically saved anchor cache: {out_p}", flush=True)
-    if not run_c1_audit and out_c1_json:
-        Path(out_c1_json).write_text(
-            json.dumps(
-                {
-                    "evaluated": False,
-                    "c1_evaluated": False,
-                    "c1_passed": False,
-                    "normalizer_sha256": normalizer_sha,
-                    "slow_ckpt_sha256": slow_ckpt_sha256,
-                    "has_holdout": has_holdout,
-                    "c1_reason": c1_reason,
-                    "reason": c1_reason,
-                    "manifest_sha256": manifest["manifest_sha256"],
-                    "target_type": target_type,
-                }
-            ),
-            encoding="utf-8",
-        )
     return c1_report
 
 
@@ -462,8 +487,8 @@ def stitch_2fold_oof_plan_with_full_context(
 ) -> None:
     out_p = Path(out_stitched_h5)
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    tmp_p = out_p.with_suffix(out_p.suffix + ".tmp")
     with (
+        _anchor_output(out_p) as (tmp_p, _),
         h5py.File(full_anchor_h5, "r") as hf_full,
         h5py.File(model_trained_on_fold_a_h5, "r") as hf_model_a,
         h5py.File(model_trained_on_fold_b_h5, "r") as hf_model_b,
@@ -553,7 +578,6 @@ def stitch_2fold_oof_plan_with_full_context(
         hf_out.attrs["fold_a_ckpt_sha256"] = ckpt_a
         hf_out.attrs["fold_b_ckpt_sha256"] = ckpt_b
         hf_out.attrs["complete"] = True
-    os.replace(tmp_p, out_p)
     print(f"[cache] Atomically stitched strict OOF 2-fold anchor cache -> {out_p}", flush=True)
 
 

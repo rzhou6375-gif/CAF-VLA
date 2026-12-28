@@ -337,7 +337,8 @@ def main():
                         unpin_ckpt_for_pid(staged)
                     if digest not in hashes:
                         hashes.append(digest)
-            prune_unpinned_cache()
+            if os.environ.get("CAF_STAGE_CKPT", "0").strip().lower() not in ("0", "off", "false", "no"):
+                prune_unpinned_cache()
             dev = "cuda" if torch.cuda.is_available() else "cpu"
             model = fit_spindle_offline_from_packs(
                 [(pack, manifest) for pack, _, manifest, _ in tasks], robot, dev, smoke=args.smoke

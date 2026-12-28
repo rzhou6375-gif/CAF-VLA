@@ -32,6 +32,7 @@ from scripts.cluster import (
     MixedJob,
     Queue,
     _aux_job_lease,
+    _job_lease,
     _is_transient_control_io,
     _lease_guard,
     _owns_inode,
@@ -762,7 +763,7 @@ def _kitchen_weight_paths(r_rc, include_csdw, track=False, portfolio=PORTFOLIO_C
 
 
 def _soft_require_space(root, rec_gib, *, primary=True, hard_floor_gib=30, warn_only=False):
-    if not primary:
+    if not primary or os.environ.get("CAF_SKIP_DISK_CHECK", "").strip() == "1":
         return
     floor_gib = min(int(rec_gib), int(hard_floor_gib))
     explicit_enforce = os.environ.get("CAF_SKIP_DISK_CHECK", "").strip() == "0"
@@ -1404,6 +1405,8 @@ def _prepare_slow_launch(cmd, folder, width):
 
 
 def train_slow(r, kind, seed, sync, run):
+    if os.environ.get("CAF_FRESH_INPUTS") == "1" and _job_lease.get() is not None:
+        return _run_slow(r, kind, seed, sync, run)
     slow_lock = r.root / "cluster_queue" / "slow_locks" / f"{r.task}_{kind}_{seed}.lock"
     stop_ev = current_stop_event()
     with claim(
@@ -1415,106 +1418,110 @@ def train_slow(r, kind, seed, sync, run):
             raise RuntimeError(f"Conflicting concurrent slow training lock held for {r.task}/{kind}_{seed}")
         aux_scope = _aux_job_lease.set(slow_lease)
         try:
-            folder = r.slow_dir(kind, seed)
-            path = r.ckpt(kind, seed)
-            rm_chk = folder / "resume_state" / "resume_meta.json"
-            try:
-                has_rm_chk = _control_stat(rm_chk) is not None
-            except OSError as exc:
-                raise RuntimeError(f"Cannot inspect resume_meta.json inside slow lock for {r.task}/{kind}_{seed}: {exc}") from exc
-            if has_rm_chk and (not r.smoke):
-                rm_doc = _read_control_json(rm_chk)
-                ws_saved = rm_doc.get("world_size") if isinstance(rm_doc, dict) else None
-                if isinstance(ws_saved, int) and (not isinstance(ws_saved, bool)) and ws_saved != int(r.width):
-                    raise ValueError(
-                        f"Active resume_state in {folder} requires world_size={ws_saved}, refusing slow training with width={r.width}"
-                    )
-            complete_path = folder / "TRAINING_COMPLETE.json"
-            if _control_stat(complete_path) is not None:
-                try:
-                    existing_rcpt = _read_control_json(complete_path)
-                except OSError as exc:
-                    raise RuntimeError(f"Cannot read existing TRAINING_COMPLETE.json inside slow lock for {r.task}/{kind}_{seed}: {exc}") from exc
-                if not r.smoke:
-                    if not isinstance(existing_rcpt, dict):
-                        raise ValueError(f"Invalid existing TRAINING_COMPLETE.json in {folder}")
-                    pack_man = r.pack / "manifest.json"
-                    if not _retry_control_io(pack_man.is_file):
-                        raise FileNotFoundError(
-                            f"Missing pack manifest {pack_man} while validating existing slow completion in {folder}"
-                        )
-                    cur_man = _read_control_json(pack_man)
-                    cur_msha = cur_man.get("manifest_sha256") if isinstance(cur_man, dict) else None
-                    if (not isinstance(cur_msha, str)) or (not cur_msha):
-                        raise ValueError(f"Pack manifest missing manifest_sha256 at {pack_man}")
-                    if existing_rcpt.get("manifest_sha256") != cur_msha:
-                        raise ValueError(
-                            f"Existing slow TRAINING_COMPLETE.json manifest_sha256 mismatch in {folder}: "
-                            f"{existing_rcpt.get('manifest_sha256')!r} != {cur_msha!r}"
-                        )
-                    stats_p = r.pack / "fit_stats_singletask.json"
-                    if not _retry_control_io(stats_p.is_file):
-                        raise FileNotFoundError(
-                            f"Missing pack stats {stats_p} while validating existing slow completion in {folder}"
-                        )
-                    from caf_vla.data_pack import resolve_stats_bundle
-
-                    cur_stats = _read_control_json(stats_p)
-                    sb = resolve_stats_bundle(cur_stats, expected_manifest_sha256=cur_msha)
-                    cur_nsha = str(sb["normalizer_sha256"])
-                    if existing_rcpt.get("normalizer_sha256") != cur_nsha:
-                        raise ValueError(
-                            f"Existing slow TRAINING_COMPLETE.json normalizer_sha256 mismatch in {folder}: "
-                            f"{existing_rcpt.get('normalizer_sha256')!r} != {cur_nsha!r}"
-                        )
-            if not _retry_control_io(path.exists) and _retry_control_io(path.with_suffix(".archived.json").is_file):
-                if not getattr(sync, "enabled", False):
-                    raise FileNotFoundError(
-                        f"Slow checkpoint {path} was archived and removed locally, and remote restore is disabled in local/offline mode."
-                    )
-                restore_slow(path, r.root, tag=sync.tag, remote_prefix=sync.remote_prefix, results_repo=sync.repo_id)
-            if _control_stat(complete_path) is None:
-                if r.smoke:
-                    start, resume = smoke_slow_commands(r, kind)
-                    if not (folder / "resume_state").is_dir():
-                        run(start)
-                    if not (folder / "resume_state").is_dir():
-                        raise RuntimeError("Smoke run failed to publish a resume slot")
-                    run(resume)
-                else:
-                    _soft_require_space(
-                        r.root,
-                        132,
-                        primary=True,
-                        hard_floor_gib=20,
-                        warn_only=bool(getattr(sync, "warn_only_space", False)),
-                    )
-                    cmd = r.slow(kind, seed)
-                    with _prepare_slow_launch(cmd, folder, int(r.width)) as prepared:
-                        run(prepared)
-            if not _retry_control_io(complete_path.is_file) or not _retry_control_io(path.is_file):
-                raise RuntimeError(f"Missing final slow export in {folder}")
-            from caf_vla.train_stage1_slow import discard_resume, retire_interrupted_saves
-
-            receipt = _read_control_json(complete_path)
-            if (
-                receipt["successful_steps"] != r.steps
-                or receipt["max_steps"] != r.steps
-                or receipt["seed"] != seed
-                or receipt["target_type"] != ("motion" if kind == "motion" else "cmd")
-                or receipt["allow_tf32"] is not False
-                or receipt.get("use_csdw_weights") is not (kind == "csdw")
-                or receipt.get("smoke_run") is not r.smoke
-                or receipt.get("final_ckpt_sha256") != _retry_control_io(lambda: slow_checkpoint_sha(path, receipt))
-                or not _retry_control_io(path.stat).st_size
-            ):
-                raise ValueError("Unexpected slow completion metadata")
-            with job_fence():
-                discard_resume(folder, after_completion=True)
-                retire_interrupted_saves(folder, after_completion=True)
-            return [folder / "TRAINING_COMPLETE.json", path]
+            return _run_slow(r, kind, seed, sync, run)
         finally:
             _aux_job_lease.reset(aux_scope)
+
+
+def _run_slow(r, kind, seed, sync, run):
+    folder = r.slow_dir(kind, seed)
+    path = r.ckpt(kind, seed)
+    rm_chk = folder / "resume_state" / "resume_meta.json"
+    try:
+        has_rm_chk = _control_stat(rm_chk) is not None
+    except OSError as exc:
+        raise RuntimeError(f"Cannot inspect resume_meta.json for {r.task}/{kind}_{seed}: {exc}") from exc
+    if has_rm_chk and (not r.smoke):
+        rm_doc = _read_control_json(rm_chk)
+        ws_saved = rm_doc.get("world_size") if isinstance(rm_doc, dict) else None
+        if isinstance(ws_saved, int) and (not isinstance(ws_saved, bool)) and ws_saved != int(r.width):
+            raise ValueError(
+                f"Active resume_state in {folder} requires world_size={ws_saved}, refusing slow training with width={r.width}"
+            )
+    complete_path = folder / "TRAINING_COMPLETE.json"
+    if _control_stat(complete_path) is not None:
+        try:
+            existing_rcpt = _read_control_json(complete_path)
+        except OSError as exc:
+            raise RuntimeError(f"Cannot read existing TRAINING_COMPLETE.json inside slow lock for {r.task}/{kind}_{seed}: {exc}") from exc
+        if not r.smoke:
+            if not isinstance(existing_rcpt, dict):
+                raise ValueError(f"Invalid existing TRAINING_COMPLETE.json in {folder}")
+            pack_man = r.pack / "manifest.json"
+            if not _retry_control_io(pack_man.is_file):
+                raise FileNotFoundError(
+                    f"Missing pack manifest {pack_man} while validating existing slow completion in {folder}"
+                )
+            cur_man = _read_control_json(pack_man)
+            cur_msha = cur_man.get("manifest_sha256") if isinstance(cur_man, dict) else None
+            if (not isinstance(cur_msha, str)) or (not cur_msha):
+                raise ValueError(f"Pack manifest missing manifest_sha256 at {pack_man}")
+            if existing_rcpt.get("manifest_sha256") != cur_msha:
+                raise ValueError(
+                    f"Existing slow TRAINING_COMPLETE.json manifest_sha256 mismatch in {folder}: "
+                    f"{existing_rcpt.get('manifest_sha256')!r} != {cur_msha!r}"
+                )
+            stats_p = r.pack / "fit_stats_singletask.json"
+            if not _retry_control_io(stats_p.is_file):
+                raise FileNotFoundError(
+                    f"Missing pack stats {stats_p} while validating existing slow completion in {folder}"
+                )
+            from caf_vla.data_pack import resolve_stats_bundle
+
+            cur_stats = _read_control_json(stats_p)
+            sb = resolve_stats_bundle(cur_stats, expected_manifest_sha256=cur_msha)
+            cur_nsha = str(sb["normalizer_sha256"])
+            if existing_rcpt.get("normalizer_sha256") != cur_nsha:
+                raise ValueError(
+                    f"Existing slow TRAINING_COMPLETE.json normalizer_sha256 mismatch in {folder}: "
+                    f"{existing_rcpt.get('normalizer_sha256')!r} != {cur_nsha!r}"
+                )
+    if not _retry_control_io(path.exists) and _retry_control_io(path.with_suffix(".archived.json").is_file):
+        if not getattr(sync, "enabled", False):
+            raise FileNotFoundError(
+                f"Slow checkpoint {path} was archived and removed locally, and remote restore is disabled in local/offline mode."
+            )
+        restore_slow(path, r.root, tag=sync.tag, remote_prefix=sync.remote_prefix, results_repo=sync.repo_id)
+    if _control_stat(complete_path) is None:
+        if r.smoke:
+            start, resume = smoke_slow_commands(r, kind)
+            if not (folder / "resume_state").is_dir():
+                run(start)
+            if not (folder / "resume_state").is_dir():
+                raise RuntimeError("Smoke run failed to publish a resume slot")
+            run(resume)
+        else:
+            _soft_require_space(
+                r.root,
+                132,
+                primary=True,
+                hard_floor_gib=20,
+                warn_only=bool(getattr(sync, "warn_only_space", False)),
+            )
+            cmd = r.slow(kind, seed)
+            with _prepare_slow_launch(cmd, folder, int(r.width)) as prepared:
+                run(prepared)
+    if not _retry_control_io(complete_path.is_file) or not _retry_control_io(path.is_file):
+        raise RuntimeError(f"Missing final slow export in {folder}")
+    from caf_vla.train_stage1_slow import discard_resume, retire_interrupted_saves
+
+    receipt = _read_control_json(complete_path)
+    if (
+        receipt["successful_steps"] != r.steps
+        or receipt["max_steps"] != r.steps
+        or receipt["seed"] != seed
+        or receipt["target_type"] != ("motion" if kind == "motion" else "cmd")
+        or receipt["allow_tf32"] is not False
+        or receipt.get("use_csdw_weights") is not (kind == "csdw")
+        or receipt.get("smoke_run") is not r.smoke
+        or receipt.get("final_ckpt_sha256") != _retry_control_io(lambda: slow_checkpoint_sha(path, receipt))
+        or not _retry_control_io(path.stat).st_size
+    ):
+        raise ValueError("Unexpected slow completion metadata")
+    with job_fence():
+        discard_resume(folder, after_completion=True)
+        retire_interrupted_saves(folder, after_completion=True)
+    return [folder / "TRAINING_COMPLETE.json", path]
 
 
 def pilot_train(r, sync, run):
@@ -2293,6 +2300,9 @@ def init_context(args, root, data):
         )
     ):
         raise ValueError("Check the local CUDA devices, cluster size and node rank")
+    if os.environ.get("CAF_FRESH_INPUTS") == "1":
+        root.mkdir(parents=True, exist_ok=True)
+        return rank, Queue(root, ids, env)
     if not args.smoke and not bool(getattr(args, "eval_deferred", False)):
         shm_bytes = shutil.disk_usage("/dev/shm").total
         if shm_bytes < 1 << 30:
@@ -4828,13 +4838,13 @@ def main(argv=None):
         if not args.mg_only:
             recipes[rc.task] = rc
         templates = [recipes[MG12[0]], rc]
-    n = sum(preflight_cli(r, data) for r in templates)
+    fresh = os.environ.get("CAF_FRESH_INPUTS") == "1"
+    n = sum(preflight_cli(r, data) for r in templates) if args.plan or not fresh else 0
     packs_prematerialized = bool(
         (args.train_only or args.eval_deferred)
         and _all_packs_prematerialized(recipes, eval_deferred=args.eval_deferred)
     )
     offline_packs = bool(pack_training and args.offline_assets and packs_prematerialized and not args.track_c)
-    fresh = os.environ.get("CAF_FRESH_INPUTS") == "1"
     if fresh and not offline_packs:
         raise ValueError("Fresh offline training requires complete input packs and offline training assets")
     asset_snapshot = {}
@@ -4872,9 +4882,10 @@ def main(argv=None):
         assets.append("--offline")
     assets.append("--include-sam3" if args.track_c else "--skip-rua")
     download = command("train", "scripts.download_assets", *assets)
-    check_cli(download)
+    if n:
+        check_cli(download)
     count = 4 if args.smoke else len(list(slow_schedule(recipes, args.rc_include_csdw)))
-    print(f"Validated {n + 1} command templates. Slow jobs {count}")
+    print(f"Validated {n + 1} command templates. Slow jobs {count}" if n else f"Slow jobs {count}", flush=True)
     if args.plan:
         if args.smoke:
             print(f"Smoke on GPU 1, tasks {list(recipes)}, two updates with resume, smoke pool only")
@@ -5108,7 +5119,7 @@ def main(argv=None):
                 data,
                 rank,
                 total_nodes,
-                prefetch=offline_packs and not primary,
+                prefetch=offline_packs and not fast_assets and not primary,
                 rank_lease=acquired,
                 assets_provenance_sha=prov_sha,
                 launch_mode=cur_launch_mode,

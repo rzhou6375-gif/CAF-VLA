@@ -1292,22 +1292,18 @@ def _slow_load_slot(worker_id, limit_file=Path("/sys/fs/cgroup/memory.max"), loc
     if raw == "max" or not 0 < int(raw) <= 160 * 1024**3:
         yield
         return
-    import fcntl
+    from caf_vla.ckpt_io import _key_lock
 
     lane = int(worker_id) % 2
     path = lock_root / f"caf_vla_{os.geteuid()}_slow_load_{lane}.lock"
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 384)
-    try:
-        start = time.monotonic()
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    start = time.monotonic()
+    with _key_lock(path):
         print(
             f"[slow load] worker={worker_id} lane={lane} limit={raw} wait={time.monotonic() - start:.2f}s",
             flush=True,
         )
         yield
-    finally:
-        os.close(fd)
-        print(f"[slow load] released worker={worker_id} lane={lane}", flush=True)
+    print(f"[slow load] released worker={worker_id} lane={lane}", flush=True)
 
 
 def _set_egl_device(gpu_id):

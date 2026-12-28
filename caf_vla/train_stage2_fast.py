@@ -9,7 +9,6 @@ import random
 import sys
 import time
 import uuid
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Dict, Literal, Optional, Sequence, Tuple, Union
 import h5py
@@ -497,24 +496,6 @@ def _calibrate_tau0_raw_from_cal(
     return tau_by_rob
 
 
-@contextmanager
-def _host_ram_preload_lock(enabled: bool = True):
-    if not enabled or os.name != "posix":
-        yield
-        return
-    import fcntl
-
-    lock_f = open(f"/tmp/caf_vla_{os.geteuid()}_stage2_ram_preload.lock", "w", encoding="utf-8")
-    try:
-        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
-        yield
-    finally:
-        try:
-            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
-        finally:
-            lock_f.close()
-
-
 def apply_training_plan_noise(
     cond: torch.Tensor,
     pchunk: Optional[torch.Tensor],
@@ -869,22 +850,21 @@ def train_fast_compensator(
     loader = None
     if preload_ram:
         torch.set_num_threads(min(4, max(1, torch.get_num_threads())))
-        with _host_ram_preload_lock(enabled=shared_ds_u16_t is None):
-            ds.preload_caches_to_ram(shared_ds_u16_t=shared_ds_u16_t)
-            if (
-                device.startswith("cuda")
-                and ds._ram_ds_u16_t is not None
-                and (ds._ram_ds_u16_t.device.type == "cpu")
-            ):
-                cache_bytes = int(ds._ram_ds_u16_t.numel() * ds._ram_ds_u16_t.element_size())
-                free_vram, _ = torch.cuda.mem_get_info(torch.device(device))
-                if cache_bytes <= 40 * 1024**3 and free_vram >= cache_bytes + 16 * 1024**3:
-                    ds._ram_ds_u16_t = ds._ram_ds_u16_t.to(device=device)
-                    gc.collect()
-                    print(
-                        f"[Stage-2 VRAM] Promoted single-task wrist cache ({cache_bytes / 1000000000.0:.1f} GB) directly to {device} HBM",
-                        flush=True,
-                    )
+        ds.preload_caches_to_ram(shared_ds_u16_t=shared_ds_u16_t)
+        if (
+            device.startswith("cuda")
+            and ds._ram_ds_u16_t is not None
+            and (ds._ram_ds_u16_t.device.type == "cpu")
+        ):
+            cache_bytes = int(ds._ram_ds_u16_t.numel() * ds._ram_ds_u16_t.element_size())
+            free_vram, _ = torch.cuda.mem_get_info(torch.device(device))
+            if cache_bytes <= 40 * 1024**3 and free_vram >= cache_bytes + 16 * 1024**3:
+                ds._ram_ds_u16_t = ds._ram_ds_u16_t.to(device=device)
+                gc.collect()
+                print(
+                    f"[Stage-2 VRAM] Promoted single-task wrist cache ({cache_bytes / 1000000000.0:.1f} GB) directly to {device} HBM",
+                    flush=True,
+                )
     else:
         gen = torch.Generator().manual_seed(seed)
         worker_gen = torch.Generator().manual_seed(seed + 10007)

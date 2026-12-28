@@ -828,7 +828,7 @@ class Stage2CachedFastDataset(Dataset):
                             within_cg = False
                     break
             if ds_bytes <= 12 * (1 << 30) and within_cg:
-                arr = np.load(self.deepstack_cache_path, mmap_mode=None, allow_pickle=False)
+                arr = np.load(self.deepstack_cache_path, mmap_mode="c", allow_pickle=False)
                 self._ram_ds_u16_t = torch.from_numpy(np.ascontiguousarray(arr))
                 self._mapped_wrist = None
             else:

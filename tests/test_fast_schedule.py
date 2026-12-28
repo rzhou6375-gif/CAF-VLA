@@ -874,7 +874,6 @@ def test_round2_real_lease_no_deadlock_and_strict_publish_and_retire(tmp_path, m
             for rank in range(2):
                 torch.save({"step": step}, sub / f"bf16_zero_pp_rank_{rank}_mp_rank_00_optim_states.pt")
 
-    monkeypatch.setattr(slow_mod, "host_save_lock", lambda: contextlib.nullcontext())
     if os.name == "nt":
         monkeypatch.setattr(slow_mod, "_sync_file", lambda p: None)
         monkeypatch.setattr(Path, "symlink_to", lambda self, target, target_is_directory=False: self.write_text(str(target), encoding="utf-8"))

@@ -262,7 +262,6 @@ def test_prelaunch_one_stage_eight_readers_and_owner_cleanup(tmp_path, monkeypat
 
 @pytest.mark.parametrize("broken", [False, "crc", "changed"])
 def test_save_reads_each_ds_archive_crc_once_and_never_publishes_corruption(tmp_path, monkeypatch, broken):
-    from contextlib import nullcontext
     visited = []
     hashes = []
     published = []
@@ -294,7 +293,6 @@ def test_save_reads_each_ds_archive_crc_once_and_never_publishes_corruption(tmp_
             shard.write_bytes(b"invalid optimizer archive")
     monkeypatch.setattr(slow, "_file_sha256", count_hash)
     monkeypatch.setattr(slow, "_verify_zip_pt_archive", verify)
-    monkeypatch.setattr(slow, "host_save_lock", nullcontext)
     monkeypatch.setattr(slow, "_managed_resume_target", lambda *a, **k: None)
     monkeypatch.setattr(Path, "symlink_to", lambda self, *a, **k: None)
     monkeypatch.setattr(slow, "durable_replace", lambda temp, dest: published.append(dest))

@@ -943,7 +943,6 @@ def test_paired_replay_task_flag(monkeypatch):
 
 
 def test_resume_single_slot_atomically_replaced(tmp_path, monkeypatch):
-    from contextlib import nullcontext
 
     class Accelerator:
         is_main_process = True
@@ -956,7 +955,6 @@ def test_resume_single_slot_atomically_replaced(tmp_path, monkeypatch):
             location.mkdir()
             (location / "weights.pt").write_bytes(b"data")
 
-    monkeypatch.setattr(train_stage1_slow, "host_save_lock", nullcontext)
     link = tmp_path / "resume_state"
     captured = []
 
@@ -1388,16 +1386,11 @@ def test_wrist_writer_cleans_crash_and_dead_pid_only(tmp_path, monkeypatch):
     assert active.is_file() and unrelated.is_file()
 
 
-def test_host_save_lock_and_durable_publish_order(tmp_path, monkeypatch):
-    from contextlib import nullcontext
-
+def test_no_host_save_lock_and_durable_publish_order(tmp_path, monkeypatch):
     stage = train_stage1_slow
     events = []
-    monkeypatch.setenv("CAF_LOCAL_LOCK_DIR", str(tmp_path))
-    monkeypatch.setattr(stage, "_key_lock", lambda path: events.append(path) or nullcontext())
-    uid_s = f"_{os.geteuid()}" if hasattr(os, "geteuid") else ""
-    with stage.host_save_lock():
-        assert events.pop() == tmp_path / f"caf_vla_zero2_save{uid_s}.lock"
+    assert not hasattr(stage, "host_save_lock")
+    assert not hasattr(stage, "_key_lock")
     src, dst = tmp_path / "weights.tmp", tmp_path / "weights.pt"
     src.write_bytes(b"new")
     dst.write_bytes(b"old")

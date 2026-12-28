@@ -2198,8 +2198,6 @@ def _run_attempt(cmd, env, log, stop, lease):
         staged = temp.with_suffix(".space_calib.json")
         if original.exists():
             shutil.copyfile(original, staged)
-    if flag == "--out_pt" and target.exists():
-        os.link(target, temp)
     pairs = [(temp, target)]
     if calibration:
         pairs.insert(0, (staged, original))
@@ -2209,6 +2207,13 @@ def _run_attempt(cmd, env, log, stop, lease):
     if flag == "--out_pt":
         pairs.append((temp.with_suffix(".meta.json"), target.with_suffix(".meta.json")))
     try:
+        if flag == "--out_pt" and target.exists():
+            try:
+                os.link(target, temp)
+            except OSError as exc:
+                if exc.errno not in (errno.EXDEV, errno.EPERM, errno.EMLINK, errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
+                    raise
+                shutil.copyfile(target, temp)
         run_streaming(replace(cmd, args=tuple(args)), env, log, stop)
         if stop.is_set():
             raise InterruptedError(cmd.module)
@@ -2836,19 +2841,10 @@ class _DirectTracker:
                 except Exception:
                     pass
             if m == "online" and api_key and hasattr(swanlab, "login"):
-                uid_s = f"_{os.geteuid()}" if hasattr(os, "geteuid") else ""
-                lck_p = Path(tempfile.gettempdir()) / f"swanlab_login{uid_s}.lock"
                 try:
-                    from caf_vla.ckpt_io import _key_lock
-
-                    cm_lck = _key_lock(lck_p)
-                except Exception:
-                    cm_lck = contextlib.nullcontext()
-                with cm_lck:
-                    try:
-                        swanlab.login(api_key=api_key, save=False)
-                    except TypeError:
-                        swanlab.login(api_key=api_key)
+                    swanlab.login(api_key=api_key, save=False)
+                except TypeError:
+                    swanlab.login(api_key=api_key)
             kw = dict(
                 project=os.environ.get("SWANLAB_PROJECT", "") or str(project),
                 name=str(name),

@@ -3,36 +3,43 @@ import errno
 import time
 from pathlib import Path
 
-try:
-    import fcntl
-except ImportError:
-    fcntl = None
+
+def _retry_io(op):
+    for attempt in range(4):
+        try:
+            return op()
+        except OSError as exc:
+            if attempt == 3 or exc.errno not in (errno.EIO, getattr(errno, "ESTALE", None)):
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
+def _release(marker):
+    try:
+        owned = _retry_io(marker.stat)
+        for attempt in range(4):
+            try:
+                marker.rmdir()
+                return
+            except OSError as exc:
+                if attempt == 3 or exc.errno not in (errno.EIO, getattr(errno, "ESTALE", None)):
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+                current = _retry_io(marker.stat)
+                if not owned.st_ino or (owned.st_ino, owned.st_ctime_ns) != (current.st_ino, current.st_ctime_ns):
+                    return
+    except FileNotFoundError:
+        return
 
 
 @contextlib.contextmanager
-def shared_guard(path, *, shared=False, blocking=True, timeout=600.0):
-    if fcntl is None:
-        yield
-        return
+def shared_guard(path, *, blocking=True, timeout=600.0):
     path = Path(path)
-    if path.parts[:3] != ("/", "mnt", "bn"):
-        flags = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
-        if not blocking:
-            flags |= fcntl.LOCK_NB
-        with path.open("a+b") as handle:
-            try:
-                fcntl.flock(handle.fileno(), flags)
-            except OSError as exc:
-                if exc.errno not in (errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP):
-                    raise
-            else:
-                yield
-                return
     marker = path.with_name(path.name + ".held")
     deadline = time.monotonic() + timeout
     while True:
         try:
-            marker.mkdir()
+            _retry_io(marker.mkdir)
             break
         except FileExistsError as exc:
             if not blocking:
@@ -43,4 +50,4 @@ def shared_guard(path, *, shared=False, blocking=True, timeout=600.0):
     try:
         yield
     finally:
-        marker.rmdir()
+        _release(marker)

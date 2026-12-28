@@ -3,7 +3,6 @@ import json
 import os
 import threading
 import zipfile
-from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -98,7 +97,7 @@ def test_fast_slot_save_and_direct_load_no_large_sha_or_crc(tmp_path, monkeypatc
         return real(path)
     monkeypatch.setattr(slow, "_file_sha256", small)
     monkeypatch.setattr(zipfile.ZipFile, "testzip", lambda *a: pytest.fail("unexpected full ZIP CRC"))
-    monkeypatch.setattr(slow, "host_save_lock", nullcontext)
+    monkeypatch.setenv("CAF_LOCAL_LOCK_DIR", str(tmp_path / "unused"))
     monkeypatch.setattr(slow, "_managed_resume_target", lambda *a, **k: None)
     monkeypatch.setattr(Path, "symlink_to", lambda self, *a, **k: None)
     monkeypatch.setattr(slow, "durable_replace", lambda temp, dest: calls.append(dest))
@@ -112,6 +111,7 @@ def test_fast_slot_save_and_direct_load_no_large_sha_or_crc(tmp_path, monkeypatc
         assert not calls
         return
     slow.save_resume(accel, tmp_path, meta)
+    assert not (tmp_path / "unused").exists()
     assert calls == [tmp_path / "resume_state"]
     slot = next(tmp_path.glob(".resume-*"))
     def validate():

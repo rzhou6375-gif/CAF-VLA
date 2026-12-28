@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export HDF5_USE_FILE_LOCKING="${HDF5_USE_FILE_LOCKING:-FALSE}"
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_DIR"
 export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 PYTHONHASHSEED=0
@@ -147,6 +148,9 @@ fi
 for env in "${required[@]}"; do
     dir="$REPO_DIR/.venv_$env"
     [[ -x "$dir/bin/python" ]] || { echo "Run bash scripts/setup_uv.sh for $env" >&2; exit 1; }
+    if [[ "${CAF_FRESH_INPUTS:-0}" == 1 && "$TRAIN_ONLY" == 1 && "$CHECK_ENV_ONLY" == 0 && "${STRICT_VENV_STAMP:-0}" != 1 ]]; then
+        continue
+    fi
     "$dir/bin/python" - "$env" "$dir/.caf_uv_ready.json" <<'PY'
 import hashlib, importlib, importlib.metadata, json, os, pathlib, subprocess, sys
 env_name, stamp_path = sys.argv[1], pathlib.Path(sys.argv[2])
