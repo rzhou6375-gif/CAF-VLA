@@ -315,10 +315,15 @@ class Recipe:
                 ["--use_csdw_weights", "--csdw_weights_path", self.pack / "csdw_weights_gamma0p37.npz"]
             )
         rc24_schedule = not self.smoke and self.task == "rc24" and self.mode == "12d" and self.steps == 75000
+        resume_run = os.environ.get("CAF_RESUME_INPUTS") == "1"
         resume_save_steps = 1 if self.smoke else 2000
         if rc24_schedule:
             extra.extend(["--resume_first_save_steps", 5000])
-            resume_save_steps = int(os.environ.get("CAF_RESUME_SAVE_EVERY_STEPS", "5000"))
+            default_interval = 10000 if resume_run else 5000
+            resume_save_steps = int(os.environ.get("CAF_RESUME_SAVE_EVERY_STEPS") or default_interval)
+        elif resume_run and not self.smoke and not self.rc and self.mode == "7d" and 6000 <= self.steps <= 16000:
+            extra.extend(["--resume_first_save_steps", 2000])
+            resume_save_steps = 4000
         return command(
             "train",
             "caf_vla.train_stage1_slow",

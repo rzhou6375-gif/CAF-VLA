@@ -416,6 +416,57 @@ def test_default_prelaunch_defers_resume_reads_to_worker(tmp_path, monkeypatch):
         assert launch is cmd
 
 
+@pytest.mark.parametrize("kind", ["cmd", "motion", "csdw"])
+@pytest.mark.parametrize("task,maximum,first,interval", [
+    ("rc24", 75000, 5000, 10000),
+    ("Stack_D1", 6000, 2000, 4000),
+    ("Coffee_D2", 16000, 2000, 4000),
+])
+def test_resume_run_reduces_only_periodic_saves(tmp_path, monkeypatch, kind, task, maximum, first, interval):
+    monkeypatch.delenv("CAF_RESUME_SAVE_EVERY_STEPS", raising=False)
+    recipe = pipeline.Recipe(tmp_path, tmp_path, task, maximum, "12d", 8, "PandaOmron") if task == "rc24" else (
+        pipeline.Recipe(tmp_path, tmp_path, task, maximum, "7d", 2, "Panda")
+    )
+    monkeypatch.setenv("CAF_RESUME_INPUTS", "")
+    old = recipe.slow(kind)
+    monkeypatch.setenv("CAF_RESUME_INPUTS", "1")
+    new = recipe.slow(kind)
+    assert int(new.args[new.args.index("--resume_first_save_steps") + 1]) == first
+    assert int(new.args[new.args.index("--resume_save_every_steps") + 1]) == interval
+    assert int(old.args[old.args.index("--resume_save_every_steps") + 1]) == first
+    assert old.ranks == new.ranks
+    def unchanged(args):
+        values = list(args)
+        for flag in ("--resume_first_save_steps", "--resume_save_every_steps"):
+            if flag in values:
+                i = values.index(flag)
+                del values[i:i + 2]
+        return values
+
+    assert unchanged(old.args) == unchanged(new.args)
+    saves = [s for s in range(1, maximum + 1) if slow._should_save_resume(s, maximum, maximum, first, interval)]
+    assert saves == list(range(first, maximum, interval))
+    for previous in range(first, maximum, first):
+        assert 0 < next((s for s in saves if s > previous), maximum) - previous <= interval
+    assert slow._should_save_resume(first + 123, first + 123, maximum, first, interval)
+    history = tmp_path / "train_log.jsonl"
+    history.write_text(json.dumps({"step": first - 1}))
+    cadence = dict(resume_save_every_steps=interval, resume_first_save_steps=first)
+    assert slow.discover_resume_state(tmp_path, **cadence) is None
+    history.write_text(json.dumps({"step": first}))
+    with pytest.raises(RuntimeError, match="refusing to silently restart"):
+        slow.discover_resume_state(tmp_path, **cadence)
+
+
+def test_resume_run_honors_override_and_leaves_smoke_unchanged(tmp_path, monkeypatch):
+    monkeypatch.setenv("CAF_RESUME_INPUTS", "1")
+    monkeypatch.setenv("CAF_RESUME_SAVE_EVERY_STEPS", "7000")
+    for smoke, expected in ((False, "7000"), (True, "1")):
+        args = pipeline.Recipe(tmp_path, tmp_path, "rc24", 75000, "12d", 8, "PandaOmron", smoke=smoke).slow("cmd").args
+        assert args[args.index("--resume_save_every_steps") + 1] == expected
+        assert ("--resume_first_save_steps" in args) != smoke
+
+
 def test_rc24_resume_interval_override_keeps_first_save_and_mg_schedule(tmp_path, monkeypatch):
     monkeypatch.setenv("CAF_RESUME_SAVE_EVERY_STEPS", "7000")
     rc = pipeline.Recipe(tmp_path, tmp_path, "rc24", 75000, "12d", 8, "PandaOmron").slow("cmd").args
