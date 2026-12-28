@@ -16,6 +16,7 @@ from caf_vla.data_pack import resolve_robot_by_task, resolve_stats_path, load_rg
 from caf_vla.geometry import resolve_stats_bundle
 from caf_vla.starvla_slow import QwenGR00TCAFSlow, get_vlm_hidden_size, resolve_vision_train_mode
 from caf_vla.train_stage2_fast import evaluate_c1_insample_collapse
+from scripts.cluster import slow_checkpoint_sha
 
 enforce_strict_fp32_no_tf32()
 
@@ -822,7 +823,7 @@ def main() -> None:
     ):
         raise ValueError("Slow configuration does not match the pack layout")
     if args.mode == "deepstack":
-        ckpt_sha_ds = compute_file_sha256(args.ckpt_path) if args.ckpt_path else ""
+        ckpt_sha_ds = slow_checkpoint_sha(args.ckpt_path)
         build_deepstack_wrist_cache(
             slow_wrapper=wrapper,
             pack_dir=args.pack_dir,
@@ -833,7 +834,7 @@ def main() -> None:
         )
     elif args.mode == "anchor_c1":
         assert args.ckpt_path is not None
-        ckpt_sha = compute_file_sha256(args.ckpt_path)
+        ckpt_sha = slow_checkpoint_sha(args.ckpt_path)
         fold_ep_ids = wrapper.fold_train_episode_ids
         build_anchor_cache_and_run_c1_audit(
             slow_wrapper=wrapper,

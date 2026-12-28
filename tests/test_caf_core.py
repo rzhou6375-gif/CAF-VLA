@@ -1347,14 +1347,19 @@ def test_stage1_packed_batch_matches_legacy_forward(weight_field, monkeypatch):
 def test_stage1_gradient_checkpointing_auto_memory_boundary_and_overrides():
     resolve = train_stage1_slow.resolve_gradient_checkpointing
     threshold = 70 << 30
-    assert not resolve("auto", True, [threshold])
-    assert resolve("auto", True, [threshold + 1, threshold - 1])
-    assert resolve("auto", True, [])
-    assert not resolve("auto", False, [1])
-    assert resolve("1", False, [threshold + 1])
-    assert not resolve("0", True, [1])
+    rc = dict(world_size=8, per_dev_bs=8)
+    mg = dict(world_size=2, per_dev_bs=16)
+    assert not resolve("auto", True, [threshold] * 8, **rc)
+    assert resolve("auto", True, [80 << 30] * 2, **mg)
+    assert resolve("auto", True, [threshold], world_size=4, per_dev_bs=8)
+    assert resolve("auto", True, [threshold], world_size=8, per_dev_bs=16)
+    assert resolve("auto", True, [threshold + 1, threshold - 1], **rc)
+    assert resolve("auto", True, [], **rc)
+    assert not resolve("auto", False, [1], **mg)
+    assert resolve("1", False, [threshold + 1], **rc)
+    assert not resolve("0", True, [1], **mg)
     with pytest.raises(ValueError, match="CAF_GRAD_CKPT"):
-        resolve("other", True, [threshold])
+        resolve("other", True, [threshold], **rc)
 
 
 def test_wrist_writer_cleans_crash_and_dead_pid_only(tmp_path, monkeypatch):

@@ -833,6 +833,7 @@ def failure_archive(directory, published_only=False):
 
 
 def slow_checkpoint_sha(path, record=None):
+    path = Path(path)
     if os.environ.get("CAF_FAST_VERIFY", "1") == "1" and path.suffix == ".pt":
         if record is None:
             folder = path.parent.parent if path.parent.name == "checkpoints" else path.parent
@@ -843,7 +844,7 @@ def slow_checkpoint_sha(path, record=None):
         if isinstance(record, dict):
             digest = record.get("final_ckpt_sha256")
             st = path.stat()
-            if (record.get("final_ckpt_name", path.name) == path.name
+            if (record.get("final_ckpt_name") == path.name
                     and record.get("final_ckpt_size") == st.st_size > 0
                     and record.get("final_ckpt_mtime_ns") == st.st_mtime_ns
                     and isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest)):
@@ -1353,7 +1354,7 @@ class HuggingFaceResultsSync:
                             continue
                         rel_p = p.relative_to(self.root).as_posix()
                         try:
-                            cur_sha = sha256_file(p)
+                            cur_sha = sha256_file(p) if self.enabled else slow_checkpoint_sha(p)
                             if not _committed_slow(p, cur_sha):
                                 raise ArtifactMismatch(f"Uncommitted or mismatched slow checkpoint: {rel_p}")
                         except FileNotFoundError:
@@ -1410,7 +1411,7 @@ class HuggingFaceResultsSync:
                             continue
                         rel_s = p.relative_to(self.root).as_posix()
                         try:
-                            live_sha = sha256_file(p)
+                            live_sha = sha256_file(p) if self.enabled else slow_checkpoint_sha(p)
                             if not _committed_slow(p, live_sha):
                                 raise ArtifactMismatch(f"Slow checkpoint changed before final receipt: {rel_s}")
                         except FileNotFoundError:

@@ -287,7 +287,8 @@ def fit_spindle_offline_from_packs(pack_entries, robot, device, *, smoke=False):
 
 
 def main():
-    from caf_vla.cache_builder import compute_file_sha256, load_slow_wrapper_from_ckpt
+    from caf_vla.cache_builder import load_slow_wrapper_from_ckpt
+    from scripts.cluster import slow_checkpoint_sha
     from caf_vla.data_pack import read_manifest, resolve_robot_by_task, resolve_stats_path
     from caf_vla.eval_parallel import EvalPolicySpec, MIMICGEN_OFFICIAL_EVAL_MAX_STEPS, SEED_POOLS
     from caf_vla.eval_parallel import (
@@ -331,7 +332,7 @@ def main():
                     seen_ckpts.add(ckpt)
                     staged = stage_ckpt_for_load(ckpt)
                     try:
-                        digest = compute_file_sha256(str(staged))
+                        digest = slow_checkpoint_sha(staged)
                     finally:
                         unpin_ckpt_for_pid(staged)
                     if digest not in hashes:
@@ -362,7 +363,7 @@ def main():
                     previous = (pack, ckpt)
                     stats = json.loads(resolve_stats_path(pack, args.fit_stats_file).read_text())
                     sb = resolve_stats_bundle(stats, expected_manifest_sha256=manifest["manifest_sha256"])
-                    digest = compute_file_sha256(str(stage_ckpt_for_load(ckpt)))
+                    digest = slow_checkpoint_sha(stage_ckpt_for_load(ckpt))
                     if digest not in hashes:
                         hashes.append(digest)
                     wrapper = load_slow_wrapper_from_ckpt(

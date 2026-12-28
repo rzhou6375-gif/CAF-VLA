@@ -39,11 +39,30 @@ def test_slow_export_uses_stream_digest_then_unchanged_receipt(tmp_path, monkeyp
     monkeypatch.setattr(cluster, "sha256_file", count)
     assert cluster.output_shas(tmp_path, [path]) == {rel: digest}
     assert cluster.verify_job_outputs(done)
+    assert cluster.slow_checkpoint_sha(str(path)) == digest
+    sync = cluster.HuggingFaceResultsSync(tmp_path, "fresh", enabled=False)
+    assert sync.finish(complete=True, execution_mode="train_only")
     assert calls == []
     path.write_bytes(bytes(st.st_size))
     os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 2000000000))
     assert not cluster.verify_job_outputs(done)
     assert calls == [path]
+
+
+@pytest.mark.parametrize("case", ["strict", "no_record", "wrong_name", "wrong_size", "wrong_time", "bad_sha"])
+def test_slow_checkpoint_falls_back_to_actual_payload(tmp_path, monkeypatch, case):
+    path = tmp_path / "checkpoints/last.pt"
+    path.parent.mkdir()
+    path.write_bytes(b"real bytes")
+    st = path.stat()
+    receipt = dict(final_ckpt_name=path.name, final_ckpt_size=st.st_size, final_ckpt_mtime_ns=st.st_mtime_ns,
+                   final_ckpt_sha256="a" * 64)
+    monkeypatch.setenv("CAF_FAST_VERIFY", "0" if case == "strict" else "1")
+    receipt.update({"wrong_name": {"final_ckpt_name": "other.pt"}, "wrong_size": {"final_ckpt_size": 1},
+                    "wrong_time": {"final_ckpt_mtime_ns": 0}, "bad_sha": {"final_ckpt_sha256": "bad"}}.get(case, {}))
+    if case != "no_record":
+        (tmp_path / "TRAINING_COMPLETE.json").write_text(json.dumps(receipt))
+    assert cluster.slow_checkpoint_sha(str(path)) == hashlib.sha256(b"real bytes").hexdigest()
 
 
 @pytest.mark.parametrize("fault", [None, "latest", "truncate"])

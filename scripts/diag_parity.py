@@ -8,7 +8,8 @@ import h5py
 import numpy as np
 import torch
 
-from caf_vla.cache_builder import compute_file_sha256, load_slow_wrapper_from_ckpt, rollout_seed
+from caf_vla.cache_builder import load_slow_wrapper_from_ckpt, rollout_seed
+from scripts.cluster import slow_checkpoint_sha
 from caf_vla.ckpt_io import stage_ckpt_for_load
 from caf_vla.precision import enforce_strict_fp32_no_tf32
 from caf_vla.data_pack import (
@@ -85,7 +86,7 @@ def run_b64_vs_b1_parity(
     dm_norm = sb["dm_norm"]
     act_norm = dm_norm
     slow_ckpt = stage_ckpt_for_load(slow_ckpt)
-    slow_sha = compute_file_sha256(slow_ckpt)
+    slow_sha = slow_checkpoint_sha(slow_ckpt)
     expected = {
         "manifest_sha256": man["manifest_sha256"],
         "normalizer_sha256": sb["normalizer_sha256"],
@@ -346,7 +347,7 @@ def main() -> None:
         if path is None:
             return None
         return _read_c1(
-            path, target, prov["manifest_sha256"], compute_file_sha256(stage_ckpt_for_load(ckpt)),
+            path, target, prov["manifest_sha256"], slow_checkpoint_sha(stage_ckpt_for_load(ckpt)),
             prov["normalizer_sha256"],
         )
 

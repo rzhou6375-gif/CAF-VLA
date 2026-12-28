@@ -58,7 +58,9 @@ def collate_starvla_list(batch: List[dict]) -> dict:
     return result
 
 
-def resolve_gradient_checkpointing(mode: str, configured: bool, device_memory_bytes: List[int]) -> bool:
+def resolve_gradient_checkpointing(
+    mode: str, configured: bool, device_memory_bytes: List[int], *, world_size: int, per_dev_bs: int
+) -> bool:
     mode = mode.strip().lower()
     if mode == "0":
         return False
@@ -66,7 +68,9 @@ def resolve_gradient_checkpointing(mode: str, configured: bool, device_memory_by
         return True
     if mode != "auto":
         raise ValueError("CAF_GRAD_CKPT must be auto, 0, or 1")
-    return configured and (not device_memory_bytes or min(device_memory_bytes) < (70 << 30))
+    return configured and (
+        world_size < 8 or per_dev_bs > 8 or not device_memory_bytes or min(device_memory_bytes) < (70 << 30)
+    )
 
 
 def validate_global_batch(global_batch, expected_batch, smoke):
@@ -2226,6 +2230,7 @@ def main() -> None:
     cuda_memory_bytes = [torch.cuda.get_device_properties(i).total_memory for i in range(torch.cuda.device_count())]
     grad_checkpointing = resolve_gradient_checkpointing(
         checkpoint_mode, bool(cfg.trainer.get("gradient_checkpointing", True)), cuda_memory_bytes,
+        world_size=world_size, per_dev_bs=per_dev_bs,
     )
     if grad_checkpointing:
         vlm_root.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -2233,7 +2238,8 @@ def main() -> None:
         vlm_root.gradient_checkpointing_disable()
     cfg.trainer.gradient_checkpointing = grad_checkpointing
     if accelerator.is_main_process:
-        print(f"[Stage-1] gradient_checkpointing={int(grad_checkpointing)} mode={checkpoint_mode}", flush=True)
+        print(f"[Stage-1] gradient_checkpointing={int(grad_checkpointing)} mode={checkpoint_mode} "
+              f"world_size={world_size} per_device_batch_size={per_dev_bs}", flush=True)
     freeze_stats = freeze_visual_and_lm_head(
         qwen_groot, unfreeze_vit_last_n=unfreeze_vit_last_n, vision_train_mode=vision_train_mode
     )
