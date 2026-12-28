@@ -522,7 +522,8 @@ def test_stage_nas_link_and_single_copy(tmp_path, monkeypatch):
         assert args[:2] == ["nastk", "cp"]
         assert Path(args[2]) == payload.resolve() and Path(args[3]).is_absolute()
         copies.append(args)
-        shutil.copyfile(*args[2:])
+        assert Path(args[3]).is_dir()
+        shutil.copy(*args[2:])
         return subprocess.CompletedProcess(args, 0)
 
     monkeypatch.setattr(ckpt_io.subprocess, "run", cp)

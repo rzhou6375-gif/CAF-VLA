@@ -1648,7 +1648,85 @@ def prune_slow(path, root, requested, api=None, *, commit_guard=None, tag=None, 
             path.unlink()
 
 
+_CHECKPOINT_INPUT_FLAGS = frozenset({
+    "--slow_ckpt", "--fast_ckpt", "--ckpt_path", "--reference_fast", "--rua_ckpt", "--sam3_ckpt",
+})
+
+
+def _command_options(args):
+    flag = None
+    for token in args:
+        if token == "--":
+            break
+        if token.startswith("--"):
+            flag, _, value = token.partition("=")
+            yield flag, value
+        elif flag:
+            yield flag, token
+
+
+def _prepare_command_checkpoints(command, env, cancelled, stack):
+    require_nastk = env.get("CAF_REQUIRE_NASTK", "0").strip() == "1"
+    stage_mode = env.get("CAF_STAGE_CKPT", "auto" if require_nastk else "0").strip().lower()
+    if stage_mode in ("0", "off", "false", "no"):
+        return env
+    options = tuple(_command_options(command.args))
+    if command.module.endswith(".spindle") and ("--offline_pack_only", "") in options:
+        return env
+    if command.module == "caf_vla.cache_builder" and any(
+        flag == "--mode" and value in ("make_2fold_splits", "stitch_2fold") for flag, value in options
+    ):
+        return env
+
+    from caf_vla import ckpt_io
+
+    stack.enter_context(ckpt_io.launch_checkpoint_pin())
+    prepared = {}
+    fallback = []
+    seen = set()
+    for flag, value in options:
+        if cancelled.is_set():
+            raise InterruptedError(command.module)
+        if flag not in _CHECKPOINT_INPUT_FLAGS or not value:
+            continue
+        try:
+            source = (ROOT / Path(value).expanduser()).resolve()
+            if source in seen or not ckpt_io.is_nas_path(source) or not source.is_file():
+                continue
+        except (OSError, RuntimeError):
+            if require_nastk:
+                raise
+            continue
+        seen.add(source)
+        local = ckpt_io.stage_ckpt_for_load(source, allow_direct_fallback=not require_nastk, stop=cancelled)
+        if ckpt_io.is_nas_path(local):
+            fallback.append(str(source))
+            continue
+        prepared[str(source)] = str(local)
+        with contextlib.suppress(OSError, ValueError):
+            print(f"[CKPT_STAGE] prelaunch {flag} {source} -> {local}", flush=True)
+    if prepared:
+        env = dict(env, CAF_PREPARED_INPUTS=json.dumps(prepared))
+    if fallback or (prepared and "CAF_DIRECT_INPUTS" in env):
+        try:
+            inherited = json.loads(env.get("CAF_DIRECT_INPUTS", "[]"))
+        except (TypeError, ValueError):
+            inherited = []
+        if not isinstance(inherited, list):
+            inherited = []
+        direct = list(dict.fromkeys(
+            value for value in [*inherited, *fallback] if isinstance(value, str) and value not in prepared
+        ))
+        env = dict(env)
+        env.pop("CAF_DIRECT_INPUTS", None)
+        if direct:
+            env["CAF_DIRECT_INPUTS"] = json.dumps(direct)
+    return env
+
+
 def run_streaming(command, env, log, cancelled):
+    if cancelled.is_set():
+        raise InterruptedError(command.module)
     if env.get("CAF_LOCAL_FAST_TRAIN") != "1":
         check_cli(command)
     if command.module != "scripts.download_assets":
@@ -1671,25 +1749,39 @@ def run_streaming(command, env, log, cancelled):
         env["TRANSFORMERS_OFFLINE"] = "1"
         env["HF_DATASETS_OFFLINE"] = "1"
     env = dict(env, PATH=str(ROOT / f".venv_{command.venv}" / "bin") + os.pathsep + env.get("PATH", ""))
+    env.pop("CAF_PREPARED_INPUTS", None)
 
     slow = command.module == "caf_vla.train_stage1_slow"
     interrupt = current_stop_event()
-    if cancelled.is_set():
-        raise InterruptedError(command.module)
-    if slow:
-        with contextlib.suppress(OSError, ValueError):
-            print(f"[PERF] phase=slow_spawn task={log.stem} ranks={command.ranks}", flush=True)
-    proc = subprocess.Popen(
-        command.argv(env),
-        env=env,
-        cwd=ROOT,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        start_new_session=True,
-    )
+    with contextlib.ExitStack() as staging:
+        env = _prepare_command_checkpoints(command, env, cancelled, staging)
+        argv = command.argv(env)
+        if slow:
+            with contextlib.suppress(OSError, ValueError):
+                print(f"[PERF] phase=slow_spawn task={log.stem} ranks={command.ranks}", flush=True)
+        if cancelled.is_set():
+            raise InterruptedError(command.module)
+        proc = subprocess.Popen(
+            argv,
+            env=env,
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=True,
+        )
+        try:
+            rc = _stream_child_output(proc, log, slow, interrupt)
+        except BaseException:
+            proc.wait()
+            raise
+    if rc:
+        raise RuntimeError(f"{command.module} exited with code {rc}. See {log}")
+
+
+def _stream_child_output(proc, log, slow, interrupt):
     lines = log_queue.Queue(maxsize=512)
     reader_done = threading.Event()
     dropped = 0
@@ -1780,8 +1872,7 @@ def run_streaming(command, env, log, cancelled):
         break
     rc = proc.wait()
     writer.join(timeout=5.0)
-    if rc:
-        raise RuntimeError(f"{command.module} exited with code {rc}. See {log}")
+    return rc
 
 
 _LEASE_GUARD_LOCKS_META = threading.Lock()

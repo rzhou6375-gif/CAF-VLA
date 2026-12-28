@@ -2291,7 +2291,7 @@ def heartbeat(queue, sync, event, prune):
 @contextlib.contextmanager
 def _local_slow_models(queue, provenance, *, tmp_dir="/tmp"):
     from concurrent.futures import ThreadPoolExecutor, as_completed
-    from caf_vla.ckpt_io import copy_model_input
+    from caf_vla.ckpt_io import copy_model_input, is_nas_path, stage_ckpt_for_load
 
     original = queue.env
     with tempfile.TemporaryDirectory(prefix="slow-models-", dir=tmp_dir, ignore_cleanup_errors=True) as folder:
@@ -2300,8 +2300,15 @@ def _local_slow_models(queue, provenance, *, tmp_dir="/tmp"):
             "CAF_BASE_VLM": root / QWEN,
             "CAF_VLACT_CKPT": root / VLACT,
         }
+        def prepare(key, dst):
+            source = Path(original[key])
+            if os.environ.get("CAF_STAGE_CKPT", "0").strip().lower() in ("0", "off", "false", "no"):
+                return copy_model_input(source, dst, queue.stop)
+            required = os.environ.get("CAF_REQUIRE_NASTK", "0").strip() == "1"
+            return stage_ckpt_for_load(source, allow_direct_fallback=not required, stop=queue.stop)
+
         with ThreadPoolExecutor(max_workers=2) as pool:
-            pending = {pool.submit(copy_model_input, Path(original[key]), dst, queue.stop): key
+            pending = {pool.submit(prepare, key, dst): key
                        for key, dst in paths.items()}
             try:
                 local = {pending[f]: str(f.result()) for f in as_completed(pending)}
@@ -2310,21 +2317,34 @@ def _local_slow_models(queue, provenance, *, tmp_dir="/tmp"):
                 raise
         sizes = provenance.get("models", {}).get("Qwen/" + QWEN, {}).get("file_sizes", {})
         for name, size in sizes.items():
-            if (root / QWEN / name).stat().st_size != size:
+            if (Path(local["CAF_BASE_VLM"]) / name).stat().st_size != size:
                 raise ValueError(f"Local Qwen size differs from primary: {name}")
         vlact_size = provenance.get("weight_file_sizes", {}).get(VLACT)
-        if vlact_size is not None and (root / VLACT).stat().st_size != vlact_size:
+        if vlact_size is not None and Path(local["CAF_VLACT_CKPT"]).stat().st_size != vlact_size:
             raise ValueError("Local VLAct size differs from primary")
         queue.env = dict(
             original, **local, CAF_NODE_MODELS=str(root),
             CAF_SOURCE_VLM=original["CAF_BASE_VLM"],
             CAF_SOURCE_VLACT=original["CAF_VLACT_CKPT"],
         )
+        direct = [path for path in local.values() if is_nas_path(path)]
+        if direct:
+            queue.env["CAF_DIRECT_INPUTS"] = json.dumps(direct)
         try:
-            print(f"[PERF] phase=local_models_ready root={root}", flush=True)
+            print(f"[PERF] phase=local_models_ready qwen={local['CAF_BASE_VLM']} vlact={local['CAF_VLACT_CKPT']}", flush=True)
             yield
         finally:
             queue.env = original
+
+
+def _stage_slow_models(args, queue, local_fast):
+    mode = os.environ.get("CAF_STAGE_CKPT", "0").strip().lower()
+    return local_fast or (
+        mode not in ("0", "off", "false", "no")
+        and not args.smoke
+        and "CAF_BASE_VLM" in queue.env
+        and "CAF_VLACT_CKPT" in queue.env
+    )
 
 
 def _local_fast_train(args):
@@ -5497,7 +5517,8 @@ def main(argv=None):
                     list(pool.map(probe, queue.ids))
             if offline_packs and not shared_inputs:
                 check_training_asset_snapshot(asset_snapshot, stop=_AssetStop(queue))
-            with _local_slow_models(queue, saved_prov) if local_fast else contextlib.nullcontext():
+            stage_models = _stage_slow_models(args, queue, local_fast)
+            with _local_slow_models(queue, saved_prov) if stage_models else contextlib.nullcontext():
                 run_experiment(args, recipes, queue, sync, data, recipes_ready=recipes_ready, verified_launch=verified_launch)
             post_cancel_st = _check_cancel_with_grace(unknown_grace_s)
             if post_cancel_st == "unknown":

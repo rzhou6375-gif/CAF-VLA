@@ -826,7 +826,6 @@ def main() -> None:
     )
     if not args.ckpt_path or not args.target_type:
         parser.error("Both --ckpt_path and --target_type are required for trained caches")
-    args.ckpt_path = str(stage_ckpt_for_load(args.ckpt_path))
     wrapper = load_slow_wrapper_from_ckpt(
         config_yaml=args.config_yaml,
         ckpt_path=args.ckpt_path,

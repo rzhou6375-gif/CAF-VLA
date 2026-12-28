@@ -42,7 +42,7 @@ def test_optional_nastk_failure_switches_remaining_stage_to_mount(resume, monkey
         attempts.append(args[2])
         if failure == "spawn":
             raise OSError(errno.ENOENT, "nastk disappeared")
-        Path(args[3]).write_bytes(b"partial")
+        (Path(args[3]) / Path(args[2]).name).write_bytes(b"partial")
         if failure == "timeout":
             raise subprocess.TimeoutExpired(args, timeout_s)
         return 1 if failure == "exit" else 0
@@ -161,7 +161,7 @@ def test_optional_nastk_preserves_other_staging_errors(resume, monkeypatch, fail
 
     def copy(args, timeout_s, stop):
         src, target = map(Path, args[2:])
-        with original(target, "wb") as out:
+        with original(target / src.name, "wb") as out:
             out.write(src.read_bytes())
         if failure == "cancel":
             stop.set()
@@ -326,7 +326,7 @@ def test_resume_copy_workers_are_bounded_and_do_not_reread_nas(resume, monkeypat
     assert all("private" not in line for line in progress)
 
 
-@pytest.mark.parametrize("mode", ["nastk", "missing", "failed"])
+@pytest.mark.parametrize("mode", ["nastk", "missing", "failed", "shared"])
 def test_fresh_local_model_inputs_use_absolute_paths(tmp_path, monkeypatch, mode):
     from scripts import cluster, run_pipeline as pipeline
 
@@ -345,18 +345,23 @@ def test_fresh_local_model_inputs_use_absolute_paths(tmp_path, monkeypatch, mode
         assert binary == "nastk" and command == "cp"
         assert Path(src).is_absolute() and Path(dst).is_absolute()
         assert Path(dst).is_relative_to(tmp_path) and not Path(dst).is_relative_to(source)
+        assert Path(dst).is_dir() and dst.endswith(os.sep)
+        output = Path(dst) / Path(src).name
         calls.append(Path(src).name)
         if mode == "failed":
-            Path(dst).write_bytes(b"x")
+            output.write_bytes(b"x")
             return 1
-        Path(dst).write_bytes(Path(src).read_bytes())
+        output.write_bytes(Path(src).read_bytes())
         return 0
 
     monkeypatch.delenv("CAF_REQUIRE_NASTK", raising=False)
-    monkeypatch.setenv("CAF_STAGE_CKPT", "0")
+    cache = tmp_path / "node-cache"
+    monkeypatch.setenv("CAF_LOCAL_CKPT_DIR", str(cache))
+    monkeypatch.setenv("CAF_STAGE_CKPT", "auto" if mode == "shared" else "0")
     monkeypatch.setattr(ckpt_io, "resolve_nastk_bin", lambda: None if mode == "missing" else "nastk")
     monkeypatch.setattr(ckpt_io, "_run_nastk_copy", cp)
-    monkeypatch.setattr(ckpt_io, "_key_lock", lambda *a, **kw: pytest.fail("unexpected per-rank lock"))
+    if mode != "shared":
+        monkeypatch.setattr(ckpt_io, "_key_lock", lambda *a, **kw: pytest.fail("unexpected per-rank lock"))
     monkeypatch.setattr(ckpt_io, "_checkpoint_file_sha256", lambda *a: pytest.fail("unexpected payload SHA"))
     env = dict(CAF_BASE_VLM=str(qwen), CAF_VLACT_CKPT=str(vlact))
     q = SimpleNamespace(env=env, stop=Event())
@@ -374,11 +379,17 @@ def test_fresh_local_model_inputs_use_absolute_paths(tmp_path, monkeypatch, mode
             child = cluster.slot_env([str(i)], i, q.env)
             model = ckpt_io.stage_ckpt_for_load(child["CAF_BASE_VLM"])
             weights = ckpt_io.stage_ckpt_for_load(child["CAF_VLACT_CKPT"])
-            assert model.is_relative_to(root) and weights.is_relative_to(root)
+            expected_root = cache if mode == "shared" else root
+            assert model.is_relative_to(expected_root) and weights.is_relative_to(expected_root)
             assert (model / "config.json").read_bytes() == b"{}"
             assert (model / "model.safetensors").read_bytes() == b"qwen"
             assert weights.read_bytes() == b"vlact"
         assert sorted(calls) == ([] if mode == "missing" else sorted(["model.safetensors", vlact.name]))
+    if mode == "shared":
+        with pipeline._local_slow_models(q, provenance, tmp_dir=tmp_path):
+            assert Path(q.env["CAF_BASE_VLM"]) == model
+            assert Path(q.env["CAF_VLACT_CKPT"]) == weights
+        assert sorted(calls) == sorted(["model.safetensors", vlact.name])
     assert q.env is env and vlact.read_bytes() == b"vlact"
 
 
