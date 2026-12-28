@@ -816,6 +816,16 @@ def test_full_pack_kinematics_and_official_scores(tmp_path, monkeypatch):
     ds = data_pack.MimicGenStage1Dataset(tmp_path, use_csdw_weights=True)
     assert len(ds) == len(episode_ids)
     assert ds.csdw_weights[0] == 1 and ds.csdw_weights[-1] == pytest.approx(1.37)
+    with monkeypatch.context() as fast:
+        fast.setenv("CAF_LOCAL_FAST_TRAIN", "1")
+        fast.setenv("CAF_FRESH_INPUTS", "1")
+        fast.setattr(build_pack, "trajectory_sha256", lambda *a: pytest.fail("read fit trajectories twice"))
+        fast.setattr(data_pack, "compute_split_sha256", lambda *a: pytest.fail("rehash prebuilt manifest"))
+        from caf_vla import geometry
+        fast.setattr(geometry, "compute_normalizer_sha256", lambda *a: pytest.fail("rehash normalizer"))
+        prebuilt = data_pack.MimicGenStage1Dataset(tmp_path, use_csdw_weights=True)
+        np.testing.assert_array_equal(prebuilt.csdw_weights, ds.csdw_weights)
+        assert prebuilt.index_map == ds.index_map and prebuilt.normalizer_sha256 == ds.normalizer_sha256
     with pytest.raises(ValueError, match="SHA"):
         baselines.load_csdw_weights(
             tmp_path / "csdw_weights_gamma0p37.npz", "wrong", len(ds),

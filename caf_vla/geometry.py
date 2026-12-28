@@ -740,9 +740,11 @@ class StateEncoderSpec:
         return self.grip_norm_by_robot[robot_name].normalize(g2)
 
 
-def resolve_stats_bundle(stats: dict, expected_manifest_sha256: Optional[str] = None) -> dict:
+def resolve_stats_bundle(stats: dict, expected_manifest_sha256: Optional[str] = None, *, prebuilt=False) -> dict:
     sv = int(stats.get("schema_version", 1))
-    computed_norm_sha = compute_normalizer_sha256(stats)
+    computed_norm_sha = stats.get("normalizer_sha256") if prebuilt and sv >= 61 else None
+    if not computed_norm_sha:
+        computed_norm_sha = compute_normalizer_sha256(stats)
     if sv >= 61:
         declared_norm_sha = str(stats.get("normalizer_sha256", ""))
         if declared_norm_sha != computed_norm_sha:

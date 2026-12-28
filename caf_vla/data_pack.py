@@ -278,9 +278,14 @@ def open_wrist_cache(path):
     return _WristMemmap(path) if Path(path).suffix == ".npy" else h5py.File(path, "r")
 
 
+def _prebuilt_training_inputs():
+    return (os.environ.get("CAF_LOCAL_FAST_TRAIN") == "1"
+            and os.environ.get("CAF_FRESH_INPUTS") == "1")
+
+
 def read_manifest(pack_dir):
     manifest = json.loads((Path(pack_dir) / "manifest.json").read_text(encoding="utf-8"))
-    if (
+    if not _prebuilt_training_inputs() and (
         compute_split_sha256({k: v for k, v in manifest.items() if k != "manifest_sha256"})
         != manifest["manifest_sha256"]
     ):
@@ -333,7 +338,8 @@ class MimicGenStage1Dataset(Dataset):
         self.robot_by_task: Dict[str, str] = resolve_robot_by_task(self.manifest)
         stats_path = resolve_stats_path(self.pack_dir, self.fit_stats_file)
         stats = json.loads(stats_path.read_text(encoding="utf-8"))
-        sb = resolve_stats_bundle(stats, expected_manifest_sha256=self.manifest["manifest_sha256"])
+        sb = resolve_stats_bundle(stats, expected_manifest_sha256=self.manifest["manifest_sha256"],
+                                  prebuilt=_prebuilt_training_inputs())
         self.stats_schema_version: int = int(sb["schema_version"])
         if int(self.manifest.get("action_dim", 7)) == 12:
             b1_diag = stats.get("b1_diagnostics") or {}
@@ -400,7 +406,8 @@ class MimicGenStage1Dataset(Dataset):
             path = csdw_weights_path or self.pack_dir / "csdw_weights_gamma0p37.npz"
             self.csdw_weights = load_csdw_weights(
                 path, self.manifest["manifest_sha256"], g_idx,
-                trajectory_sha256=verified_trajectory_sha256(self.pack_dir, self.manifest),
+                trajectory_sha256=(self.manifest["trajectory_sha256"] if _prebuilt_training_inputs()
+                                   else verified_trajectory_sha256(self.pack_dir, self.manifest)),
             )
 
     def __getstate__(self) -> dict:
@@ -594,7 +601,8 @@ class Stage2CachedFastDataset(Dataset):
         stats_path = resolve_stats_path(self.pack_dir, self.fit_stats_file)
         stats = json.loads(stats_path.read_text(encoding="utf-8"))
         self.manifest = read_manifest(self.pack_dir)
-        sb = resolve_stats_bundle(stats, expected_manifest_sha256=self.manifest["manifest_sha256"])
+        sb = resolve_stats_bundle(stats, expected_manifest_sha256=self.manifest["manifest_sha256"],
+                                  prebuilt=_prebuilt_training_inputs())
         self.stats_schema_version: int = int(sb["schema_version"])
         if int(self.manifest.get("action_dim", 7)) == 12:
             b1_diag = stats.get("b1_diagnostics") or {}

@@ -128,9 +128,24 @@ def test_fresh_validates_metadata_without_copy_or_large_body_hash(tmp_path, monk
         pipeline._merge_and_check_provenance(actual, dict(checked, resnet_sha256="wrong"))
     model = actual["models"]["Qwen/" + assets.QWEN]
     assert model["file_sizes"][shard.name] == shard.stat().st_size
-    assert model["small_file_sha256"] == {"config.json": receipt_data["files"]["config.json"]}
+    assert model["small_file_sha256"] == {}
     assert "files_sha256" not in model
-    assert small_files == ["config.json"]
+    assert small_files == []
+    stats_path = tmp_path / "fit_stats_singletask.json"
+    stats_path.write_text(json.dumps(dict(manifest_sha256="m" * 64, normalizer_sha256="n" * 64)))
+    recipes = {"rc24": SimpleNamespace(pack=tmp_path)}
+    actual["pack_ids"] = pipeline._prebuilt_pack_ids(recipes)
+    checked = assets.verified_training_assets(data, prepare_links=False, stop=queue.stop)
+    checked["pack_ids"] = pipeline._prebuilt_pack_ids(recipes)
+    with pytest.raises(ValueError, match="split or normalization"):
+        pipeline._merge_and_check_provenance(actual, dict(checked, pack_ids={"rc24": ["wrong", "stats"]}))
+    checked["packs_manifest_sha256"] = {"rc24": {"manifest": "a" * 64, "fit_stats": "b" * 64}}
+    merged = pipeline._merge_and_check_provenance(actual, checked)
+    assert merged["models"]["Qwen/" + assets.QWEN]["small_file_sha256"] == {"config.json": receipt_data["files"]["config.json"]}
+    assert pipeline._contract_provenance_sha(merged) == pipeline._contract_provenance_sha(actual)
+    assert pipeline._merge_and_check_provenance(merged, checked) == merged
+    with pytest.raises(ValueError, match="provenance"):
+        pipeline._merge_and_check_provenance(merged, dict(checked, packs_manifest_sha256={}))
     assets.check_training_asset_snapshot(snapshot, stop=queue.stop)
     large.write_bytes(b"changed")
     with pytest.raises(ValueError, match="asset changed"):

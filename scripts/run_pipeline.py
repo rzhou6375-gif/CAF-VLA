@@ -1157,6 +1157,14 @@ def cleanup_features(recipe, kind, seed):
             path.unlink(missing_ok=True)
 
 
+def _prebuilt_pack_ids(recipes):
+    result = {}
+    for task, recipe in recipes.items():
+        stats = read_json(recipe.pack / "fit_stats_singletask.json")
+        result[task] = [stats["manifest_sha256"], stats["normalizer_sha256"]]
+    return result
+
+
 def _contract_provenance_sha(prov):
     core = {
         "vlact_sha256": prov.get("vlact_sha256", ""),
@@ -1166,7 +1174,11 @@ def _contract_provenance_sha(prov):
     if "verification" in prov:
         core["verification"] = prov["verification"]
         core["weight_file_sizes"] = prov["weight_file_sizes"]
-    if "packs_manifest_sha256" in prov:
+    if prov.get("prebuilt_inputs"):
+        core["prebuilt_inputs"] = True
+        core["pack_ids"] = prov.get("pack_ids", {})
+        core["models"] = {k: {**v, "small_file_sha256": {}} for k, v in core["models"].items()}
+    elif "packs_manifest_sha256" in prov:
         core["packs_manifest_sha256"] = prov["packs_manifest_sha256"]
     else:
         core["raw_manifest_sha256"] = prov.get("raw_manifest_sha256", "")
@@ -1182,6 +1194,18 @@ def _merge_and_check_provenance(old_prov, new_prov):
     if "resnet_expected_sha256" in old_prov and "resnet_sha256" in new_prov:
         new_prov = dict(new_prov)
         new_prov["resnet_expected_sha256"] = new_prov.pop("resnet_sha256")
+    if old_prov.get("prebuilt_inputs"):
+        if old_prov.get("pack_ids") != new_prov.get("pack_ids"):
+            raise ValueError("Pack split or normalization differs from training")
+        new_prov = dict(new_prov, prebuilt_inputs=True)
+        models = dict(old_prov["models"])
+        for repo, model in models.items():
+            if not model.get("small_file_sha256"):
+                small = new_prov["models"].get(repo, {}).get("small_file_sha256", {})
+                models[repo] = {**model, "small_file_sha256": small}
+        old_prov = dict(old_prov, models=models)
+    elif new_prov.get("prebuilt_inputs"):
+        raise ValueError("Cannot replace an existing asset record with unverified inputs")
     for key in ("vlact_sha256", "resnet_sha256", "resnet_expected_sha256", "models", "weight_file_sizes"):
         if old_prov.get(key) != new_prov.get(key):
             raise ValueError("Asset provenance differs. Choose a new run tag.")
@@ -4853,7 +4877,7 @@ def _verify_local_training_assets(queue, data, contract_path, *, snapshot=None, 
     result = None
     stop = _AssetStop(queue)
     if fresh and os.environ.get("CAF_FAST_VERIFY", "1").strip() == "1":
-        return verified_training_assets(data, prepare_links=False, stop=stop, snapshot=snapshot, defer_resnet=True)
+        return verified_training_assets(data, prepare_links=False, stop=stop, snapshot=snapshot, prebuilt_inputs=True)
 
     def verify(_run):
         nonlocal result
@@ -5142,7 +5166,7 @@ def main(argv=None):
                     reporter = threading.Thread(target=heartbeat, args=(queue, sync, finished, prune), daemon=True)
                     reporter.start()
                 if offline_packs:
-                    prov = _verify_local_training_assets(queue, data, contract_path, snapshot=asset_snapshot, fresh=fresh)
+                    prov = _verify_local_training_assets(queue, data, contract_path, snapshot=asset_snapshot, fresh=shared_inputs)
                 else:
                     queue.run("assets", {"download": lambda run: run(download)}, refresh=True,
                               outputs=lambda _: [contract_path])
@@ -5199,7 +5223,11 @@ def main(argv=None):
                     return out_pm
 
                 old_prov = _read_control_json(prov_path) if _control_stat(prov_path) is not None else None
-                if packs_prematerialized or (isinstance(old_prov, dict) and "packs_manifest_sha256" in old_prov):
+                if prov.get("prebuilt_inputs") or (isinstance(old_prov, dict) and old_prov.get("prebuilt_inputs")):
+                    prov["pack_ids"] = _prebuilt_pack_ids(recipes)
+                if (not prov.get("prebuilt_inputs") and packs_prematerialized) or (
+                    isinstance(old_prov, dict) and "packs_manifest_sha256" in old_prov
+                ):
                     prov["packs_manifest_sha256"] = _packs_prov_map()
                 if old_prov is not None:
                     prov = _merge_and_check_provenance(old_prov, prov)
@@ -5267,6 +5295,8 @@ def main(argv=None):
                             allow_missing_receipt=allow_missing_rcpt,
                             **verification_options,
                         )
+                    if saved_prov.get("prebuilt_inputs"):
+                        local_prov["pack_ids"] = _prebuilt_pack_ids(recipes)
                     if packs_prematerialized or ("packs_manifest_sha256" in saved_prov):
                         loc_pm = {}
                         for t_pk, r_pk in sorted(recipes.items()):

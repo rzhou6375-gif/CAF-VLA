@@ -52,6 +52,17 @@ def init_payload_metadata(payload, config_sha256, seed):
     return meta
 
 
+def published_init_metadata(payload, action_config, seed):
+    meta = payload["__caf_init_meta__"]
+    if not action_config or meta.get("seed") != seed or meta.get("action_config") != action_config:
+        raise RuntimeError("Action initialization seed/config mismatch")
+    if not isinstance(meta.get("publication_id"), str) or not payload.get("state_dict") or (
+        "state_sha256" in meta or "pt_state_sha256" in meta or "config_sha256" in meta
+    ):
+        raise RuntimeError("Invalid published action initialization")
+    return meta
+
+
 def verify_init_payload(payload, config_sha256, seed):
     meta = init_payload_metadata(payload, config_sha256, seed)
     if _state_dict_sha256(payload["state_dict"]) != meta["pt_state_sha256"]:
@@ -80,10 +91,20 @@ def main() -> None:
     args = parser.parse_args()
     out_p = Path(args.out_pt)
     meta_p = out_p.with_suffix(".meta.json")
-    cfg_sha = _file_sha256(Path(args.config_yaml))
     if out_p.exists() and (not args.overwrite):
         payload = torch.load(stage_ckpt_for_load(out_p), map_location="cpu", weights_only=True)
-        meta = verify_init_payload(payload, cfg_sha, args.seed)
+        if os.environ.get("CAF_LOCAL_FAST_TRAIN") == "1" and "publication_id" in payload.get("__caf_init_meta__", {}):
+            if args.starvla_root not in sys.path:
+                sys.path.insert(0, args.starvla_root)
+            from omegaconf import OmegaConf
+            from starVLA.model.framework.share_tools import apply_config_compat
+
+            cfg = apply_config_compat(OmegaConf.load(args.config_yaml))
+            meta = published_init_metadata(payload, OmegaConf.to_container(cfg.framework.action_model, resolve=True), args.seed)
+            _publish_sidecar(meta_p, meta)
+            print(f"[init_head] Reusing shared initialization: {out_p}", flush=True)
+            return
+        meta = verify_init_payload(payload, _file_sha256(Path(args.config_yaml)), args.seed)
         sd, actual_sha = payload["state_dict"], meta["pt_state_sha256"]
         _publish_sidecar(meta_p, meta)
         print(
@@ -119,7 +140,7 @@ def main() -> None:
         "action_hidden_dim": int(model_cfg.action_hidden_dim),
         "action_dim": int(model_cfg.action_dim),
         "state_dim": int(model_cfg.state_dim),
-        "config_sha256": cfg_sha,
+        "config_sha256": _file_sha256(Path(args.config_yaml)),
         "state_sha256": sha,
         "pt_state_sha256": pt_sha,
     }

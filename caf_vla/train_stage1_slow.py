@@ -32,7 +32,7 @@ except Exception:
     pass
 from caf_vla.ckpt_io import is_nas_path, reject_staged_resume, stage_ckpt_for_load
 from scripts.init_action_head import (
-    _file_sha256, _state_dict_sha256, build_seeded_framework, init_payload_metadata, verify_init_payload,
+    _file_sha256, _state_dict_sha256, build_seeded_framework, init_payload_metadata, published_init_metadata, verify_init_payload,
 )
 from caf_vla.precision import enforce_strict_fp32_no_tf32
 from caf_vla.data_pack import MimicGenStage1Dataset
@@ -1828,14 +1828,17 @@ def _save_with_digest(payload, path):
     return final_hash.hexdigest()
 
 
-def _publish_initial_head(path, model, expected, config_sha, *, local=None):
+def _publish_initial_head(path, model, expected, config_sha, *, local=None, action_config=None):
     import shutil
     from scripts.cluster import current_cancel_file, job_fence, write_json
 
     path.parent.mkdir(parents=True, exist_ok=True)
     state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
-    meta = dict(expected, config_sha256=config_sha, state_sha256=compute_module_state_sha256(model),
-                pt_state_sha256=_state_dict_sha256(state))
+    if action_config is not None:
+        meta = dict(expected, action_config=action_config, publication_id=uuid.uuid4().hex)
+    else:
+        meta = dict(expected, config_sha256=config_sha, state_sha256=compute_module_state_sha256(model),
+                    pt_state_sha256=_state_dict_sha256(state))
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
 
     def publish():
@@ -1884,25 +1887,30 @@ def _backbone_identity(model, audit, qwen_dir, resume_dir, fast):
             raise ValueError("Missing or ambiguous resume backbone identity")
     if not use_source:
         return {"shared_backbone_sha256": compute_module_state_sha256(model)}
+    legacy_config = resume_dir and meta["backbone_source_identity"].get("schema") == 1
+    config = Path(qwen_dir) / "config.json"
     return {"backbone_source_identity": {
-        "schema": 1,
+        "schema": 1 if legacy_config else 2,
         "vlact_expected_sha256": audit["pretrained_checkpoint_expected_sha256"],
         "vlact_bytes": Path(audit["pretrained_checkpoint"]).stat().st_size,
-        "qwen_config_sha256": _file_sha256(Path(qwen_dir) / "config.json"),
+        **({"qwen_config_sha256": _file_sha256(config)} if legacy_config else {"qwen_config_bytes": config.stat().st_size}),
         "loaded_vlm_keys": audit["loaded_vlm_keys"],
         "sliced_vocab_keys": audit["sliced_vocab_keys"],
         "tied_embeddings": audit["tied_embeddings"],
     }}
 
 
-def _load_initial_head(path, model, expected, config_sha, primary, *, local=None, shared_local=False):
+def _load_initial_head(path, model, expected, config_sha, primary, *, local=None, shared_local=False, config_path=None, action_config=None):
     from scripts.cluster import job_fence, write_json
 
     raw = _retry_resume_read(lambda: torch.load(local or stage_ckpt_for_load(path), map_location="cpu", weights_only=True))
     if not isinstance(raw, dict) or "__caf_init_meta__" not in raw:
         raise ValueError("Refusing an unverified action initialization")
-    read_meta = init_payload_metadata if shared_local and local is not None else verify_init_payload
-    meta = read_meta(raw, config_sha, expected["seed"])
+    if action_config is not None and "publication_id" in raw["__caf_init_meta__"]:
+        meta = published_init_metadata(raw, action_config, expected["seed"])
+    else:
+        read_meta = init_payload_metadata if shared_local and local is not None else verify_init_payload
+        meta = read_meta(raw, config_sha or _file_sha256(config_path), expected["seed"])
     for key, value in expected.items():
         if meta.get(key) != value:
             raise ValueError(f"INIT PROVENANCE MISMATCH on '{key}' in {path}")
@@ -1982,6 +1990,7 @@ def main() -> None:
     from starVLA.model.framework.share_tools import apply_config_compat
 
     cfg = apply_config_compat(OmegaConf.load(args.config_yaml))
+    action_config = OmegaConf.to_container(cfg.framework.action_model, resolve=True)
     if os.environ.get("CAF_BASE_VLM"):
         cfg.framework.qwenvl.base_vlm = os.environ["CAF_BASE_VLM"]
     cfg.framework.qwenvl.base_vlm = str(stage_ckpt_for_load(cfg.framework.qwenvl.base_vlm))
@@ -2255,12 +2264,12 @@ def main() -> None:
         "action_dim": int(action_dim),
         "state_dim": int(state_dim),
     }
-    fresh_local_head = bool(inline_init and local_root and not args.resume_from_state_dir)
+    local_fast = os.environ.get("CAF_LOCAL_FAST_TRAIN") == "1"
     if args.init_action_head_ckpt:
-        config_sha = _file_sha256(Path(args.config_yaml))
+        config_path = Path(args.config_yaml)
+        config_sha = None if inline_init else _file_sha256(config_path)
         init_head_p = Path(args.init_action_head_ckpt)
         local_init = Path(local_root) / "init" / init_head_p.name if local_root else None
-        copied_from_peer = False
         init_error = None
         if accelerator.is_main_process:
             try:
@@ -2269,20 +2278,22 @@ def main() -> None:
                         raise FileNotFoundError(f"Missing shared initialization for resume: {init_head_p}")
                     _publish_initial_head(
                         init_head_p, qwen_groot.action_model, expected_init_meta, config_sha, local=local_init,
+                        action_config=action_config if inline_init else None,
                     )
                 if local_init is not None and not local_init.is_file():
                     from threading import Event
                     from caf_vla.ckpt_io import copy_model_input
 
                     copy_model_input(init_head_p, local_init, Event())
-                    copied_from_peer = True
             except Exception as exc:
                 init_error = f"Action init publication failed: {type(exc).__name__}: {exc}"
         _sync_rank_error(init_error)
         try:
             got_meta = _load_initial_head(
                 init_head_p, qwen_groot.action_model, expected_init_meta, config_sha, accelerator.is_main_process,
-                local=local_init, shared_local=fresh_local_head and not copied_from_peer,
+                local=local_init, config_path=config_path,
+                shared_local=bool(inline_init and not args.resume_from_state_dir and not accelerator.is_main_process),
+                action_config=action_config if local_fast or args.resume_from_state_dir else None,
             )
         except Exception as exc:
             init_error = f"Action init load failed: {type(exc).__name__}: {exc}"
@@ -2294,22 +2305,28 @@ def main() -> None:
         try:
             module_hashes[0] = _backbone_identity(
                 qwen_groot.qwen_vl_interface, vlact_audit, cfg.framework.qwenvl.base_vlm,
-                args.resume_from_state_dir, fast=(os.environ.get("CAF_LOCAL_FAST_TRAIN") == "1"
-                                                 and os.environ.get("CAF_FRESH_INPUTS") == "1"),
+                args.resume_from_state_dir, fast=local_fast,
             )
-            module_hashes[1] = (got_meta["state_sha256"] if fresh_local_head
-                                else compute_module_state_sha256(qwen_groot.action_model))
+            if args.init_action_head_ckpt and "publication_id" in got_meta:
+                module_hashes[1] = {"action_head_init_id": got_meta["publication_id"]}
+            elif inline_init and not args.resume_from_state_dir:
+                module_hashes[1] = {"action_head_init_sha256": got_meta["state_sha256"]}
+            else:
+                module_hashes[1] = {"action_head_init_sha256": compute_module_state_sha256(qwen_groot.action_model)}
         except Exception as exc:
             module_hashes[2] = f"Model digest failed: {type(exc).__name__}: {exc}"
     if dist.is_initialized():
         dist.broadcast_object_list(module_hashes, src=0)
-    backbone_identity, action_head_init_sha, digest_error = module_hashes
+    backbone_identity, head_identity, digest_error = module_hashes
     if digest_error:
         raise RuntimeError(digest_error)
     if vlact_audit is not None:
-        vlact_audit.update(**backbone_identity, action_head_init_sha256=action_head_init_sha)
-    if args.init_action_head_ckpt and got_meta["state_sha256"] != action_head_init_sha:
-        raise RuntimeError("Action initialization module SHA mismatch")
+        vlact_audit.update(**backbone_identity, **head_identity)
+    if args.init_action_head_ckpt:
+        observed = ({"action_head_init_id": got_meta["publication_id"]} if "publication_id" in got_meta
+                    else {"action_head_init_sha256": got_meta["state_sha256"]})
+        if observed != head_identity:
+            raise RuntimeError("Action initialization identity mismatch")
     if accelerator.is_main_process:
         print(f"[PERF] phase=identity_ready elapsed_s={time.perf_counter() - launch_start:.2f}", flush=True)
     set_seed(args.seed + 1009 * rank)
@@ -2462,7 +2479,7 @@ def main() -> None:
         "allow_tf32": False,
         "manifest_sha256": dataset.manifest["manifest_sha256"],
         "normalizer_sha256": dataset.normalizer_sha256,
-        "action_head_init_sha256": action_head_init_sha,
+        **head_identity,
         **backbone_identity,
         "per_device_batch_size": per_dev_bs,
         "gradient_accumulation_steps": grad_accum,
@@ -2640,7 +2657,7 @@ def main() -> None:
             "resume_save_every_steps": int(args.resume_save_every_steps),
             "loss_reduction": "per_rank_valid_mean_ddp_avg",
             **backbone_identity,
-            "action_head_init_sha256": action_head_init_sha,
+            **head_identity,
             "normalizer_sha256": dataset.normalizer_sha256,
             "fit_stats_file": fit_stats_file,
             "sampling_alpha": sampling_alpha,
@@ -2863,8 +2880,9 @@ def main() -> None:
                     full_sd = accelerator.get_state_dict(model)
                     if accelerator.is_main_process:
                         clean_sd = extract_clean_base_state_dict(full_sd)
-                        unwrapped_save = accelerator.unwrap_model(model)
-                        trained_vis_prefix_sha = unwrapped_save.deepstack.compute_prefix_weights_sha256()
+                        trained_vis_prefix_sha = None
+                        if not local_fast:
+                            trained_vis_prefix_sha = accelerator.unwrap_model(model).deepstack.compute_prefix_weights_sha256()
                         base_meta = {
                             **training_identity,
                             "step": successful_steps,
@@ -2880,8 +2898,8 @@ def main() -> None:
                             "fit_stats_file": fit_stats_file,
                             "sampling_alpha": sampling_alpha,
                             **backbone_identity,
-                            "action_head_init_sha256": action_head_init_sha,
-                            "trained_visual_prefix_sha256": trained_vis_prefix_sha,
+                            **head_identity,
+                            **({"trained_visual_prefix_sha256": trained_vis_prefix_sha} if trained_vis_prefix_sha else {}),
                             "vlact_pretrained_sha256": (
                                 vlact_audit["pretrained_checkpoint_sha256"] if vlact_audit else None
                             ),

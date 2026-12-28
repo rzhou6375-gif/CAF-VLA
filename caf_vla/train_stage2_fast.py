@@ -122,7 +122,8 @@ def _load_reference_fast_scale(ref_path: str, lock_free_bound: bool = True):
     p = stage_ckpt_for_load(ref_path)
     raw_bytes = p.read_bytes()
     ref_sha = hashlib.sha256(raw_bytes).hexdigest()
-    ref = torch.load(p, map_location="cpu", weights_only=False)
+    import io
+    ref = torch.load(io.BytesIO(raw_bytes), map_location="cpu", weights_only=False)
     scale = residual_scale_from_dict(ref["residual_scale"])
     raw_b = None
     if lock_free_bound and ref.get("free_bound_raw_cmd") is not None:

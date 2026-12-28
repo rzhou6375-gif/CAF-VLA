@@ -353,3 +353,42 @@ def test_local_init_publication_only_keeps_the_shared_winner(tmp_path, monkeypat
     save(winner, local[0])
     with pytest.raises(RuntimeError, match="state_dict SHA mismatch"):
         train._load_initial_head(shared, model, expected, "cfg", True, local=local[0])
+
+
+def test_fresh_shared_head_uses_published_identity_no_tensor_digest(tmp_path, monkeypatch):
+    import threading
+    from caf_vla import train_stage1_slow as train
+    from caf_vla.ckpt_io import copy_model_input
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unexpected initialization hash")
+
+    monkeypatch.setattr(train, "compute_module_state_sha256", forbidden)
+    monkeypatch.setattr(train, "_state_dict_sha256", forbidden)
+    monkeypatch.setattr(train, "_file_sha256", forbidden)
+    monkeypatch.setattr(init_action_head, "_state_dict_sha256", forbidden)
+    monkeypatch.setenv("CAF_CANCEL_FILE", str(tmp_path / "cancel.json"))
+    source = tmp_path / "nas" / "head.pt"
+    mine, peer = (tmp_path / node / source.name for node in ("first", "second"))
+    model = torch.nn.Linear(11, 12)
+    expected = dict(seed=42, action_dim=12)
+    cfg = dict(hidden_size=42, diffusion_model_cfg=dict(dropout=0.0))
+    train._publish_initial_head(source, model, expected, None, local=mine, action_config=cfg)
+    train._publish_initial_head(source, torch.nn.Linear(11, 12), expected, None, local=peer, action_config=cfg)
+    assert mine.exists() and not peer.exists()
+    copy_model_input(source, peer, threading.Event())
+    ids = set()
+    for path in (mine, peer):
+        for rank in range(8):
+            restored = torch.nn.Linear(11, 12)
+            meta = train._load_initial_head(source, restored, expected, None, rank == 0,
+                                            local=path, action_config=cfg)
+            assert not ({"state_sha256", "pt_state_sha256", "config_sha256"} & set(meta))
+            ids.add(meta["publication_id"])
+            for key, tensor in model.state_dict().items():
+                assert torch.equal(tensor, restored.state_dict()[key])
+    assert len(ids) == 1
+    with pytest.raises(RuntimeError, match="seed/config"):
+        train._load_initial_head(source, model, expected, None, False, local=mine, action_config=dict(cfg, hidden_size=41))
+    with pytest.raises(RuntimeError, match="seed/config"):
+        train._load_initial_head(source, model, expected, "strict", False, local=mine)
