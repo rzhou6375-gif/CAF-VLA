@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from contextvars import copy_context
 from pathlib import Path
 from threading import Barrier, Event
 from types import SimpleNamespace
@@ -92,6 +93,59 @@ def test_combined_quota_rejects_only_the_later_writer(cache, tmp_path, monkeypat
     assert list((cache / "entries").iterdir()) == [staged.parent]
     assert not list((cache / "meta").glob("*.reserved*"))
     assert _stage(one) == staged
+
+
+@pytest.mark.parametrize("state", ["copying", "pinned"])
+def test_dynamic_cap_includes_already_landed_cache_bytes(cache, monkeypatch, state):
+    key = "a" * 20
+    old = cache / "entries" / f"model_{key}"
+    old.mkdir(parents=True)
+    meta = cache / "meta"
+    meta.mkdir()
+    monkeypatch.delenv("CAF_LOCAL_CKPT_MAX_GB")
+    monkeypatch.setattr(ckpt_io.shutil, "disk_usage", lambda _: SimpleNamespace(free=14 * GiB))
+    monkeypatch.setattr(ckpt_io, "_dir_size_bytes", lambda path, **_: 16 * GiB if path == old else 0)
+
+    if state == "pinned":
+        ckpt_io._pin_entry_for_pid(meta, key)
+        ckpt_io._evict_lru_if_needed(cache, 2 * GiB, "new")
+    else:
+        ckpt_io._write_reservation(meta / f"{key}.reserved", 16 * GiB)
+        with ckpt_io._key_lock(cache / ".locks" / f"{key}.lock"):
+            ckpt_io._evict_lru_if_needed(cache, 2 * GiB, "new")
+    assert old.is_dir()
+
+
+def test_shared_launch_scope_removes_its_pin_and_keeps_ordinary_pin(cache, monkeypatch):
+    key = "a" * 20
+    meta = cache / "meta"
+    entered = Barrier(2, timeout=5)
+    guard = ckpt_io._launch_guard
+
+    class SynchronizedGuard:
+        def __enter__(self):
+            if ckpt_io._launch_pins.get() is not None:
+                entered.wait()
+            guard.acquire()
+
+        def __exit__(self, *args):
+            guard.release()
+
+    ckpt_io._pin_entry_for_pid(meta, key)
+    ordinary_pin = next(meta.glob(f"{key}.pid.*"))
+    monkeypatch.setattr(ckpt_io, "_launch_guard", SynchronizedGuard())
+    monkeypatch.setattr(ckpt_io, "_launch_users", {})
+    with ckpt_io.launch_checkpoint_pin():
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [
+                pool.submit(copy_context().run, ckpt_io._pin_entry_for_pid, meta, key)
+                for _ in range(2)
+            ]
+            for future in futures:
+                future.result(timeout=10)
+        assert len(list(meta.glob(f"{key}.pid.launch.*"))) == 1
+
+    assert list(meta.glob(f"{key}.pid.*")) == [ordinary_pin]
 
 
 def test_physical_reservation_ignores_temporary_data_that_may_be_retried(cache, tmp_path, monkeypatch):

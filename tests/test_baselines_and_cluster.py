@@ -123,6 +123,7 @@ def test_rua_numeric_service_devices_and_outer_cleanup(tmp_path, monkeypatch, co
     monkeypatch.setattr(rua, "server_python", lambda: sys.executable)
     monkeypatch.setattr(rua, "stage_ckpt_for_load", lambda path: path)
     monkeypatch.setattr(cluster, "find_free_port_block", lambda **kwargs: 20000)
+    monkeypatch.setattr(cluster, "_nvidia_egl_runtime_usable", lambda vendor, env: True)
     calls = []
 
     def run(cmd, env, check, **kwargs):
@@ -518,15 +519,15 @@ def test_stage_nas_link_and_single_copy(tmp_path, monkeypatch):
     monkeypatch.setattr(ckpt_io, "resolve_nastk_bin", lambda: "nastk")
     copies = []
 
-    def cp(args, **kwargs):
+    def cp(args, timeout_s, stop):
         assert args[:2] == ["nastk", "cp"]
         assert Path(args[2]) == payload.resolve() and Path(args[3]).is_absolute()
         copies.append(args)
         assert Path(args[3]).is_dir()
         shutil.copy(*args[2:])
-        return subprocess.CompletedProcess(args, 0)
+        return 0
 
-    monkeypatch.setattr(ckpt_io.subprocess, "run", cp)
+    monkeypatch.setattr(ckpt_io, "_run_nastk_copy", cp)
     assert ckpt_io.is_nas_path(src / "linked")
     assert not ckpt_io.is_nas_path(tmp_path / "nas2")
     with ThreadPoolExecutor(3) as pool:
@@ -558,7 +559,7 @@ def test_checkpoint_transport_failure_is_distinct(tmp_path, monkeypatch):
         ckpt_io.stage_ckpt_for_load(source)
     monkeypatch.setattr(ckpt_io, "resolve_nastk_bin", lambda: "nastk")
     monkeypatch.setattr(ckpt_io.time, "sleep", lambda seconds: None)
-    monkeypatch.setattr(ckpt_io.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=1))
+    monkeypatch.setattr(ckpt_io, "_run_nastk_copy", lambda *a, **kw: 1)
     with pytest.raises(ckpt_io.CkptStageError, match="3 attempts"):
         ckpt_io.stage_ckpt_for_load(source)
     assert not list(tmp_path.rglob("*.ready.json"))
@@ -4283,6 +4284,12 @@ def test_r15_delivery_retry_offline_delta_binding_and_model_receipt_hardening(tm
 def test_egl_mesa_fallback_and_nvidia_priority(tmp_path, monkeypatch):
     import os
 
+    original_library = cluster._egl_library_is_usable
+    monkeypatch.setattr(
+        cluster, "_egl_library_is_usable",
+        lambda lib, dirs: lib in {"libEGL_mesa.so.0", "libEGL_nvidia.so.0"} or original_library(lib, dirs),
+    )
+    monkeypatch.setattr(cluster, "_nvidia_egl_runtime_usable", lambda vendor, env: True)
     mesa_json = tmp_path / "50_mesa.json"
     mesa_json.write_text('{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_mesa.so.0"}}\n', encoding="utf-8")
     nv_json = tmp_path / "10_nvidia.json"
@@ -4712,8 +4719,11 @@ def test_tier_a_train_only_delivery_receipt_launch_mode_and_shared_guards(tmp_pa
 
     target = tmp_path / "control" / "stage" / "job.done"
     with cluster._lease_guard(target):
-        guards = list((target.parent / ".lease_guards").glob("*.guard"))
+        import os
+        guards = list((target.parent / ".lease_guards").glob("*.guard" if os.name == "nt" else "*.guard.held"))
         assert len(guards) == 1
+        if os.name != "nt":
+            assert len(list(guards[0].glob("lease-*"))) == 1
 
     r = pipeline.Recipe(tmp_path / "cc", tmp_path / "raw", "Stack_D1", 6000, "7d", 2, "Panda")
     ck = r.ckpt("motion", 42)

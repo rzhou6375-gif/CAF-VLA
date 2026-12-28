@@ -2854,10 +2854,38 @@ class Queue:
             raise InterruptedError("run_mixed")
 
 
+_SWANLAB_INIT_LOCK = threading.Lock()
+_SWANLAB_RETRY_DELAYS = (1.0, 3.0)
+
+
+def _transient_tracking_error(exc):
+    for error in (exc, exc.__cause__, exc.__context__):
+        if error is None:
+            continue
+        response = getattr(error, "response", None)
+        status = getattr(response, "status_code", None)
+        if isinstance(status, int):
+            return status in (408, 429) or 500 <= status <= 599
+        if isinstance(error, (TimeoutError, ConnectionError, socket.gaierror)) or type(error).__name__ in (
+            "ConnectTimeout", "ReadTimeout", "ConnectionError", "ProxyError",
+        ):
+            return True
+        if type(error) is RuntimeError:
+            message = str(error)
+            status_match = re.search(r"\b(?:http|status|status_code|status code)\s*[:=]?\s*([1-5][0-9]{2})\b", message, re.I)
+            if status_match is not None:
+                status = int(status_match.group(1))
+                return status in (408, 429) or 500 <= status <= 599
+            if re.search(r"\b(?:522|timeout|timed out)\b", message, re.I):
+                return True
+    return False
+
+
 class _DirectTracker:
-    def __init__(self, *, project, name, log_dir, config=None, enabled=True):
+    def __init__(self, *, project, name, log_dir, config=None, enabled=True, retry_online=False):
         self._run = None
         self._backend = None
+        self._send_failed = False
         if not enabled:
             return
         if (
@@ -2878,6 +2906,7 @@ class _DirectTracker:
         try:
             import swanlab
         except Exception:
+            print("[SWANLAB] state=unavailable reason=sdk_import", flush=True)
             return
         base_sdir = Path(os.environ.get("SWANLAB_LOG_DIR", "").strip() or (Path(log_dir) / "swanlog"))
         safe_nm = re.sub(r"[^A-Za-z0-9._-]+", "_", str(name)).strip("._")[:64] or "run"
@@ -2885,55 +2914,38 @@ class _DirectTracker:
         try:
             sdir.mkdir(parents=True, exist_ok=True)
         except OSError:
+            print("[SWANLAB] state=unavailable reason=log_dir", flush=True)
             return
         os.environ.setdefault("SWANLAB_ON_ONLINE_ERROR", "offline")
         if (
             mode == "online"
             and os.environ.get("SWANLAB_SKIP_NET_PROBE", "0").strip() != "1"
             and getattr(swanlab, "__file__", None)
+            and not api_key
+            and not (Path.home() / ".swanlab").exists()
         ):
-            if not api_key and not (Path.home() / ".swanlab").exists():
-                mode = "offline"
-            else:
-                from urllib.parse import urlparse
+            print("[SWANLAB] state=fallback reason=no_credentials", flush=True)
+            mode = "offline"
 
-                probe_ok = [False]
+        tracking_id = uuid.uuid4().hex[:16] if retry_online and mode == "online" else None
 
-                def _probe_conn():
-                    try:
-                        proxy_u = (
-                            os.environ.get("HTTPS_PROXY")
-                            or os.environ.get("https_proxy")
-                            or os.environ.get("HTTP_PROXY")
-                            or os.environ.get("http_proxy")
-                            or ""
-                        ).strip()
-                        target_u = proxy_u if proxy_u else (os.environ.get("SWANLAB_API_HOST", "").strip() or "https://api.swanlab.cn")
-                        parsed = urlparse(target_u if "://" in target_u else f"https://{target_u}")
-                        host = parsed.hostname or "api.swanlab.cn"
-                        port = parsed.port or (443 if parsed.scheme != "http" else 80)
-                        with socket.create_connection((host, int(port)), timeout=2.5):
-                            probe_ok[0] = True
-                    except (OSError, ValueError):
-                        probe_ok[0] = False
+        def _active_run():
+            try:
+                has_run = getattr(swanlab, "has_run", None)
+                if callable(has_run):
+                    return bool(has_run())
+                return swanlab.get_run() is not None
+            except RuntimeError as exc:
+                if str(exc).lower().startswith("no active run"):
+                    return False
+                return None
+            except Exception:
+                return None
 
-                t_probe = threading.Thread(target=_probe_conn, daemon=True)
-                t_probe.start()
-                t_probe.join(3.0)
-                if not probe_ok[0]:
-                    mode = "offline"
+        legacy = False
 
         def _try_init(m):
-            get_run = getattr(swanlab, "get_run", None)
-            if callable(get_run):
-                try:
-                    prev = get_run()
-                    if prev is not None:
-                        fin_prev = getattr(prev, "finish", None) or getattr(swanlab, "finish", None)
-                        if callable(fin_prev):
-                            fin_prev()
-                except Exception:
-                    pass
+            nonlocal legacy
             if m == "online" and api_key and hasattr(swanlab, "login"):
                 try:
                     swanlab.login(api_key=api_key, save=False)
@@ -2946,11 +2958,16 @@ class _DirectTracker:
                 config=dict(config) if isinstance(config, dict) else {},
                 mode=m,
                 reinit=True,
-                on_online_error="offline",
+                on_online_error="raise" if m == "online" and retry_online else "offline",
             )
+            if m == "online" and tracking_id:
+                kw.update(id=tracking_id, resume="allow")
             try:
                 return swanlab.init(**kw)
-            except TypeError:
+            except TypeError as exc:
+                if "unexpected keyword argument" not in str(exc) or _active_run():
+                    raise
+                legacy = True
                 kw_leg = dict(
                     project=kw["project"],
                     experiment_name=kw["name"],
@@ -2960,24 +2977,61 @@ class _DirectTracker:
                 )
                 try:
                     return swanlab.init(**kw_leg)
-                except TypeError:
+                except TypeError as exc:
+                    if "unexpected keyword argument 'logdir'" not in str(exc) or _active_run():
+                        raise
                     kw_leg.pop("logdir", None)
                     return swanlab.init(**kw_leg)
 
+        if not _SWANLAB_INIT_LOCK.acquire(blocking=False):
+            print("[SWANLAB] state=unavailable reason=sdk_initializing", flush=True)
+            return
         try:
-            self._run = _try_init(mode)
-            self._backend = swanlab
-        except Exception:
-            if mode == "online":
-                try:
-                    self._run = _try_init("offline")
+            if _active_run():
+                print("[SWANLAB] state=unavailable reason=sdk_run_active", flush=True)
+                return
+            modes = (mode, "offline") if mode == "online" else (mode,)
+            for attempt_mode in modes:
+                delays = _SWANLAB_RETRY_DELAYS if attempt_mode == "online" and retry_online else ()
+                for attempt in range(len(delays) + 1):
+                    try:
+                        self._run = _try_init(attempt_mode)
+                        if self._run is None:
+                            raise RuntimeError("SDK init returned no run")
+                    except Exception as exc:
+                        active = _active_run()
+                        if active or (retry_online and attempt_mode == "online" and active is None):
+                            print("[SWANLAB] state=unavailable reason=sdk_run_state", flush=True)
+                            return
+                        if not legacy and attempt < len(delays) and _transient_tracking_error(exc):
+                            print(f"[SWANLAB] state=retrying phase=init attempt={attempt + 1}", flush=True)
+                            time.sleep(delays[attempt])
+                            continue
+                        print(f"[SWANLAB] state=init_failed mode={attempt_mode}", flush=True)
+                        break
                     self._backend = swanlab
-                except Exception:
-                    self._run = None
-                    self._backend = None
+                    print(f"[SWANLAB] state=initialized requested_mode={attempt_mode}", flush=True)
+                    return
+        finally:
+            _SWANLAB_INIT_LOCK.release()
+
+    def _send(self, payload, step=None):
+        try:
+            log_fn = getattr(self._run, "log", None) or getattr(self._backend, "log", None)
+            if not callable(log_fn):
+                raise RuntimeError("SDK log unavailable")
+            if step is None:
+                log_fn(payload)
             else:
-                self._run = None
-                self._backend = None
+                log_fn(payload, step=int(step))
+        except Exception:
+            if not self._send_failed:
+                print("[SWANLAB] state=send_failed", flush=True)
+            self._send_failed = True
+        else:
+            if self._send_failed:
+                print("[SWANLAB] state=send_recovered", flush=True)
+            self._send_failed = False
 
     def log(self, metrics, step=None):
         if self._run is None or not isinstance(metrics, dict):
@@ -2990,17 +3044,8 @@ class _DirectTracker:
                 fv = float(value)
                 if math.isfinite(fv):
                     payload[str(key)] = fv
-        if not payload:
-            return
-        try:
-            log_fn = getattr(self._run, "log", None) or getattr(self._backend, "log", None)
-            if callable(log_fn):
-                if step is None:
-                    log_fn(payload)
-                else:
-                    log_fn(payload, step=int(step))
-        except Exception:
-            pass
+        if payload:
+            self._send(payload, step)
 
     def log_summary(self, data):
         if self._run is None or not isinstance(data, dict):
@@ -3033,12 +3078,7 @@ class _DirectTracker:
                     except Exception:
                         pass
         if payload:
-            try:
-                log_fn = getattr(self._run, "log", None) or getattr(self._backend, "log", None)
-                if callable(log_fn):
-                    log_fn(payload)
-            except Exception:
-                pass
+            self._send(payload)
 
     def log_table(self, key, columns, rows):
         if self._run is None or not rows:
@@ -3051,9 +3091,7 @@ class _DirectTracker:
             md = "\n".join([header, sep, *body])
             text_cls = getattr(self._backend, "Text", None) if self._backend is not None else None
             val = text_cls(md, caption=str(key)) if callable(text_cls) else md
-            log_fn = getattr(self._run, "log", None) or getattr(self._backend, "log", None)
-            if callable(log_fn):
-                log_fn({str(key): val})
+            self._send({str(key): val})
         except Exception:
             pass
 
@@ -3077,7 +3115,7 @@ def OptionalWandbRun(**options):
             and os.environ.get("SWANLAB_MODE", "").strip().lower() in ("online", "cloud")):
         from scripts.async_tracking import AsyncTracker
 
-        return AsyncTracker(_DirectTracker, options)
+        return AsyncTracker(_DirectTracker, dict(options, retry_online=True))
     return _DirectTracker(**options)
 
 

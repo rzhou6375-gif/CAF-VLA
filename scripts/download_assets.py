@@ -872,6 +872,8 @@ def _prepare_data_links(data_dir):
         src_shared = next((r_dir / shared_name for r_dir in shared_roots if (r_dir / shared_name).exists()), None)
         if dst_link.is_symlink():
             if not dst_link.exists():
+                if shared_name == "CAF-VLA" and src_shared is None:
+                    continue
                 dst_link.unlink(missing_ok=True)
             elif src_shared is not None:
                 try:

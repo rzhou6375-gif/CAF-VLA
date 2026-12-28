@@ -5,6 +5,7 @@ import pickle
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 import argparse
 import errno
+from contextlib import contextmanager
 from datetime import timedelta
 import hashlib
 import io
@@ -1160,12 +1161,15 @@ def discover_resume_state(
             )
         return current
     try:
-        siblings = _retry_resume_read(lambda: sorted(out_dir.glob(".resume-*"), key=lambda p: p.name))
+        siblings = _retry_resume_read(lambda: sorted(
+            (p for p in out_dir.glob(".*") if p.name.startswith((".resume-", ".unpublished-"))),
+            key=lambda p: p.name,
+        ))
     except OSError as exc:
         raise RuntimeError(f"Cannot enumerate resume slots under {out_dir}: {exc}") from exc
     protected = []
     for slot in siblings:
-        if not _slot_is_provably_staging_only(slot):
+        if slot.name.startswith(".unpublished-") or not _slot_is_provably_staging_only(slot):
             protected.append(slot.name)
     if protected:
         raise RuntimeError(
@@ -1705,8 +1709,12 @@ def save_resume(accelerator, out_dir, meta, *, no_deepspeed: bool = False, verif
     if not held_lease:
         return held_lease
     accelerator.wait_for_everyone()
-    accelerator.save_state(str(staging))
-    accelerator.wait_for_everyone()
+    write_error = None
+    try:
+        accelerator.save_state(str(staging))
+    except Exception as exc:
+        write_error = f"save_state failed in {staging}: {type(exc).__name__}: {exc}"
+    _sync_rank_error(write_error)
     exp_ws = int(meta["world_size"]) if (type(meta.get("world_size")) is int and meta["world_size"] > 0) else None
     eff_no_ds = bool(no_deepspeed or meta.get("no_deepspeed", False) or meta.get("smoke_run", False))
     post_save_err = None
@@ -1875,17 +1883,26 @@ def save_resume(accelerator, out_dir, meta, *, no_deepspeed: bool = False, verif
 
 def _save_with_digest(payload, path):
     final_hash = hashlib.sha256()
-    with path.open("wb") as output:
-        class DigestWriter:
-            def write(self, buf):
-                count = output.write(buf)
-                final_hash.update(buf)
-                return count
+    stream = path.open("xb")
+    try:
+        with stream as output:
+            class DigestWriter:
+                def write(self, buf):
+                    count = output.write(buf)
+                    final_hash.update(buf)
+                    return count
 
-            def flush(self):
-                output.flush()
+                def flush(self):
+                    output.flush()
 
-        torch.save(payload, DigestWriter())
+            torch.save(payload, DigestWriter())
+    except BaseException:
+        if path.name.endswith(".tmp"):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
     return final_hash.hexdigest()
 
 
@@ -1959,6 +1976,29 @@ def _backbone_identity(model, audit, qwen_dir, resume_dir, fast):
         "sliced_vocab_keys": audit["sliced_vocab_keys"],
         "tied_embeddings": audit["tied_embeddings"],
     }}
+
+
+@contextmanager
+def _shared_initial_head_input(path, primary):
+    from caf_vla.ckpt_io import launch_checkpoint_pin
+
+    with launch_checkpoint_pin():
+        distributed = dist.is_initialized()
+        if distributed and os.environ.get("LOCAL_WORLD_SIZE") != str(dist.get_world_size()):
+            yield None
+            return
+
+        selected = [None, None]
+        if primary:
+            try:
+                selected[0] = str(stage_ckpt_for_load(path))
+            except Exception as exc:
+                selected[1] = f"Action init staging failed: {type(exc).__name__}: {exc}"
+        if distributed:
+            dist.broadcast_object_list(selected, src=0)
+        if selected[1] is not None:
+            raise RuntimeError(selected[1])
+        yield Path(selected[0])
 
 
 def _load_initial_head(path, model, expected, config_sha, primary, *, local=None, shared_local=False, config_path=None, action_config=None):
@@ -2057,8 +2097,8 @@ def main() -> None:
     cfg.framework.qwenvl.base_vlm = str(stage_ckpt_for_load(cfg.framework.qwenvl.base_vlm))
     inline_init = (args.init_action_head_ckpt and os.environ.get("CAF_FRESH_INPUTS") == "1"
                    and os.environ.get("CAF_LOCAL_FAST_TRAIN") == "1")
-    local_root = os.environ.get("CAF_NODE_MODELS")
-    if inline_init or local_root:
+    source_vlm = os.environ.get("CAF_SOURCE_VLM")
+    if inline_init or source_vlm:
         from copy import deepcopy
     if inline_init:
         init_cfg = deepcopy(cfg)
@@ -2303,11 +2343,15 @@ def main() -> None:
     enforce_strict_fp32_no_tf32()
     vlact_audit = None
     if vlact_ckpt:
-        vlact_audit = load_vlact_shared_backbone(
-            qwen_groot=qwen_groot,
-            ckpt_path=str(vlact_ckpt),
-            expected_sha256=str(vlact_sha) if vlact_sha else None,
-        )
+        if os.environ.get("CAF_VERIFIED_BACKBONE"):
+            from scripts.prepare_slow_backbone import prepared_audit
+            vlact_audit = prepared_audit(cfg.framework.qwenvl.base_vlm, vlact_ckpt, vlact_sha, action_dim)
+        else:
+            vlact_audit = load_vlact_shared_backbone(
+                qwen_groot=qwen_groot,
+                ckpt_path=str(vlact_ckpt),
+                expected_sha256=str(vlact_sha) if vlact_sha else None,
+            )
         if accelerator.is_main_process:
             print(f"[PERF] phase=vlact_loaded elapsed_s={time.perf_counter() - launch_start:.2f}", flush=True)
             print(f"[Stage-1 VLAct Transfer] {json.dumps(vlact_audit)}", flush=True)
@@ -2330,7 +2374,6 @@ def main() -> None:
         config_path = Path(args.config_yaml)
         config_sha = None if inline_init else _file_sha256(config_path)
         init_head_p = Path(args.init_action_head_ckpt)
-        local_init = Path(local_root) / "init" / init_head_p.name if local_root else None
         init_error = None
         if accelerator.is_main_process:
             try:
@@ -2338,27 +2381,26 @@ def main() -> None:
                     if args.resume_from_state_dir or (inline_init and not discovery_payload[3]):
                         raise FileNotFoundError(f"Missing shared initialization for resume: {init_head_p}")
                     _publish_initial_head(
-                        init_head_p, qwen_groot.action_model, expected_init_meta, config_sha, local=local_init,
+                        init_head_p, qwen_groot.action_model, expected_init_meta, config_sha,
                         action_config=action_config if inline_init else None,
                     )
-                if local_init is not None and not local_init.is_file():
-                    from threading import Event
-                    from caf_vla.ckpt_io import copy_model_input
-
-                    copy_model_input(init_head_p, local_init, Event())
             except Exception as exc:
                 init_error = f"Action init publication failed: {type(exc).__name__}: {exc}"
         _sync_rank_error(init_error)
-        try:
-            got_meta = _load_initial_head(
-                init_head_p, qwen_groot.action_model, expected_init_meta, config_sha, accelerator.is_main_process,
-                local=local_init, config_path=config_path,
-                shared_local=bool(inline_init and not args.resume_from_state_dir and not accelerator.is_main_process),
-                action_config=action_config if local_fast or args.resume_from_state_dir else None,
-            )
-        except Exception as exc:
-            init_error = f"Action init load failed: {type(exc).__name__}: {exc}"
-        _sync_rank_error(init_error)
+        with _shared_initial_head_input(init_head_p, accelerator.is_main_process) as local_init:
+            try:
+                got_meta = _load_initial_head(
+                    init_head_p, qwen_groot.action_model, expected_init_meta, config_sha, accelerator.is_main_process,
+                    local=local_init, config_path=config_path,
+                    shared_local=bool(
+                        inline_init and not args.resume_from_state_dir and not accelerator.is_main_process
+                        and local_init is not None and not is_nas_path(local_init)
+                    ),
+                    action_config=action_config if local_fast or args.resume_from_state_dir else None,
+                )
+            except Exception as exc:
+                init_error = f"Action init load failed: {type(exc).__name__}: {exc}"
+            _sync_rank_error(init_error)
         if accelerator.is_main_process:
             print(f"[PERF] phase=init_head_ready elapsed_s={time.perf_counter() - launch_start:.2f}", flush=True)
     module_hashes = [None, None, None]
@@ -2656,10 +2698,10 @@ def main() -> None:
             except OSError as prune_exc:
                 print(f"[WARN] Non-fatal prune_unpinned_cache error: {prune_exc}", flush=True)
         accelerator.wait_for_everyone()
-    num_workers = 0 if args.smoke else int(os.environ.get("CAF_NUM_WORKERS", "4"))
-    if not 0 <= num_workers <= 4:
-        raise ValueError("CAF_NUM_WORKERS must be between zero and four")
-    prefetch_factor = int(os.environ.get("CAF_PREFETCH_FACTOR", "4")) if num_workers > 0 else None
+    num_workers = 0 if args.smoke else int(os.environ.get("CAF_NUM_WORKERS", "8"))
+    if not 0 <= num_workers <= 8:
+        raise ValueError("CAF_NUM_WORKERS must be between zero and eight")
+    prefetch_factor = int(os.environ.get("CAF_PREFETCH_FACTOR", "8")) if num_workers > 0 else None
     if prefetch_factor is not None and prefetch_factor <= 0:
         raise ValueError("CAF_PREFETCH_FACTOR must be positive")
     cfg.datasets.vla_data.num_workers = num_workers
@@ -2688,9 +2730,9 @@ def main() -> None:
             out_dir / f".config_locked.yaml.{socket.gethostname()}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
         )
         saved_cfg = cfg
-        if local_root:
+        if source_vlm:
             saved_cfg = deepcopy(cfg)
-            saved_cfg.framework.qwenvl.base_vlm = os.environ["CAF_SOURCE_VLM"]
+            saved_cfg.framework.qwenvl.base_vlm = source_vlm
             if args.vlact_pretrained_ckpt is None:
                 saved_cfg.framework.vlact_pretrained_ckpt = os.environ["CAF_SOURCE_VLACT"]
                 vlact_audit["pretrained_checkpoint"] = os.environ["CAF_SOURCE_VLACT"]
@@ -2744,15 +2786,6 @@ def main() -> None:
         if args.resume_first_save_steps is not None:
             run_manifest["resume_first_save_steps"] = args.resume_first_save_steps
         (out_dir / "run_manifest.json").write_text(json.dumps(run_manifest, indent=2), encoding="utf-8")
-    from scripts.cluster import OptionalWandbRun
-
-    wb = OptionalWandbRun(
-        project="caf_stage1",
-        name=f"{out_dir.parent.name}_{out_dir.name}",
-        log_dir=out_dir,
-        config={"target_type": args.target_type, "seed": int(args.seed), "max_steps": int(max_steps)},
-        enabled=bool(accelerator.is_main_process and (not args.smoke)),
-    )
     log_every = int(
         args.logging_frequency_override
         if args.logging_frequency_override is not None
@@ -2763,6 +2796,7 @@ def main() -> None:
     model.train()
     t_start = time.perf_counter()
     start_succ_steps = successful_steps
+    resume_published_step = start_succ_steps
     window_start = t_start
     window_step = start_succ_steps
     data_wait = 0.0
@@ -2782,6 +2816,20 @@ def main() -> None:
     if post_resume_rng_snapshot is not None:
         _restore_rng_state(post_resume_rng_snapshot)
 
+    from scripts.cluster import OptionalWandbRun
+
+    wb = OptionalWandbRun(
+        project="caf_stage1",
+        name=f"{out_dir.parent.name}_{out_dir.name}",
+        log_dir=out_dir,
+        config={
+            "target_type": args.target_type, "seed": int(args.seed), "max_steps": int(max_steps),
+            "world_size": world_size, "per_device_batch_size": per_dev_bs, "grad_accum": grad_accum,
+            "num_workers": num_workers, "prefetch_factor": prefetch_factor, "resume_step": start_succ_steps,
+            "loader_ready_seconds": round(t_start - launch_start, 2),
+        },
+        enabled=bool(accelerator.is_main_process and (not args.smoke)),
+    )
     def _next_batch() -> dict:
         nonlocal data_iter
         try:
@@ -2901,11 +2949,7 @@ def main() -> None:
                         }
                         window_start = now
                         window_step = successful_steps
-                        log_start = time.perf_counter()
-                        print(f"[Stage-1] {json.dumps(rec)}", flush=True)
                         training_record = rec
-                        wb.log(rec, step=successful_steps)
-                        last_log_s = time.perf_counter() - log_start
                     data_wait = save_time = 0.0
                     running_loss = 0.0
                     n_loss = 0
@@ -2932,14 +2976,19 @@ def main() -> None:
                     save_time += save_elapsed
                     if accelerator.is_main_process:
                         if saved:
+                            resume_published_step = successful_steps
                             print(f"[PERF] phase=resume_save_done step={successful_steps} save_s={save_elapsed:.2f}", flush=True)
                         else:
                             print(f"[WARN] Stage-1 checkpoint not published at step {successful_steps}. Continuing training.",
                                   file=sys.stderr, flush=True)
-                if training_record is not None and held_lease and successful_steps < max_steps:
+                if training_record is not None:
+                    training_record["resume_published_step"] = resume_published_step
                     log_start = time.perf_counter()
-                    _append_jsonl_resilient(out_dir / "train_log.jsonl", training_record, _jsonl_pending)
-                    last_log_s += time.perf_counter() - log_start
+                    print(f"[Stage-1] {json.dumps(training_record)}", flush=True)
+                    wb.log(training_record, step=successful_steps)
+                    if held_lease and successful_steps < max_steps:
+                        _append_jsonl_resilient(out_dir / "train_log.jsonl", training_record, _jsonl_pending)
+                    last_log_s = time.perf_counter() - log_start
                 if successful_steps == max_steps:
                     final_start = time.perf_counter()
                     if accelerator.is_main_process:

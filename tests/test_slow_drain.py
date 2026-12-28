@@ -12,7 +12,7 @@ from caf_vla import train_stage1_slow as slow
 from scripts import cluster
 
 
-@pytest.mark.parametrize("loss", ["before_save", "before_publish", "other_error", "unavailable"])
+@pytest.mark.parametrize("loss", ["before_save", "before_publish", "other_error", "unavailable", "rank_io_error"])
 def test_resume_publication_result_is_shared_across_ranks(tmp_path, monkeypatch, loss):
     if os.name == "nt":
         monkeypatch.setattr(slow, "_sync_file", lambda _path: None)
@@ -55,11 +55,17 @@ def test_resume_publication_result_is_shared_across_ranks(tmp_path, monkeypatch,
         rank_local.rank = rank
 
         def save_state(folder):
+            if loss == "rank_io_error" and rank == 1:
+                raise OSError("incomplete shard")
             path = Path(folder) / f"rank-{rank}.pt"
             path.write_bytes(b"new weights")
             writes.append(path)
 
         accelerator = SimpleNamespace(is_main_process=rank == 0, wait_for_everyone=barrier.wait, save_state=save_state)
+        if loss == "rank_io_error":
+            with pytest.raises(RuntimeError, match="rank=1: save_state failed"):
+                slow.save_resume(accelerator, tmp_path, {"successful_steps": 200})
+            return None
         if loss == "other_error":
             with pytest.raises(RuntimeError, match="failed publication probe"):
                 slow.save_resume(accelerator, tmp_path, {"successful_steps": 200})
@@ -79,8 +85,11 @@ def test_resume_publication_result_is_shared_across_ranks(tmp_path, monkeypatch,
     ))
     with ThreadPoolExecutor(2) as pool:
         outcomes = list(pool.map(rank_save, range(2)))
-    assert outcomes == ([None, None] if loss in ("other_error", "unavailable") else [False, False])
+    assert outcomes == ([None, None] if loss in ("other_error", "unavailable", "rank_io_error") else [False, False])
     assert publication.read_text(encoding="utf-8") == prior.name
+    if loss == "rank_io_error":
+        assert len(writes) == 1 and prior.is_dir()
+        return
     if loss == "unavailable":
         assert len(writes) == 2 and writes[0].is_file() and prior.is_dir()
         return
@@ -161,3 +170,29 @@ def test_unreadable_lease_only_skips_current_resume(tmp_path, monkeypatch):
                 raise OSError(errno.EIO, "actual save error")
     finally:
         cluster._job_lease.reset(token)
+
+@pytest.mark.parametrize("name", [".unpublished-resume-attempt", ".unpublished-attempt"])
+def test_unpublished_first_save_never_restarts_from_zero(tmp_path, name):
+    folder = tmp_path / name
+    folder.mkdir()
+    artifact = folder / "weights.pt"
+    artifact.write_bytes(b"pending")
+    with pytest.raises(RuntimeError, match=name):
+        slow.discover_resume_state(tmp_path, resume_save_every_steps=5000)
+    assert artifact.read_bytes() == b"pending"
+
+
+def test_failed_final_export_only_removes_own_partial_file(tmp_path, monkeypatch):
+    def partial(payload, target):
+        target.write(b"incomplete")
+        raise OSError("no space")
+
+    monkeypatch.setattr(slow.torch, "save", partial)
+    path = tmp_path / ".attempt.tmp"
+    with pytest.raises(OSError, match="no space"):
+        slow._save_with_digest({}, path)
+    assert not path.exists()
+    path.write_bytes(b"prior")
+    with pytest.raises(FileExistsError):
+        slow._save_with_digest({}, path)
+    assert path.read_bytes() == b"prior"

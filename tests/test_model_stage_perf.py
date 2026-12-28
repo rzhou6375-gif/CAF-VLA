@@ -2,8 +2,10 @@ import errno
 import json
 import os
 import subprocess
+import sys
+import time
 from pathlib import Path
-from threading import Barrier, Event, Lock
+from threading import Barrier, Event, Lock, Thread
 from types import SimpleNamespace
 
 import pytest
@@ -57,63 +59,57 @@ def test_optional_nastk_failure_switches_remaining_stage_to_mount(resume, monkey
 
 
 @pytest.mark.parametrize("cancel", [False, True])
-def test_running_nastk_is_killed_and_reaped_on_timeout_or_cancel(monkeypatch, capsys, cancel):
+def test_running_nastk_is_killed_and_reaped_on_timeout_or_cancel(tmp_path, capsys, cancel):
     stop = Event()
-    args = ["nastk", "cp", "source", "target"]
-    actions = []
+    heartbeat = tmp_path / "heartbeat"
+    script = tmp_path / "wrapper"
+    script.write_text('sh "$2/writer" "$2/heartbeat" &\nwait\n')
+    (tmp_path / "writer").write_text('for i in $(seq 100); do echo x >> "$1"; sleep 0.05; done\n')
+    args = ["sh", str(script), "source", str(tmp_path)]
+    def cancel_when_started():
+        deadline = time.monotonic() + 5
+        while not heartbeat.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        stop.set()
 
-    class Child:
-        returncode = None
-
-        def wait(self, timeout):
-            actions.append(("wait", timeout))
-            if actions == [("wait", 0.25)]:
-                if cancel:
-                    stop.set()
-                raise subprocess.TimeoutExpired(args, timeout)
-            self.returncode = -9
-            return self.returncode
-
-        def kill(self):
-            actions.append(("kill",))
-
-    def start(argv, **kwargs):
-        assert argv == args
-        assert kwargs["stdout"] == subprocess.DEVNULL
-        kwargs["stderr"].write(b"relative path rejected, password=synthetic-secret")
-        kwargs["stderr"].flush()
-        return Child()
-
-    monkeypatch.setattr(ckpt_io.subprocess, "Popen", start)
-    monkeypatch.setattr(ckpt_io, "time", SimpleNamespace(monotonic=lambda: 30.0 if actions else 0.0))
+    if os.name != "posix":
+        script.write_text("import pathlib, sys, time\n"
+                          "with (pathlib.Path(sys.argv[2]) / 'heartbeat').open('wb', buffering=0) as out:\n"
+                          "    for _ in range(100):\n        out.write(b'x')\n        time.sleep(0.05)\n")
+        args[0] = sys.executable
+    if cancel:
+        watcher = Thread(target=cancel_when_started)
+        watcher.start()
     with pytest.raises(InterruptedError if cancel else subprocess.TimeoutExpired):
-        ckpt_io._run_nastk_copy(args, 30.0, stop)
-    assert actions == [("wait", 0.25), ("kill",), ("wait", 2.0)]
+        ckpt_io._run_nastk_copy(args, 15 if cancel else 1, stop)
+    if cancel:
+        watcher.join()
+    size = heartbeat.stat().st_size
+    assert size > 0
+    time.sleep(0.25)
+    assert heartbeat.stat().st_size == size, "child kept writing after wrapper cleanup"
     diagnostic = capsys.readouterr().err
-    assert "relative path" in diagnostic
-    assert "synthetic-secret" not in diagnostic
+    assert ("cancelled" if cancel else "idle_timeout") in diagnostic
 
 
-def test_nastk_failure_reports_only_safe_diagnostics_from_stderr_prefix(monkeypatch, capsys):
-    args = ["nastk", "cp", "source", "target"]
+def test_growing_copy_can_outlive_timeout(tmp_path):
+    script = tmp_path / "copy.py"
+    script.write_text("import pathlib, sys, time\n"
+                      "with (pathlib.Path(sys.argv[2]) / sys.argv[1]).open('wb', buffering=0) as out:\n"
+                      "    for _ in range(12):\n        out.write(b'x')\n        time.sleep(0.15)\n")
+    args = [sys.executable, str(script), "shard", str(tmp_path)]
+    assert ckpt_io._run_nastk_copy(args, 1.0, None) == 0
+    assert (tmp_path / "shard").read_bytes() == b"x" * 12
 
-    def run(argv, *, stdout, stderr, timeout):
-        assert argv == args and stdout == subprocess.DEVNULL and timeout == 30
-        stderr.write(
-            b"Permission denied: https://example.invalid/object?Signature=example-secret "
-            b"Bearer fake-credential " + b"x" * 200 + b" no space left on device"
-        )
-        stderr.flush()
-        return SimpleNamespace(returncode=1)
 
-    monkeypatch.setattr(ckpt_io.subprocess, "run", run)
-    assert ckpt_io._run_nastk_copy(args, 30, None) == 1
+def test_nastk_failure_reports_only_safe_diagnostics_from_stderr_prefix(tmp_path, capsys):
+    src = tmp_path / "fail.py"
+    src.write_text("import sys\nprint('permission denied: synthetic-secret' + 'x'*200 + "
+                   "' no space left on device', file=sys.stderr)\nsys.exit(7)\n")
+    assert ckpt_io._run_nastk_copy([sys.executable, str(src), "source", str(tmp_path)], 30, None) == 7
     diagnostic = capsys.readouterr().err
-    assert "permission denied" in diagnostic
-    assert "no space left on device" not in diagnostic
-    assert "example.invalid" not in diagnostic
-    assert "example-secret" not in diagnostic
-    assert "fake-credential" not in diagnostic
+    assert "permission denied" in diagnostic and "exit_code=7" in diagnostic
+    assert "no space left on device" not in diagnostic and "synthetic-secret" not in diagnostic
 
 
 def test_default_returns_source_without_scanning_and_force_still_stages(resume, monkeypatch):
@@ -326,7 +322,31 @@ def test_resume_copy_workers_are_bounded_and_do_not_reread_nas(resume, monkeypat
     assert all("private" not in line for line in progress)
 
 
-@pytest.mark.parametrize("mode", ["nastk", "missing", "failed", "shared"])
+def test_sharded_model_transfers_overlap_and_cache_is_reused(resume, monkeypatch):
+    source, _ = resume
+    model = source.parent / "Qwen"
+    model.mkdir()
+    for name in ("first.safetensors", "second.safetensors"):
+        (model / name).write_bytes(name.encode())
+    started = []
+    both = Barrier(2, timeout=5)
+    def copy(args, timeout_s, stop):
+        src = Path(args[2])
+        started.append(src.name)
+        both.wait()
+        (Path(args[3]) / src.name).write_bytes(src.read_bytes())
+        return 0
+
+    monkeypatch.setattr(ckpt_io, "resolve_nastk_bin", lambda: "nastk")
+    monkeypatch.setattr(ckpt_io, "_run_nastk_copy", copy)
+    for _ in range(2):
+        local = ckpt_io.stage_ckpt_for_load(model, allow_direct_fallback=False, stop=Event())
+        assert (local / "first.safetensors").read_bytes() == b"first.safetensors"
+        assert (local / "second.safetensors").read_bytes() == b"second.safetensors"
+    assert sorted(started) == ["first.safetensors", "second.safetensors"]
+
+
+@pytest.mark.parametrize("mode", ["nastk", "missing", "failed", "shared", "off"])
 def test_fresh_local_model_inputs_use_absolute_paths(tmp_path, monkeypatch, mode):
     from scripts import cluster, run_pipeline as pipeline
 
@@ -357,10 +377,10 @@ def test_fresh_local_model_inputs_use_absolute_paths(tmp_path, monkeypatch, mode
     monkeypatch.delenv("CAF_REQUIRE_NASTK", raising=False)
     cache = tmp_path / "node-cache"
     monkeypatch.setenv("CAF_LOCAL_CKPT_DIR", str(cache))
-    monkeypatch.setenv("CAF_STAGE_CKPT", "auto" if mode == "shared" else "0")
+    monkeypatch.setenv("CAF_STAGE_CKPT", "0" if mode == "off" else "auto")
     monkeypatch.setattr(ckpt_io, "resolve_nastk_bin", lambda: None if mode == "missing" else "nastk")
     monkeypatch.setattr(ckpt_io, "_run_nastk_copy", cp)
-    if mode != "shared":
+    if mode == "off":
         monkeypatch.setattr(ckpt_io, "_key_lock", lambda *a, **kw: pytest.fail("unexpected per-rank lock"))
     monkeypatch.setattr(ckpt_io, "_checkpoint_file_sha256", lambda *a: pytest.fail("unexpected payload SHA"))
     env = dict(CAF_BASE_VLM=str(qwen), CAF_VLACT_CKPT=str(vlact))
@@ -369,24 +389,22 @@ def test_fresh_local_model_inputs_use_absolute_paths(tmp_path, monkeypatch, mode
     monkeypatch.setenv("CAF_NAS_PREFIXES", str(source))
     provenance = {"weight_file_sizes": {pipeline.VLACT: 5},
                   "models": {"Qwen/" + pipeline.QWEN: {"file_sizes": {"model.safetensors": 4}}}}
-    with pipeline._local_slow_models(q, provenance, tmp_dir=tmp_path):
+    with pipeline._local_slow_models(q, provenance):
         assert q.env["CAF_SOURCE_VLM"] == str(qwen)
         assert q.env["CAF_SOURCE_VLACT"] == str(vlact)
         assert q.env is not env
-        root = Path(q.env["CAF_NODE_MODELS"])
-        assert root.is_absolute() and root.parent == tmp_path
         for i in range(8):
             child = cluster.slot_env([str(i)], i, q.env)
             model = ckpt_io.stage_ckpt_for_load(child["CAF_BASE_VLM"])
             weights = ckpt_io.stage_ckpt_for_load(child["CAF_VLACT_CKPT"])
-            expected_root = cache if mode == "shared" else root
+            expected_root = source if mode == "off" else cache
             assert model.is_relative_to(expected_root) and weights.is_relative_to(expected_root)
             assert (model / "config.json").read_bytes() == b"{}"
             assert (model / "model.safetensors").read_bytes() == b"qwen"
             assert weights.read_bytes() == b"vlact"
-        assert sorted(calls) == ([] if mode == "missing" else sorted(["model.safetensors", vlact.name]))
+        assert sorted(calls) == ([] if mode in ("missing", "off") else sorted(["model.safetensors", vlact.name]))
     if mode == "shared":
-        with pipeline._local_slow_models(q, provenance, tmp_dir=tmp_path):
+        with pipeline._local_slow_models(q, provenance):
             assert Path(q.env["CAF_BASE_VLM"]) == model
             assert Path(q.env["CAF_VLACT_CKPT"]) == weights
         assert sorted(calls) == sorted(["model.safetensors", vlact.name])

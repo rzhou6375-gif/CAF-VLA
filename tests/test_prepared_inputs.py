@@ -121,7 +121,7 @@ def test_base_models_optional_fallback_does_not_restage(inputs, monkeypatch, tmp
         raise ckpt_io.CkptStageError("cache full")
 
     monkeypatch.setattr(ckpt_io, "_stage", fail)
-    with run_pipeline._local_slow_models(q, {}, tmp_dir=tmp_path):
+    with run_pipeline._local_slow_models(q, {}):
         monkeypatch.setenv("CAF_DIRECT_INPUTS", q.env["CAF_DIRECT_INPUTS"])
         for path in (qwen, inputs):
             assert ckpt_io.stage_ckpt_for_load(path) == path
