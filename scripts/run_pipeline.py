@@ -2259,6 +2259,45 @@ def heartbeat(queue, sync, event, prune):
         event.wait(900)
 
 
+@contextlib.contextmanager
+def _local_slow_models(queue, provenance, *, tmp_dir="/tmp"):
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from caf_vla.ckpt_io import copy_model_input
+
+    original = queue.env
+    with tempfile.TemporaryDirectory(prefix="slow-models-", dir=tmp_dir, ignore_cleanup_errors=True) as folder:
+        root = Path(folder).absolute()
+        paths = {
+            "CAF_BASE_VLM": root / QWEN,
+            "CAF_VLACT_CKPT": root / VLACT,
+        }
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pending = {pool.submit(copy_model_input, Path(original[key]), dst, queue.stop): key
+                       for key, dst in paths.items()}
+            try:
+                local = {pending[f]: str(f.result()) for f in as_completed(pending)}
+            except BaseException:
+                queue.stop.set()
+                raise
+        sizes = provenance.get("models", {}).get("Qwen/" + QWEN, {}).get("file_sizes", {})
+        for name, size in sizes.items():
+            if (root / QWEN / name).stat().st_size != size:
+                raise ValueError(f"Local Qwen size differs from primary: {name}")
+        vlact_size = provenance.get("weight_file_sizes", {}).get(VLACT)
+        if vlact_size is not None and (root / VLACT).stat().st_size != vlact_size:
+            raise ValueError("Local VLAct size differs from primary")
+        queue.env = dict(
+            original, **local, CAF_NODE_MODELS=str(root),
+            CAF_SOURCE_VLM=original["CAF_BASE_VLM"],
+            CAF_SOURCE_VLACT=original["CAF_VLACT_CKPT"],
+        )
+        try:
+            print(f"[PERF] phase=local_models_ready root={root}", flush=True)
+            yield
+        finally:
+            queue.env = original
+
+
 def _local_fast_train(args):
     return (
         bool(getattr(args, "train_only", False))
@@ -5412,7 +5451,8 @@ def main(argv=None):
                     list(pool.map(probe, queue.ids))
             if offline_packs and not shared_inputs:
                 check_training_asset_snapshot(asset_snapshot, stop=_AssetStop(queue))
-            run_experiment(args, recipes, queue, sync, data, recipes_ready=recipes_ready, verified_launch=verified_launch)
+            with _local_slow_models(queue, saved_prov) if shared_inputs else contextlib.nullcontext():
+                run_experiment(args, recipes, queue, sync, data, recipes_ready=recipes_ready, verified_launch=verified_launch)
             post_cancel_st = _check_cancel_with_grace(unknown_grace_s)
             if post_cancel_st == "unknown":
                 raise _CancelStateUnknownError(errno.EIO, "Unable to verify cluster cancel state after work")

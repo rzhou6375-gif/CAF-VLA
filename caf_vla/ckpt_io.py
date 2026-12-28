@@ -446,6 +446,7 @@ def _copy_one_file(
     nastk_bin: Optional[str],
     *,
     stop=None,
+    default_timeout_s=DEFAULT_NASTK_TIMEOUT_S,
 ) -> str:
     expected_size = int(expected_sig[2])
     require_nastk = os.environ.get("CAF_REQUIRE_NASTK", "0").strip() == "1"
@@ -454,9 +455,9 @@ def _copy_one_file(
     tmp_dir.mkdir(parents=True, exist_ok=True)
     tmp_target = tmp_dir / src_real.name
     try:
-        timeout_s = max(30.0, float(os.environ.get("CAF_NASTK_TIMEOUT_S", str(DEFAULT_NASTK_TIMEOUT_S))))
+        timeout_s = max(30.0, float(os.environ.get("CAF_NASTK_TIMEOUT_S", str(default_timeout_s))))
     except ValueError:
-        timeout_s = DEFAULT_NASTK_TIMEOUT_S
+        timeout_s = default_timeout_s
     try:
         if nastk_bin is not None:
             last_err = ""
@@ -548,6 +549,32 @@ def _copy_one_file(
         return "local copy"
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def copy_model_input(source: Path, target: Path, stop) -> Path:
+    target = target.absolute()
+    is_dir, files = _collect_files(source)
+    binary = resolve_nastk_bin()
+    required = os.environ.get("CAF_REQUIRE_NASTK", "0") == "1"
+    for rel, real, dev, ino, size, mt, ct in files:
+        _check_stop(stop)
+        dst = target / rel if is_dir else target
+        weight = dst.suffix in {".safetensors", ".pt", ".pth", ".bin"}
+        cmd = binary if (weight or required) and is_nas_path(real) else None
+        sig = (dev, ino, size, mt, ct)
+        start = time.monotonic()
+        if weight:
+            print(f"[PERF] phase=model_copy file={dst.name} bytes={size} nastk={int(bool(cmd))}", flush=True)
+        try:
+            method = _copy_one_file(real, dst, sig, cmd, stop=stop, default_timeout_s=300)
+        except _NastkTransferError:
+            _check_stop(stop)
+            print(f"[WARN] nastk unavailable for {dst.name}, copying from mount to local disk", flush=True)
+            binary = None
+            method = _copy_one_file(real, dst, sig, None, stop=stop)
+        if weight:
+            print(f"[PERF] phase=model_copied file={dst.name} method={method!r} elapsed_s={time.monotonic()-start:.2f}", flush=True)
+    return target
 
 
 def _touch_last_used(meta_root: Path, key: str) -> None:

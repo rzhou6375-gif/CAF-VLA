@@ -1863,10 +1863,31 @@ def _publish_initial_head(path, model, expected, config_sha):
         _retry_resume_io(tmp.unlink, missing_ok=True)
 
 
-def _load_initial_head(path, model, expected, config_sha, primary):
+def _backbone_identity(model, audit, qwen_dir, resume_dir, fast):
+    use_source = fast
+    if resume_dir:
+        manifest = Path(resume_dir) / "resume_meta.json"
+        meta = json.loads(_retry_resume_read(manifest.read_bytes))
+        use_source = "backbone_source_identity" in meta
+        if use_source == ("shared_backbone_sha256" in meta):
+            raise ValueError("Missing or ambiguous resume backbone identity")
+    if not use_source:
+        return {"shared_backbone_sha256": compute_module_state_sha256(model)}
+    return {"backbone_source_identity": {
+        "schema": 1,
+        "vlact_expected_sha256": audit["pretrained_checkpoint_expected_sha256"],
+        "vlact_bytes": Path(audit["pretrained_checkpoint"]).stat().st_size,
+        "qwen_config_sha256": _file_sha256(Path(qwen_dir) / "config.json"),
+        "loaded_vlm_keys": audit["loaded_vlm_keys"],
+        "sliced_vocab_keys": audit["sliced_vocab_keys"],
+        "tied_embeddings": audit["tied_embeddings"],
+    }}
+
+
+def _load_initial_head(path, model, expected, config_sha, primary, *, local=None):
     from scripts.cluster import job_fence, write_json
 
-    raw = _retry_resume_read(lambda: torch.load(stage_ckpt_for_load(path), map_location="cpu", weights_only=True))
+    raw = _retry_resume_read(lambda: torch.load(local or stage_ckpt_for_load(path), map_location="cpu", weights_only=True))
     if not isinstance(raw, dict) or "__caf_init_meta__" not in raw:
         raise ValueError("Refusing an unverified action initialization")
     meta = verify_init_payload(raw, config_sha, expected["seed"])
@@ -2224,6 +2245,8 @@ def main() -> None:
     if args.init_action_head_ckpt:
         config_sha = _file_sha256(Path(args.config_yaml))
         init_head_p = Path(args.init_action_head_ckpt)
+        local_root = os.environ.get("CAF_NODE_MODELS") if inline_init else None
+        local_init = Path(local_root) / "init" / init_head_p.name if local_root else None
         init_error = None
         if accelerator.is_main_process:
             try:
@@ -2231,12 +2254,18 @@ def main() -> None:
                     if args.resume_from_state_dir or (inline_init and not discovery_payload[3]):
                         raise FileNotFoundError(f"Missing shared initialization for resume: {init_head_p}")
                     _publish_initial_head(init_head_p, qwen_groot.action_model, expected_init_meta, config_sha)
+                if local_init is not None and not local_init.is_file():
+                    from threading import Event
+                    from caf_vla.ckpt_io import copy_model_input
+
+                    copy_model_input(init_head_p, local_init, Event())
             except Exception as exc:
                 init_error = f"Action init publication failed: {type(exc).__name__}: {exc}"
         _sync_rank_error(init_error)
         try:
             got_meta = _load_initial_head(
                 init_head_p, qwen_groot.action_model, expected_init_meta, config_sha, accelerator.is_main_process,
+                local=local_init,
             )
         except Exception as exc:
             init_error = f"Action init load failed: {type(exc).__name__}: {exc}"
@@ -2246,17 +2275,21 @@ def main() -> None:
     module_hashes = [None, None, None]
     if accelerator.is_main_process:
         try:
-            module_hashes[0] = compute_module_state_sha256(qwen_groot.qwen_vl_interface)
+            module_hashes[0] = _backbone_identity(
+                qwen_groot.qwen_vl_interface, vlact_audit, cfg.framework.qwenvl.base_vlm,
+                args.resume_from_state_dir, fast=(os.environ.get("CAF_LOCAL_FAST_TRAIN") == "1"
+                                                 and os.environ.get("CAF_FRESH_INPUTS") == "1"),
+            )
             module_hashes[1] = compute_module_state_sha256(qwen_groot.action_model)
         except Exception as exc:
             module_hashes[2] = f"Model digest failed: {type(exc).__name__}: {exc}"
     if dist.is_initialized():
         dist.broadcast_object_list(module_hashes, src=0)
-    shared_backbone_sha, action_head_init_sha, digest_error = module_hashes
+    backbone_identity, action_head_init_sha, digest_error = module_hashes
     if digest_error:
         raise RuntimeError(digest_error)
     if vlact_audit is not None:
-        vlact_audit.update(shared_backbone_sha256=shared_backbone_sha, action_head_init_sha256=action_head_init_sha)
+        vlact_audit.update(**backbone_identity, action_head_init_sha256=action_head_init_sha)
     if args.init_action_head_ckpt and got_meta["state_sha256"] != action_head_init_sha:
         raise RuntimeError("Action initialization module SHA mismatch")
     if accelerator.is_main_process:
@@ -2412,7 +2445,7 @@ def main() -> None:
         "manifest_sha256": dataset.manifest["manifest_sha256"],
         "normalizer_sha256": dataset.normalizer_sha256,
         "action_head_init_sha256": action_head_init_sha,
-        "shared_backbone_sha256": shared_backbone_sha,
+        **backbone_identity,
         "per_device_batch_size": per_dev_bs,
         "gradient_accumulation_steps": grad_accum,
         "optimizer": OmegaConf.to_container(cfg.trainer.optimizer, resolve=True),
@@ -2558,7 +2591,14 @@ def main() -> None:
         tmp_cfg_p = (
             out_dir / f".config_locked.yaml.{socket.gethostname()}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
         )
-        OmegaConf.save(cfg, tmp_cfg_p, resolve=True)
+        saved_cfg = cfg
+        if inline_init and local_root:
+            saved_cfg = deepcopy(cfg)
+            saved_cfg.framework.qwenvl.base_vlm = os.environ["CAF_SOURCE_VLM"]
+            if args.vlact_pretrained_ckpt is None:
+                saved_cfg.framework.vlact_pretrained_ckpt = os.environ["CAF_SOURCE_VLACT"]
+                vlact_audit["pretrained_checkpoint"] = os.environ["CAF_SOURCE_VLACT"]
+        OmegaConf.save(saved_cfg, tmp_cfg_p, resolve=True)
         os.replace(tmp_cfg_p, out_dir / "config_locked.yaml")
         run_manifest = {
             **training_identity,
@@ -2581,7 +2621,7 @@ def main() -> None:
             "save_milestones": [max_steps],
             "resume_save_every_steps": int(args.resume_save_every_steps),
             "loss_reduction": "per_rank_valid_mean_ddp_avg",
-            "shared_backbone_sha256": shared_backbone_sha,
+            **backbone_identity,
             "action_head_init_sha256": action_head_init_sha,
             "normalizer_sha256": dataset.normalizer_sha256,
             "fit_stats_file": fit_stats_file,
@@ -2821,7 +2861,7 @@ def main() -> None:
                             "normalizer_sha256": dataset.normalizer_sha256,
                             "fit_stats_file": fit_stats_file,
                             "sampling_alpha": sampling_alpha,
-                            "shared_backbone_sha256": shared_backbone_sha,
+                            **backbone_identity,
                             "action_head_init_sha256": action_head_init_sha,
                             "trained_visual_prefix_sha256": trained_vis_prefix_sha,
                             "vlact_pretrained_sha256": (

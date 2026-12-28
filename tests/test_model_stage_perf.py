@@ -297,3 +297,92 @@ def test_resume_copy_workers_are_bounded_and_do_not_reread_nas(resume, monkeypat
     progress = [line for line in capsys.readouterr().out.splitlines() if line.startswith("[CKPT_STAGE][PROGRESS]")]
     assert len(progress) >= 6
     assert all("private" not in line for line in progress)
+
+
+@pytest.mark.parametrize("mode", ["nastk", "missing", "failed"])
+def test_fresh_local_model_inputs_use_absolute_paths(tmp_path, monkeypatch, mode):
+    from scripts import cluster, run_pipeline as pipeline
+
+    source = tmp_path / "nas folder"
+    qwen = source / pipeline.QWEN
+    vlact = source / pipeline.VLACT
+    qwen.mkdir(parents=True)
+    vlact.parent.mkdir(parents=True)
+    (qwen / "config.json").write_bytes(b"{}")
+    (qwen / "model.safetensors").write_bytes(b"qwen")
+    vlact.write_bytes(b"vlact")
+    calls = []
+
+    def cp(argv, timeout_s, stop):
+        binary, command, src, dst = argv
+        assert binary == "nastk" and command == "cp"
+        assert Path(src).is_absolute() and Path(dst).is_absolute()
+        assert Path(dst).is_relative_to(tmp_path) and not Path(dst).is_relative_to(source)
+        calls.append(Path(src).name)
+        if mode == "failed":
+            Path(dst).write_bytes(b"x")
+            return 1
+        Path(dst).write_bytes(Path(src).read_bytes())
+        return 0
+
+    monkeypatch.delenv("CAF_REQUIRE_NASTK", raising=False)
+    monkeypatch.setenv("CAF_STAGE_CKPT", "0")
+    monkeypatch.setattr(ckpt_io, "resolve_nastk_bin", lambda: None if mode == "missing" else "nastk")
+    monkeypatch.setattr(ckpt_io, "_run_nastk_copy", cp)
+    monkeypatch.setattr(ckpt_io, "_key_lock", lambda *a, **kw: pytest.fail("unexpected per-rank lock"))
+    monkeypatch.setattr(ckpt_io, "_checkpoint_file_sha256", lambda *a: pytest.fail("unexpected payload SHA"))
+    env = dict(CAF_BASE_VLM=str(qwen), CAF_VLACT_CKPT=str(vlact))
+    q = SimpleNamespace(env=env, stop=Event())
+    env["CAF_SKIP_EGL_ENV"] = "1"
+    monkeypatch.setenv("CAF_NAS_PREFIXES", str(source))
+    provenance = {"weight_file_sizes": {pipeline.VLACT: 5},
+                  "models": {"Qwen/" + pipeline.QWEN: {"file_sizes": {"model.safetensors": 4}}}}
+    with pipeline._local_slow_models(q, provenance, tmp_dir=tmp_path):
+        assert q.env["CAF_SOURCE_VLM"] == str(qwen)
+        assert q.env["CAF_SOURCE_VLACT"] == str(vlact)
+        assert q.env is not env
+        root = Path(q.env["CAF_NODE_MODELS"])
+        assert root.is_absolute() and root.parent == tmp_path
+        for i in range(8):
+            child = cluster.slot_env([str(i)], i, q.env)
+            model = ckpt_io.stage_ckpt_for_load(child["CAF_BASE_VLM"])
+            weights = ckpt_io.stage_ckpt_for_load(child["CAF_VLACT_CKPT"])
+            assert model.is_relative_to(root) and weights.is_relative_to(root)
+            assert (model / "config.json").read_bytes() == b"{}"
+            assert (model / "model.safetensors").read_bytes() == b"qwen"
+            assert weights.read_bytes() == b"vlact"
+        assert sorted(calls) == ([] if mode == "missing" else sorted(["model.safetensors", vlact.name]))
+    assert q.env is env and vlact.read_bytes() == b"vlact"
+
+
+def test_fresh_backbone_identity_avoids_vlm_scan_and_preserves_resume(tmp_path, monkeypatch):
+    from caf_vla import train_stage1_slow as train
+
+    checkpoint = tmp_path / "weights.pt"
+    checkpoint.write_bytes(b"weights")
+    (tmp_path / "config.json").write_bytes(b"{}")
+    audit = dict(pretrained_checkpoint=str(checkpoint), pretrained_checkpoint_expected_sha256="a" * 64,
+                 loaded_vlm_keys=5, sliced_vocab_keys={}, tied_embeddings=True)
+    seen = []
+    monkeypatch.setattr(train, "compute_module_state_sha256", lambda model: seen.append(model) or "b" * 64)
+    model = object()
+    result = train._backbone_identity(model, audit, tmp_path, None, True)
+    assert "shared_backbone_sha256" not in result
+    assert result["backbone_source_identity"]["vlact_expected_sha256"] == "a" * 64
+    meta = tmp_path / "resume_meta.json"
+    meta.write_text(json.dumps(result))
+    assert train._backbone_identity(model, audit, tmp_path, tmp_path, False) == result
+    checkpoint.write_bytes(b"changed size")
+    changed = train._backbone_identity(model, audit, tmp_path, tmp_path, True)
+    with pytest.raises(ValueError, match="Resume identity mismatch: backbone_source_identity"):
+        train._validate_resume_for_load(tmp_path, tmp_path, changed, world_size=1, no_deepspeed=True,
+                                        rank_filter=None, stop_at_step=100)
+    assert not seen
+    legacy = {"shared_backbone_sha256": "b" * 64}
+    meta.write_text(json.dumps(legacy))
+    assert train._backbone_identity(model, audit, tmp_path, tmp_path, True) == legacy
+    assert train._backbone_identity(model, audit, tmp_path, None, False) == legacy
+    assert seen == [model, model]
+    meta.write_text(json.dumps(dict(result, **legacy)))
+    with pytest.raises(ValueError, match="ambiguous"):
+        train._backbone_identity(model, audit, tmp_path, tmp_path, True)
