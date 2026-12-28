@@ -329,6 +329,70 @@ def launch_checkpoint_pin():
                         pin.unlink(missing_ok=True)
 
 
+_temporary_files = ContextVar("temporary_checkpoint_files", default=None)
+_temporary_owner = uuid.uuid4().hex
+
+
+@contextmanager
+def temporary_checkpoint_inputs():
+    if _temporary_files.get() is not None:
+        yield
+        return
+    files = {}
+    token = _temporary_files.set(files)
+    try:
+        with launch_checkpoint_pin():
+            yield
+    finally:
+        _temporary_files.reset(token)
+        for path, generation in files.items():
+            _release_cached_file(path, generation)
+
+
+def wave_input_key(source, path):
+    src = Path(source)
+    if is_nas_path(path):
+        rows = _source_manifest([(src.name, path, *_stat_sig(path))])
+        return _source_cache_key(path, False, rows)
+    if path.parent.parent == _local_cache_root() / "entries":
+        return path.parent.name.rsplit("_", 1)[-1]
+    return None
+
+
+def _release_cached_file(path, generation):
+    try:
+        root = _local_cache_root()
+        entry = path.parent
+        meta = root / "meta"
+        locks = root / ".locks"
+        if (entry.parent != root / "entries" or entry.parent.is_symlink()
+                or meta.is_symlink() or locks.is_symlink()):
+            return
+        key = entry.name.rsplit("_", 1)[-1]
+        if not re.fullmatch(r"[0-9a-f]{20}", key):
+            return
+        with _key_lock(locks / "allocation.lock", timeout_s=0.5):
+            with _key_lock(locks / f"{key}.lock", nonblocking=True) as acquired:
+                if not acquired or entry.is_symlink() or path.is_symlink() or _has_live_pin(meta, key):
+                    return
+                ready = meta / f"{key}.ready.json"
+                if ready.is_symlink() or not ready.is_file():
+                    return
+                doc = json.loads(ready.read_text(encoding="utf-8"))
+                if (not isinstance(doc, dict) or doc.get("key") != key or doc.get("is_dir") is not False
+                        or doc.get("temporary_owner") != _temporary_owner or doc.get("temporary_id") != generation):
+                    return
+                source = doc.get("src")
+                if not isinstance(source, str) or entry != _cache_entry(root, Path(source), key):
+                    return
+                path.unlink(missing_ok=True)
+                ready.unlink(missing_ok=True)
+                (meta / f"{key}.last_used").unlink(missing_ok=True)
+                entry.rmdir()
+    except (OSError, ValueError, CkptStageError):
+        return
+
+
 def _pin_entry_for_pid(meta_root: Path, key: str) -> None:
     meta_root.mkdir(parents=True, exist_ok=True)
     pid = os.getpid()
@@ -735,7 +799,9 @@ def _write_ready(ready_path: Path, key: str, record: dict) -> None:
         temp.unlink(missing_ok=True)
 
 
-def _stage(path: Union[str, Path], *, force: bool = False, prepare_resume: bool = False, stop=None) -> Path:
+def _stage(
+    path: Union[str, Path], *, force: bool = False, prepare_resume: bool = False, stop=None, expected_file_key=None
+) -> Path:
     _check_stop(stop)
     src_in = Path(path).expanduser()
     if src_in.is_symlink() and not src_in.exists():
@@ -799,8 +865,11 @@ def _stage(path: Union[str, Path], *, force: bool = False, prepare_resume: bool 
     meta_root.mkdir(parents=True, exist_ok=True)
     manifest_rows = _source_manifest(files)
     key = _source_cache_key(src_real, is_dir, manifest_rows)
+    if expected_file_key is not None and key != expected_file_key:
+        raise RuntimeError("VLAct source changed between Slow and CSDW")
     target_dir = _cache_entry(cache_root, src_real, key)
     result_path = target_dir if is_dir else (target_dir / src_in.name)
+    temporary = None if is_dir else _temporary_files.get()
     ready_p = meta_root / f"{key}.ready.json"
     rejected_p = meta_root / f"{key}.rejected.json"
     lock_p = cache_root / ".locks" / f"{key}.lock"
@@ -840,6 +909,8 @@ def _stage(path: Union[str, Path], *, force: bool = False, prepare_resume: bool 
                 files_ok = False
             if files_ok:
                 _pin_cache_hit(cache_root, key)
+                if temporary is not None and ready_doc.get("temporary_owner") == _temporary_owner and ready_doc.get("temporary_id"):
+                    temporary[result_path] = ready_doc["temporary_id"]
                 return result_path
         if _has_live_pin(meta_root, key):
             raise CkptStageError(f"Cannot replace active checkpoint entry: {key}")
@@ -995,6 +1066,10 @@ def _stage(path: Union[str, Path], *, force: bool = False, prepare_resume: bool 
             if prepare_resume or prepared_vlm:
                 ready_doc["staged_files"] = _snapshot_staged_resume(target_dir, manifest_rows)
             _check_stop(stop)
+            if temporary is not None:
+                ready_doc["temporary_owner"] = _temporary_owner
+                ready_doc["temporary_id"] = uuid.uuid4().hex
+                temporary[result_path] = ready_doc["temporary_id"]
             _write_ready(ready_p, key, ready_doc)
             _pin_entry_for_pid(meta_root, key)
             if rebuild_rejected:
@@ -1062,7 +1137,7 @@ def _launch_input(path, stop):
 
 
 def stage_ckpt_for_load(
-    path: Union[str, Path], *, force: bool = False, allow_direct_fallback: bool = True, stop=None
+    path: Union[str, Path], *, force: bool = False, allow_direct_fallback: bool = True, stop=None, expected_file_key=None
 ) -> Path:
     def _direct_nas_fallback(reason: object) -> Optional[Path]:
         _check_stop(stop)
@@ -1082,11 +1157,12 @@ def stage_ckpt_for_load(
         return src_real
 
     try:
-        if not force and allow_direct_fallback and _launch_pins.get() is None:
+        if expected_file_key is None and not force and allow_direct_fallback and _launch_pins.get() is None:
             prepared = _launch_input(path, stop)
             if prepared is not None:
                 return prepared
-        result = _stage(path, force=force, prepare_resume=not allow_direct_fallback, stop=stop)
+        result = _stage(path, force=force, prepare_resume=not allow_direct_fallback, stop=stop,
+                        expected_file_key=expected_file_key)
         if not allow_direct_fallback and is_nas_path(result):
             raise CkptStageError("Refusing direct NAS checkpoint loading when local staging is required")
         return result

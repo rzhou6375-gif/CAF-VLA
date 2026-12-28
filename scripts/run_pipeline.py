@@ -1652,7 +1652,20 @@ def lock_winner(root):
     write_json(lock, doc)
 
 
+def _run_feature_pair(recipe, kind, run, *, wrist=True):
+    from caf_vla.ckpt_io import temporary_checkpoint_inputs
+
+    outputs = []
+    with temporary_checkpoint_inputs():
+        for cmd in recipe.caches(kind, 42, wrist=wrist):
+            run(cmd)
+            outputs.extend(command_artifacts(cmd, recipe.robot))
+    return outputs
+
+
 def benchmark_train(r, portfolio, include_csdw, track, sync, run):
+    from caf_vla.ckpt_io import temporary_checkpoint_inputs
+
     portfolio = _norm_portfolio(portfolio)
     _soft_require_space(
         r.root,
@@ -1667,8 +1680,7 @@ def benchmark_train(r, portfolio, include_csdw, track, sync, run):
     cmd_fresh_train = r.fast(primary_cand, 42, r.out / "cmd_fresh", kind="cmd")
     cmd_stale_train = r.fast(primary_cand, 42, r.out / "cmd_stale_trained", kind="cmd", feedback_mode="stale")
     if not (run.ready(a2_cmd) and run.ready(cmd_fresh_train) and run.ready(cmd_stale_train)):
-        for cmd in r.caches("cmd", 42, wrist=not (run.ready(cmd_fresh_train) and run.ready(cmd_stale_train))):
-            run(cmd)
+        _run_feature_pair(r, "cmd", run, wrist=not (run.ready(cmd_fresh_train) and run.ready(cmd_stale_train)))
     run(a2_cmd)
     run(cmd_fresh_train)
     run(cmd_stale_train)
@@ -1724,11 +1736,14 @@ def benchmark_train(r, portfolio, include_csdw, track, sync, run):
         r.diag_parity(primary_fast),
     ]
     if not all(run.ready(cmd) for cmd in (*motion_cmds, *post_cmds)):
-        for cmd in r.caches("motion", 42):
-            run(cmd)
-    for cmd in (*motion_cmds, *post_cmds):
+        _run_feature_pair(r, "motion", run)
+    for cmd in motion_cmds:
         run(cmd)
         outs.extend(command_artifacts(cmd, r.robot))
+    with temporary_checkpoint_inputs():
+        for cmd in post_cmds:
+            run(cmd)
+            outs.extend(command_artifacts(cmd, r.robot))
     archive_subs = ("cand", "no_wrist", "ungated", "grip_head", "caf_stale_trained", "tr16", "single_qr1", "live_kv", "motion_rpred")
     if r.rc:
         archive_subs = (*archive_subs, "zero_ctx")
@@ -2295,6 +2310,36 @@ def heartbeat(queue, sync, event, prune):
 
 @contextlib.contextmanager
 def _local_slow_models(queue, provenance):
+    from contextvars import copy_context
+    from caf_vla.ckpt_io import is_nas_path, temporary_checkpoint_inputs, wave_input_key
+
+    original = queue.env
+    wave = copy_context()
+    inputs = contextlib.ExitStack()
+    temporary = original.get("CAF_LOCAL_FAST_TRAIN") == "1"
+    try:
+        if temporary:
+            wave.run(inputs.enter_context, temporary_checkpoint_inputs())
+        child = _prepare_local_models(queue, provenance, wave)
+        queue.env = child
+
+        def enter_fast():
+            path = Path(child["CAF_VLACT_CKPT"])
+            if temporary and not child.get("CAF_VERIFIED_BACKBONE") and not is_nas_path(path):
+                source = original["CAF_VLACT_CKPT"]
+                key = wave_input_key(source, path)
+                if key:
+                    child["CAF_VLACT_CKPT"] = source
+                    child["CAF_RELOAD_VLACT"] = key
+            wave.run(inputs.close)
+
+        yield enter_fast
+    finally:
+        queue.env = original
+        wave.run(inputs.close)
+
+
+def _prepare_local_models(queue, provenance, wave):
     from concurrent.futures import ThreadPoolExecutor, as_completed
     from caf_vla.ckpt_io import is_nas_path, stage_ckpt_for_load
     from scripts.prepare_slow_backbone import verified_bundle
@@ -2319,7 +2364,7 @@ def _local_slow_models(queue, provenance):
     else:
         with ThreadPoolExecutor(max_workers=2) as pool:
             pending = {pool.submit(prepare, qwen): "CAF_BASE_VLM",
-                       pool.submit(prepare, vlact): "CAF_VLACT_CKPT"}
+                       pool.submit(wave.run, prepare, vlact): "CAF_VLACT_CKPT"}
             try:
                 local = {pending[f]: f.result() for f in as_completed(pending)}
             except BaseException:
@@ -2339,12 +2384,9 @@ def _local_slow_models(queue, provenance):
     direct = [path for path in local.values() if is_nas_path(path)]
     if direct:
         child["CAF_DIRECT_INPUTS"] = json.dumps(direct)
-    queue.env = child
-    try:
-        print(f"[PERF] phase=local_models_ready prepared={int(bundle is not None)} qwen={local['CAF_BASE_VLM']}", flush=True)
-        yield
-    finally:
-        queue.env = original
+    child.pop("CAF_RELOAD_VLACT", None)
+    print(f"[PERF] phase=local_models_ready prepared={int(bundle is not None)} qwen={local['CAF_BASE_VLM']}", flush=True)
+    return child
 
 
 def _stage_slow_models(args, queue, local_fast):
@@ -2943,7 +2985,7 @@ def _resolve_train_only_schedule(
     return fast_schedule, rc_job_widths
 
 
-def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verified_launch=None):
+def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verified_launch=None, enter_fast=None):
     from functools import partial
 
     root = queue.root
@@ -3184,6 +3226,8 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
                         width,
                         after=(lambda _: sync.request_sweep(queue, prune)) if sync.primary else None,
                     )
+    if args.train_only and enter_fast is not None:
+        enter_fast()
     if args.eval_deferred:
         missing = []
         for r in recipes.values():
@@ -3311,11 +3355,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
             need_any = any(not cc.ready(c) for c in cmd_cmds_map.values())
             need_wrist = any(not cc.ready(c) for k, c in cmd_cmds_map.items() if k != "a2c2")
             if need_any:
-                outs = []
-                for c in r_rc.caches("cmd", 42, wrist=need_wrist):
-                    cc(c)
-                    outs.extend(command_artifacts(c, r_rc.robot))
-                return outs
+                return _run_feature_pair(r_rc, "cmd", cc, wrist=need_wrist)
             outs = []
             for c in cmd_cmds_map.values():
                 outs.extend(command_artifacts(c, r_rc.robot))
@@ -3325,11 +3365,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
             cc = CompletedCommands(r_rc, run)
             all_m42 = (*m42_cmds.values(), *post_cmds_map.values())
             if not all(cc.ready(c) for c in all_m42):
-                outs = []
-                for c in r_rc.caches("motion", 42, wrist=True):
-                    cc(c)
-                    outs.extend(command_artifacts(c, r_rc.robot))
-                return outs
+                return _run_feature_pair(r_rc, "motion", cc, wrist=True)
             outs = []
             for c in all_m42:
                 outs.extend(command_artifacts(c, r_rc.robot))
@@ -3635,11 +3671,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
                 need_any = any(not cc.ready(c) for c in cmd_cmds_map.values())
                 need_wrist = any(not cc.ready(c) for k, c in cmd_cmds_map.items() if k != "a2c2")
                 if need_any:
-                    outs = []
-                    for c in r_rc.caches("cmd", 42, wrist=need_wrist):
-                        cc(c)
-                        outs.extend(command_artifacts(c, r_rc.robot))
-                    return outs
+                    return _run_feature_pair(r_rc, "cmd", cc, wrist=need_wrist)
                 outs = []
                 for c in cmd_cmds_map.values():
                     outs.extend(command_artifacts(c, r_rc.robot))
@@ -3649,11 +3681,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
                 cc = CompletedCommands(r_rc, run)
                 all_m42 = (*m42_cmds.values(), *post_cmds_map.values())
                 if not all(cc.ready(c) for c in all_m42):
-                    outs = []
-                    for c in r_rc.caches("motion", 42, wrist=True):
-                        cc(c)
-                        outs.extend(command_artifacts(c, r_rc.robot))
-                    return outs
+                    return _run_feature_pair(r_rc, "motion", cc, wrist=True)
                 outs = []
                 for c in all_m42:
                     outs.extend(command_artifacts(c, r_rc.robot))
@@ -5531,8 +5559,9 @@ def main(argv=None):
             if offline_packs and not shared_inputs:
                 check_training_asset_snapshot(asset_snapshot, stop=_AssetStop(queue))
             stage_models = _stage_slow_models(args, queue, local_fast)
-            with _local_slow_models(queue, saved_prov) if stage_models else contextlib.nullcontext():
-                run_experiment(args, recipes, queue, sync, data, recipes_ready=recipes_ready, verified_launch=verified_launch)
+            with (_local_slow_models(queue, saved_prov) if stage_models else contextlib.nullcontext()) as enter_fast:
+                run_experiment(args, recipes, queue, sync, data, recipes_ready=recipes_ready,
+                               verified_launch=verified_launch, enter_fast=enter_fast)
             post_cancel_st = _check_cancel_with_grace(unknown_grace_s)
             if post_cancel_st == "unknown":
                 raise _CancelStateUnknownError(errno.EIO, "Unable to verify cluster cancel state after work")

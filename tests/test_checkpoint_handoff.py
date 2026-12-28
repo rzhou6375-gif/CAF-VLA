@@ -332,3 +332,194 @@ print('finished', flush=True)
             first_release.touch()
             second_release.touch()
             second_continue.set()
+
+
+def test_feature_pair_reuses_then_releases_slow_copy(cache_setup, monkeypatch, tmp_path):
+    from scripts import run_pipeline as pipeline
+
+    recipe = pipeline.Recipe(cache_setup.nas, tmp_path, "Stack_D1", 6000, "7d", 2, "Panda")
+    source = recipe.ckpt("cmd")
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"slow")
+    copy = Mock(wraps=ckpt_io._copy_one_file)
+    monkeypatch.setattr(ckpt_io, "_copy_one_file", copy)
+    paths = []
+
+    def run(cmd):
+        code = """
+from caf_vla import ckpt_io
+from pathlib import Path
+import sys
+p = ckpt_io.stage_ckpt_for_load(sys.argv[sys.argv.index('--ckpt_path') + 1])
+assert p.read_bytes() == b'slow'
+"""
+        child = child_command(cmd.module, cmd.args, code)
+        cluster.run_streaming(child, cache_setup.env, tmp_path / "cache.log", threading.Event())
+        local, = (cache_setup.cache / "entries").glob("*/*.pt")
+        paths.append(local)
+        assert launch_pin(cache_setup.cache, local).exists()
+
+    pipeline._run_feature_pair(recipe, "cmd", run)
+    assert len(paths) == 2 and paths[0] == paths[1]
+    assert copy.call_count == 1 and not paths[0].exists()
+    assert source.read_bytes() == b"slow"
+
+
+@pytest.mark.parametrize("case", ["normal", "failed", "cancel", "direct", "resnet"])
+def test_fast_releases_only_its_own_inputs(cache_setup, monkeypatch, tmp_path, case):
+    nas, cache, env = cache_setup.nas, cache_setup.cache, cache_setup.env
+    other = nas / "shared.pt"
+    other.write_bytes(b"shared")
+    shared = ckpt_io.stage_ckpt_for_load(other)
+    assert ckpt_io.unpin_ckpt_for_pid(shared)
+    source = nas / "fast.pt"
+    source.write_bytes(b"weight")
+    stop = threading.Event()
+    if case == "direct":
+        monkeypatch.setenv("CAF_LOCAL_CKPT_MAX_GB", "0.000000001")
+    module = "caf_vla.train_stage2_fast"
+    args = ("--reference_fast", str(source))
+    if case == "resnet":
+        module = "caf_vla.a2c2_adapter"
+        args = ()
+    env = dict(env, CAF_RESNET18_CKPT=str(source))
+    cmd = child_command(module, args)
+    original = cmd.argv
+
+    def argv(child_env):
+        if case == "direct":
+            assert str(source) in json.loads(child_env["CAF_DIRECT_INPUTS"])
+        else:
+            local = Path(json.loads(child_env["CAF_PREPARED_INPUTS"])[str(source)])
+            assert local.read_bytes() == b"weight"
+        if case == "cancel":
+            stop.set()
+        if case == "failed":
+            return [sys.executable, "-c", "raise SystemExit(7)"]
+        return original(child_env)
+
+    cmd.argv = argv
+    def launch():
+        cluster.run_streaming(cmd, env, tmp_path / "input.log", stop)
+    if case in ("cancel", "failed"):
+        with pytest.raises(InterruptedError if case == "cancel" else RuntimeError):
+            launch()
+    else:
+        launch()
+    assert list((cache / "entries").glob("*/*.pt")) == [shared]
+    assert shared.read_bytes() == b"shared" and source.read_bytes() == b"weight"
+
+
+@pytest.mark.parametrize("case", ["ordinary", "generation", "other_owner", "busy", "unreadable"])
+def test_temporary_release_preserves_uncertain_entries(cache_setup, case):
+    from contextlib import ExitStack
+
+    source = cache_setup.nas / "input.pt"
+    source.write_bytes(b"value")
+    with ExitStack() as locks:
+        with ckpt_io.temporary_checkpoint_inputs():
+            local = ckpt_io.stage_ckpt_for_load(source)
+            key = local.parent.name.rsplit("_", 1)[-1]
+            ready = cache_setup.cache / "meta" / f"{key}.ready.json"
+            if case == "ordinary":
+                from contextvars import Context
+                assert Context().run(ckpt_io.stage_ckpt_for_load, source) == local
+            elif case == "busy":
+                locks.enter_context(ckpt_io._key_lock(cache_setup.cache / ".locks" / f"{key}.lock"))
+            elif case == "unreadable":
+                ready.write_bytes(b"{")
+            else:
+                record = json.loads(ready.read_text())
+                record["temporary_id" if case == "generation" else "temporary_owner"] = "someone-else"
+                ready.write_text(json.dumps(record))
+        assert local.read_bytes() == source.read_bytes() == b"value"
+        if case == "other_owner":
+            with ckpt_io.temporary_checkpoint_inputs():
+                assert ckpt_io.stage_ckpt_for_load(source) == local
+            assert local.is_file()
+
+
+def test_fast_concurrent_last_user(cache_setup):
+    source = cache_setup.nas / "active.pt"
+    source.write_bytes(b"active")
+    both = threading.Barrier(2, timeout=10)
+    first_done = threading.Event()
+
+    def job(index):
+        with ckpt_io.temporary_checkpoint_inputs():
+            local = ckpt_io.stage_ckpt_for_load(source)
+            both.wait()
+            if index:
+                assert first_done.wait(10)
+                assert local.read_bytes() == b"active"
+        if not index:
+            first_done.set()
+        return local
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        a, b = workers.map(job, [0, 1])
+    assert a == b and not b.exists()
+    assert source.read_bytes() == b"active"
+
+
+@pytest.mark.parametrize("case", ["regular", "warm", "small", "replaced", "local", "other_cache", "invalid", "overlap"])
+def test_slow_fast_csdw_local_weights(cache_setup, monkeypatch, case):
+    from contextlib import ExitStack
+    from scripts import run_pipeline as pipeline
+
+    nas, cache = cache_setup.nas, cache_setup.cache
+    qwen = nas / "qwen"
+    qwen.mkdir()
+    (qwen / "config.json").write_bytes(b"{}")
+    vlact = nas / "VLAct.pt"
+    vlact.write_bytes(b"one")
+    original = dict(cache_setup.env, CAF_BASE_VLM=str(qwen), CAF_VLACT_CKPT=str(vlact))
+    if case == "warm":
+        warm = ckpt_io.stage_ckpt_for_load(vlact)
+        assert ckpt_io.unpin_ckpt_for_pid(warm)
+    queue = SimpleNamespace(env=original, stop=threading.Event())
+    if case == "invalid":
+        with pytest.raises(ValueError, match="VLAct size"):
+            with pipeline._local_slow_models(queue, {"weight_file_sizes": {pipeline.VLACT: 4}}):
+                pytest.fail("entered with wrong weights")
+        assert not list((cache / "entries").glob("*/VLAct.pt"))
+        assert queue.env is original
+        return
+    with pipeline._local_slow_models(queue, {}) as enter_fast:
+        old = Path(queue.env["CAF_VLACT_CKPT"])
+        base = Path(queue.env["CAF_BASE_VLM"])
+        assert old.read_bytes() == b"one" and old != vlact
+        if case == "overlap":
+            other = SimpleNamespace(env=original, stop=threading.Event())
+            with pipeline._local_slow_models(other, {}) as release_other:
+                assert Path(other.env["CAF_VLACT_CKPT"]) == old
+                release_other()
+                assert old.is_file()
+        enter_fast()
+        assert (base / "config.json").is_file()
+        assert old.exists() == (case == "warm")
+        assert Path(queue.env["CAF_VLACT_CKPT"]) == vlact
+        cmd = child_command("caf_vla.train_stage1_slow", ())
+        if case == "small":
+            monkeypatch.setenv("CAF_LOCAL_CKPT_MAX_GB", "0.000000001")
+        if case in ("replaced", "local", "other_cache"):
+            new = (cache.parent if case == "local" else nas) / "new.pt"
+            new.write_bytes(b"two")
+            if case == "replaced":
+                os.replace(new, vlact)
+            else:
+                target = ckpt_io.stage_ckpt_for_load(new) if case == "other_cache" else new
+                queue.env["CAF_SOURCE_VLACT"] = str(target)
+            monkeypatch.setattr(ckpt_io, "_copy_one_file", Mock(side_effect=AssertionError("changed input copied")))
+            with ExitStack() as stack, pytest.raises(RuntimeError, match="VLAct source changed"):
+                cluster._prepare_command_checkpoints(cmd, queue.env, queue.stop, stack)
+            return
+        with ExitStack() as stack:
+            env = cluster._prepare_command_checkpoints(cmd, queue.env, queue.stop, stack)
+            active = Path(env["CAF_VLACT_CKPT"])
+            assert active.read_bytes() == b"one"
+            assert (active == vlact) == (case == "small")
+            if case == "small":
+                assert str(vlact) in json.loads(env["CAF_DIRECT_INPUTS"])
+    assert queue.env is original
+    assert vlact.read_bytes() == b"one"
