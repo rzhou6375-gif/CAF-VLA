@@ -1693,6 +1693,9 @@ def run_streaming(command, env, log, cancelled):
     try:
         if cancelled.is_set():
             raise InterruptedError(command.module)
+        slow = command.module == "caf_vla.train_stage1_slow"
+        if slow:
+            print(f"[PERF] phase=slow_spawn task={log.stem} ranks={command.ranks}", flush=True)
         proc = subprocess.Popen(
             command.argv(env),
             env=env,
@@ -1717,6 +1720,9 @@ def run_streaming(command, env, log, cancelled):
                     for line in proc.stdout:
                         last_io_t[0] = time.monotonic()
                         txt = redact(line)
+                        if slow and txt.startswith("[PERF] phase="):
+                            with contextlib.suppress(OSError, ValueError):
+                                print(f"[{log.stem}] {txt.rstrip()}", flush=True)
                         try:
                             out.write(txt)
                             out.flush()

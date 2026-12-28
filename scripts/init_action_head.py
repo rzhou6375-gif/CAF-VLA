@@ -53,6 +53,14 @@ def verify_init_payload(payload, config_sha256, seed):
     return meta
 
 
+def build_seeded_framework(cfg, seed):
+    from accelerate.utils import set_seed
+    from starVLA.model.framework.base_framework import build_framework
+
+    set_seed(int(seed))
+    return build_framework(cfg)
+
+
 def main() -> None:
     enforce_strict_fp32_no_tf32()
     parser = argparse.ArgumentParser()
@@ -79,9 +87,7 @@ def main() -> None:
         return
     if args.starvla_root not in sys.path:
         sys.path.insert(0, args.starvla_root)
-    from accelerate.utils import set_seed
     from omegaconf import OmegaConf
-    from starVLA.model.framework.base_framework import build_framework
     from starVLA.model.framework.share_tools import apply_config_compat
     from caf_vla.starvla_slow import compute_module_state_sha256
 
@@ -92,8 +98,7 @@ def main() -> None:
         int(cfg.framework.action_model.state_dim) == 11
     ), f"Expected single-task state_dim=11, got {cfg.framework.action_model.state_dim}!"
     cfg.framework.qwenvl.base_vlm = str(stage_ckpt_for_load(cfg.framework.qwenvl.base_vlm))
-    set_seed(int(args.seed))
-    qwen_groot = build_framework(cfg)
+    qwen_groot = build_seeded_framework(cfg, args.seed)
     sha = compute_module_state_sha256(qwen_groot.action_model)
     sd = {k: v.detach().cpu() for k, v in qwen_groot.action_model.state_dict().items()}
     pt_sha = _state_dict_sha256(sd)

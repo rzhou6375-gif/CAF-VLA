@@ -1,4 +1,5 @@
 from __future__ import annotations
+import errno
 import gc
 import os
 import pickle
@@ -207,6 +208,21 @@ def _compute_file_sha256(path: str, chunk_mb: int = 8) -> str:
     return h.hexdigest()
 
 
+def _load_vlact_weights(path):
+    if os.environ.get("CAF_LOCAL_FAST_TRAIN") == "1":
+        try:
+            return torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+        except OSError as exc:
+            if exc.errno not in {errno.ENOSYS, errno.EOPNOTSUPP, errno.ENODEV, errno.EINVAL}:
+                raise
+        except (TypeError, RuntimeError) as exc:
+            reason = str(exc).lower()
+            if "mmap" not in reason and "unable to map" not in reason:
+                raise
+        print("[PERF] phase=vlact_mmap_unavailable", flush=True)
+    return torch.load(path, map_location="cpu", weights_only=True)
+
+
 def load_vlact_shared_backbone(
     qwen_groot: nn.Module, ckpt_path: str, expected_sha256: Optional[str] = None
 ) -> Dict[str, object]:
@@ -217,7 +233,7 @@ def load_vlact_shared_backbone(
         if os.stat(ckpt_path).st_size <= 0:
             raise ValueError("Empty VLAct checkpoint")
         try:
-            raw = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+            raw = _load_vlact_weights(ckpt_path)
         except pickle.UnpicklingError:
             if not expected_sha256:
                 raise

@@ -199,3 +199,99 @@ def test_slow_forward_lowdim_transfers_match_blocking(monkeypatch, valid_mask, w
     actual = run(force_blocking=False)
     assert transfer_flags == [True] * (2 + int(valid_mask) + int(weight_key is not None))
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dim", [7, 12])
+def test_inline_head_publication_matches_seed_and_preserves_winner(tmp_path, monkeypatch, dim):
+    import errno
+    import json
+    import sys
+    from caf_vla import train_stage1_slow as train
+
+    def build(cfg):
+        torch.nn.Linear(9, 9)
+        return SimpleNamespace(action_model=torch.nn.Linear(11, cfg.action_dim))
+
+    monkeypatch.setitem(sys.modules, "accelerate.utils", SimpleNamespace(set_seed=torch.manual_seed))
+    monkeypatch.setitem(sys.modules, "starVLA.model.framework.base_framework", SimpleNamespace(build_framework=build))
+    monkeypatch.setenv("CAF_CANCEL_FILE", str(tmp_path / "cancel.json"))
+    cfg = SimpleNamespace(action_dim=dim)
+    torch.manual_seed(42)
+    original = build(cfg).action_model
+    model = init_action_head.build_seeded_framework(cfg, 42).action_model
+    path = tmp_path / "init" / "shared.pt"
+    expected = dict(seed=42, state_dim=11, action_dim=dim)
+
+    def unsupported(*args):
+        raise OSError(errno.ENOSYS, "hardlink unavailable")
+
+    monkeypatch.setattr(train.os, "link", unsupported)
+    replace = train.os.replace
+    def ambiguous_replace(src, dst):
+        replace(src, dst)
+        if dst == path and dim == 12:
+            raise OSError(errno.EIO, "committed before reply")
+
+    monkeypatch.setattr(train.os, "replace", ambiguous_replace)
+    train._publish_initial_head(path, model, expected, "cfg")
+    restored = build(cfg).action_model
+    train._load_initial_head(path, restored, expected, "cfg", True)
+    assert _legacy_module_digest(restored) == _legacy_module_digest(original)
+    train._publish_initial_head(path, build(cfg).action_model, expected, "cfg")
+    assert "state_sha256" not in expected
+    saved = torch.load(path, map_location="cpu", weights_only=True)
+    meta = init_action_head.verify_init_payload(saved, "cfg", 42)
+    assert meta == json.loads(path.with_suffix(".meta.json").read_text())
+    assert meta["state_sha256"] == _legacy_module_digest(original)
+    assert meta["pt_state_sha256"] == _legacy_payload_digest(original.state_dict())
+    assert not list(path.parent.glob("*.tmp"))
+
+
+@pytest.mark.parametrize("kind", ["mmap", "old", "unsupported", "io_error"])
+def test_fast_vlact_mmap_keeps_safe_loader(tmp_path, monkeypatch, kind):
+    import errno
+    monkeypatch.setenv("CAF_LOCAL_FAST_TRAIN", "1")
+    path = tmp_path / "test.pt"
+    tensor = torch.arange(45, dtype=torch.bfloat16)
+    torch.save({"base": tensor}, path, _use_new_zipfile_serialization=kind != "old")
+    calls = []
+    load = torch.load
+
+    def observe(path, **kw):
+        assert kw["weights_only"] is True and kw["map_location"] == "cpu"
+        calls.append(kw.get("mmap", False))
+        if calls[-1] and kind in {"unsupported", "io_error"}:
+            raise OSError(errno.ENOSYS if kind == "unsupported" else errno.EIO, "io")
+        return load(path, **kw)
+
+    monkeypatch.setattr(torch, "load", observe)
+    if kind == "io_error":
+        with pytest.raises(OSError, match="io"):
+            starvla_slow._load_vlact_weights(path)
+    else:
+        assert torch.equal(tensor, starvla_slow._load_vlact_weights(path)["base"])
+    assert calls == ([True, False] if kind in {"old", "unsupported"} else [True])
+
+
+def test_fresh_timeout_is_separate_from_training(monkeypatch):
+    from scripts import run_pipeline as pipeline
+
+    monkeypatch.delenv("CAF_STARTUP_TIMEOUT_S", raising=False)
+    monkeypatch.setenv("CAF_FRESH_INPUTS", "1")
+    assert pipeline._startup_timeout() == 600
+    monkeypatch.setenv("CAF_STARTUP_TIMEOUT_S", "37")
+    assert pipeline._startup_timeout() == 37
+    monkeypatch.setenv("CAF_FRESH_INPUTS", "0")
+    assert pipeline._startup_timeout() is None
+
+
+def test_fresh_explicit_attempt_does_not_inherit_worker_suffix(monkeypatch):
+    from scripts import run_pipeline as pipeline
+
+    monkeypatch.setenv("CAF_FRESH_INPUTS", "1")
+    monkeypatch.setenv("ARNOLD_ATTEMPT_ID", "different-worker")
+    monkeypatch.setenv("ACTIONSKETCH_ATTEMPT_UUID", "a" * 32)
+    monkeypatch.delenv("CAF_ATTEMPT_ID", raising=False)
+    assert pipeline._current_job_id() == "a" * 32
+    monkeypatch.setenv("CAF_ATTEMPT_ID", "shared")
+    assert pipeline._current_job_id() == "shared"

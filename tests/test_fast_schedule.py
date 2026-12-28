@@ -404,7 +404,9 @@ def _make_fake_run_attempt(root):
 
 
 @pytest.mark.parametrize("fast_env,exp_fast,exp_rc_w", [("1", True, 8), ("0", False, 4)])
-def test_run_experiment_train_only_fast_schedule_and_fallback(tmp_path, monkeypatch, fast_env, exp_fast, exp_rc_w):
+@pytest.mark.parametrize("fresh", [False, True])
+def test_run_experiment_train_only_fast_schedule_and_fallback(tmp_path, monkeypatch, fast_env, exp_fast, exp_rc_w, fresh):
+    monkeypatch.setenv("CAF_FRESH_INPUTS", "1" if fresh else "0")
     monkeypatch.setenv("CAF_FAST_SCHEDULE", fast_env)
     monkeypatch.setattr(pipeline, "require_space", lambda *a, **k: None)
     monkeypatch.setattr(cluster, "slot_env", lambda ids, slot, base=None: {"CUDA_VISIBLE_DEVICES": ",".join(ids), "SLOT": str(slot)})
@@ -458,6 +460,7 @@ def test_run_experiment_train_only_fast_schedule_and_fallback(tmp_path, monkeypa
         rc_mode="rc24",
         rc_action_mode="12d",
         rc_include_csdw=True,
+        local_only=fresh,
         train_only=True,
         eval_deferred=False,
         smoke=False,
@@ -481,6 +484,7 @@ def test_run_experiment_train_only_fast_schedule_and_fallback(tmp_path, monkeypa
     monkeypatch.setattr(q, "run_mixed", _spy_mixed)
     pipeline.run_experiment(args, recipes, q, sync, tmp_path)
 
+    assert (q.control / "heads").exists() is not fresh
     man = read_json(root / "train_only_manifest.json")
     assert man["fast_schedule"] is exp_fast
     assert man["rc_slow_width"] == exp_rc_w

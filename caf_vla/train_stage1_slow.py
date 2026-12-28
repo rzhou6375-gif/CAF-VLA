@@ -31,7 +31,9 @@ try:
 except Exception:
     pass
 from caf_vla.ckpt_io import is_nas_path, reject_staged_resume, stage_ckpt_for_load
-from scripts.init_action_head import _file_sha256, _state_dict_sha256, verify_init_payload
+from scripts.init_action_head import (
+    _file_sha256, _state_dict_sha256, build_seeded_framework, verify_init_payload,
+)
 from caf_vla.precision import enforce_strict_fp32_no_tf32
 from caf_vla.data_pack import MimicGenStage1Dataset
 from caf_vla.starvla_slow import (
@@ -1826,6 +1828,57 @@ def _save_with_digest(payload, path):
     return final_hash.hexdigest()
 
 
+def _publish_initial_head(path, model, expected, config_sha):
+    from scripts.cluster import current_cancel_file, job_fence, write_json
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+    meta = dict(expected, config_sha256=config_sha, state_sha256=compute_module_state_sha256(model),
+                pt_state_sha256=_state_dict_sha256(state))
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+
+    def publish():
+        with job_fence():
+            if path.exists():
+                return
+            if current_cancel_file() is not None:
+                os.replace(tmp, path)
+            else:
+                try:
+                    os.link(tmp, path)
+                except FileExistsError:
+                    return
+                except OSError as exc:
+                    if exc.errno not in {errno.ENOSYS, errno.EOPNOTSUPP, errno.EXDEV, errno.EPERM, errno.EMLINK, errno.EINVAL}:
+                        raise
+                    if path.exists():
+                        return
+                    os.replace(tmp, path)
+            write_json(path.with_suffix(".meta.json"), meta)
+
+    try:
+        torch.save({"__caf_init_meta__": meta, "state_dict": state}, tmp)
+        _retry_resume_io(publish)
+    finally:
+        _retry_resume_io(tmp.unlink, missing_ok=True)
+
+
+def _load_initial_head(path, model, expected, config_sha, primary):
+    from scripts.cluster import job_fence, write_json
+
+    raw = _retry_resume_read(lambda: torch.load(stage_ckpt_for_load(path), map_location="cpu", weights_only=True))
+    if not isinstance(raw, dict) or "__caf_init_meta__" not in raw:
+        raise ValueError("Refusing an unverified action initialization")
+    meta = verify_init_payload(raw, config_sha, expected["seed"])
+    for key, value in expected.items():
+        if meta.get(key) != value:
+            raise ValueError(f"INIT PROVENANCE MISMATCH on '{key}' in {path}")
+    model.load_state_dict(raw["state_dict"], strict=True)
+    if primary and not path.with_suffix(".meta.json").exists():
+        write_json(path.with_suffix(".meta.json"), meta, fence=job_fence)
+    return meta
+
+
 def main() -> None:
     launch_start = time.perf_counter()
     from scripts.cluster import job_fence
@@ -1898,9 +1951,15 @@ def main() -> None:
     cfg = apply_config_compat(OmegaConf.load(args.config_yaml))
     if os.environ.get("CAF_BASE_VLM"):
         cfg.framework.qwenvl.base_vlm = os.environ["CAF_BASE_VLM"]
+    cfg.framework.qwenvl.base_vlm = str(stage_ckpt_for_load(cfg.framework.qwenvl.base_vlm))
+    inline_init = (args.init_action_head_ckpt and os.environ.get("CAF_FRESH_INPUTS") == "1"
+                   and os.environ.get("CAF_LOCAL_FAST_TRAIN") == "1")
+    if inline_init:
+        from copy import deepcopy
+
+        init_cfg = deepcopy(cfg)
     if os.environ.get("CAF_VLACT_CKPT") and args.vlact_pretrained_ckpt is None:
         cfg.framework.vlact_pretrained_ckpt = os.environ["CAF_VLACT_CKPT"]
-    cfg.framework.qwenvl.base_vlm = str(stage_ckpt_for_load(cfg.framework.qwenvl.base_vlm))
     if cfg.eval.get("allow_tf32", False) is not False or cfg.framework.qwenvl.attn_implementation != "sdpa":
         raise ValueError("Unsupported precision or attention configuration")
     assert "CoT_prompt" not in cfg.datasets.vla_data, "Forbidden CoT_prompt detected in YAML!"
@@ -2059,6 +2118,8 @@ def main() -> None:
         cfg.trainer.learning_rate.action_model_trunk = float(lr_dit_trunk)
     if wd_dit_trunk is not None:
         cfg.trainer.optimizer.weight_decay_dit_trunk = float(wd_dit_trunk)
+    if os.environ.get("RANK", "0") == "0":
+        print(f"[PERF] phase=accelerator_init elapsed_s={time.perf_counter() - launch_start:.2f}", flush=True)
     dl_cfg = DataLoaderConfiguration(dispatch_batches=False)
     ddp_timeout_s = max(5, int(float(os.environ.get("CAF_DDP_TIMEOUT_S", "1800"))))
     pg_kwargs = InitProcessGroupKwargs(timeout=timedelta(seconds=ddp_timeout_s))
@@ -2093,7 +2154,7 @@ def main() -> None:
     set_seed(args.seed)
     out_dir = Path(args.output_dir)
     ckpt_dir = out_dir / "checkpoints"
-    discovery_payload = [None, None, False]
+    discovery_payload = [None, None, False, False]
     if accelerator.is_main_process:
         print(f"[PERF] phase=discover_resume elapsed_s={time.perf_counter() - launch_start:.2f}", flush=True)
         try:
@@ -2118,6 +2179,8 @@ def main() -> None:
                         retire_interrupted_saves(out_dir, protected_slot=found_slot)
                     if found_slot is not None:
                         discovery_payload[0] = str(found_slot)
+                    elif inline_init:
+                        discovery_payload[3] = not _retry_resume_read(Path(args.init_action_head_ckpt).exists)
         except BaseException as exc:
             discovery_payload[1] = f"{type(exc).__name__}: {exc}"
     if dist.is_initialized():
@@ -2130,7 +2193,9 @@ def main() -> None:
         args.resume_from_state_dir = str(discovery_payload[0])
     if accelerator.is_main_process:
         print(f"[PERF] phase=build_model resume={int(bool(args.resume_from_state_dir))} elapsed_s={time.perf_counter() - launch_start:.2f}", flush=True)
-    qwen_groot = build_framework(cfg)
+    qwen_groot = build_seeded_framework(init_cfg, args.seed) if discovery_payload[3] else build_framework(cfg)
+    if accelerator.is_main_process:
+        print(f"[PERF] phase=qwen_loaded elapsed_s={time.perf_counter() - launch_start:.2f}", flush=True)
     enforce_strict_fp32_no_tf32()
     vlact_audit = None
     if vlact_ckpt:
@@ -2140,6 +2205,7 @@ def main() -> None:
             expected_sha256=str(vlact_sha) if vlact_sha else None,
         )
         if accelerator.is_main_process:
+            print(f"[PERF] phase=vlact_loaded elapsed_s={time.perf_counter() - launch_start:.2f}", flush=True)
             print(f"[Stage-1 VLAct Transfer] {json.dumps(vlact_audit)}", flush=True)
     act_hidden_dim = int(
         cfg.framework.action_model.get(
@@ -2158,47 +2224,25 @@ def main() -> None:
     if args.init_action_head_ckpt:
         config_sha = _file_sha256(Path(args.config_yaml))
         init_head_p = Path(args.init_action_head_ckpt)
-        if accelerator.is_main_process and (not init_head_p.exists()):
-            init_head_p.parent.mkdir(parents=True, exist_ok=True)
-            tmp_hp = init_head_p.with_name(
-                f".{init_head_p.name}.{socket.gethostname()}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
-            )
-            payload = {
-                "__caf_init_meta__": expected_init_meta,
-                "state_dict": {k: v.detach().cpu() for k, v in qwen_groot.action_model.state_dict().items()},
-            }
-            expected_init_meta.update(
-                config_sha256=config_sha,
-                state_sha256=compute_module_state_sha256(qwen_groot.action_model),
-                pt_state_sha256=_state_dict_sha256(payload["state_dict"]),
-            )
-            torch.save(payload, tmp_hp)
-            try:
-                os.link(tmp_hp, init_head_p)
-                os.unlink(tmp_hp)
-                print(f"[Stage-1 InitHead] Saved metadata-bound DiT-B init -> {init_head_p}", flush=True)
-            except FileExistsError:
-                os.unlink(tmp_hp)
-            except OSError:
-                if init_head_p.exists():
-                    os.unlink(tmp_hp)
-                else:
-                    os.replace(tmp_hp, init_head_p)
-                    print(f"[Stage-1 InitHead] Saved metadata-bound DiT-B init -> {init_head_p}", flush=True)
-        accelerator.wait_for_everyone()
-        raw_init = torch.load(stage_ckpt_for_load(init_head_p), map_location="cpu", weights_only=True)
-        if isinstance(raw_init, dict) and "__caf_init_meta__" in raw_init:
-            got_meta = verify_init_payload(raw_init, config_sha, args.seed)
-            for mk, mv in expected_init_meta.items():
-                assert (
-                    got_meta.get(mk) == mv
-                ), f"INIT PROVENANCE MISMATCH on '{mk}' in {init_head_p}: file={got_meta.get(mk)} vs expected={mv}! Refusing to overwrite action_model with stale/cross-track init!"
-            head_sd = raw_init["state_dict"]
-        else:
-            raise ValueError("Refusing an unverified action initialization")
-        qwen_groot.action_model.load_state_dict(head_sd, strict=True)
+        init_error = None
         if accelerator.is_main_process:
-            print(f"[Stage-1 InitHead] Loaded verified DiT-B init from {init_head_p}", flush=True)
+            try:
+                if not init_head_p.exists():
+                    if args.resume_from_state_dir or (inline_init and not discovery_payload[3]):
+                        raise FileNotFoundError(f"Missing shared initialization for resume: {init_head_p}")
+                    _publish_initial_head(init_head_p, qwen_groot.action_model, expected_init_meta, config_sha)
+            except Exception as exc:
+                init_error = f"Action init publication failed: {type(exc).__name__}: {exc}"
+        _sync_rank_error(init_error)
+        try:
+            got_meta = _load_initial_head(
+                init_head_p, qwen_groot.action_model, expected_init_meta, config_sha, accelerator.is_main_process,
+            )
+        except Exception as exc:
+            init_error = f"Action init load failed: {type(exc).__name__}: {exc}"
+        _sync_rank_error(init_error)
+        if accelerator.is_main_process:
+            print(f"[PERF] phase=init_head_ready elapsed_s={time.perf_counter() - launch_start:.2f}", flush=True)
     module_hashes = [None, None, None]
     if accelerator.is_main_process:
         try:
@@ -2215,6 +2259,8 @@ def main() -> None:
         vlact_audit.update(shared_backbone_sha256=shared_backbone_sha, action_head_init_sha256=action_head_init_sha)
     if args.init_action_head_ckpt and got_meta["state_sha256"] != action_head_init_sha:
         raise RuntimeError("Action initialization module SHA mismatch")
+    if accelerator.is_main_process:
+        print(f"[PERF] phase=identity_ready elapsed_s={time.perf_counter() - launch_start:.2f}", flush=True)
     set_seed(args.seed + 1009 * rank)
     vlm_root = qwen_groot.qwen_vl_interface.model
     if hasattr(vlm_root, "config"):
@@ -2340,6 +2386,8 @@ def main() -> None:
         num_training_steps=max_steps,
         scheduler_specific_kwargs=sched_kw,
     )
+    if accelerator.is_main_process:
+        print(f"[PERF] phase=accelerator_prepare elapsed_s={time.perf_counter() - launch_start:.2f}", flush=True)
     model, optimizer = accelerator.prepare(model, optimizer)
     if accelerator.is_main_process:
         print(f"[PERF] phase=model_ready elapsed_s={time.perf_counter() - launch_start:.2f}", flush=True)
@@ -2662,6 +2710,8 @@ def main() -> None:
                         alloc_gb, res_gb, max_fetch = mem_t.tolist()
                     if accelerator.is_main_process:
                         now = time.perf_counter()
+                        if successful_steps == start_succ_steps + 1:
+                            print(f"[PERF] phase=first_optimizer_step step={successful_steps} elapsed_s={now - launch_start:.2f}", flush=True)
                         elapsed = now - t_start
                         s_per_step = elapsed / max(successful_steps - start_succ_steps, 1)
                         lrs = lr_scheduler.get_last_lr()

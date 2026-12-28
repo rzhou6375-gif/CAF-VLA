@@ -2931,7 +2931,9 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
         heads[path.stem] = lambda run, c=action_head(r.config, 42, path): run(c)
     if recipes_ready is not None:
         recipes_ready.set()
-    if not args.eval_deferred:
+    if os.environ.get("CAF_FRESH_INPUTS") == "1" and _local_fast_train(args):
+        print("[PERF] phase=heads_inline source=slow", flush=True)
+    elif not args.eval_deferred:
         head_start = time.monotonic()
         print(f"[PERF] phase=heads jobs={len(heads)}", flush=True)
         queue.run("heads", heads, outputs=lambda key: [root / "init" / (key + ".pt")])
@@ -4171,8 +4173,14 @@ def fingerprint(args):
 
 
 def _current_job_id():
+    explicit = os.environ.get("CAF_ATTEMPT_ID", "").strip()
+    if explicit:
+        return explicit
+    if os.environ.get("CAF_FRESH_INPUTS") == "1":
+        shared = os.environ.get("ACTIONSKETCH_ATTEMPT_UUID", "").strip()
+        if re.fullmatch("[a-f0-9]{32}", shared):
+            return shared
     for k in (
-        "CAF_ATTEMPT_ID",
         "ARNOLD_TRIAL_ID",
         "ARNOLD_JOB_ID",
         "BYTED_JOB_ID",
@@ -4340,11 +4348,20 @@ class _BarrierStateUnknownError(TimeoutError):
     pass
 
 
+def _startup_timeout():
+    if os.environ.get("CAF_FRESH_INPUTS") != "1":
+        return None
+    seconds = int(os.environ.get("CAF_STARTUP_TIMEOUT_S", "600"))
+    if seconds <= 0:
+        raise ValueError("CAF_STARTUP_TIMEOUT_S must be positive")
+    return seconds
+
+
 def generation_barrier(
     queue,
     rank,
     nodes,
-    timeout=14400,
+    timeout=None,
     *,
     rank_lease=None,
     assets_provenance_sha="",
@@ -4354,6 +4371,8 @@ def generation_barrier(
     eval_non_primary_pool="dev50",
 ):
     control = queue.control
+    if timeout is None:
+        timeout = _startup_timeout() or 14400
     deadline = time.monotonic() + timeout
     marker = control / "ready.json"
     launch = control / "launch.json"
@@ -4545,14 +4564,19 @@ def generation_barrier(
                 raise
             raise _BarrierReadError from exc
 
+    reported_job_mismatch = False
+
     def join_primary():
-        nonlocal joined_dead_since
+        nonlocal joined_dead_since, reported_job_mismatch
         active = _safe_read_dict(launch)
         if active is None or not isinstance(active.get("run_uuid"), str) or not active["run_uuid"]:
             return None
         current = active["run_uuid"]
         active_job = str(active.get("job_id", "") or "")
         if my_job and active_job and active_job != my_job and current != queue.run_uuid:
+            if not reported_job_mismatch:
+                print(f"[PERF] rank={rank} phase=generation_barrier job_id_mismatch=1", flush=True)
+                reported_job_mismatch = True
             return None
         cancelled = cancel_stat(current)
         done_p = control / f"done_{current}.json"
@@ -5130,6 +5154,8 @@ def main(argv=None):
                 write_json(prov_path, prov, lease=acquired)
                 prov_sha = _contract_provenance_sha(prov)
             startup_phase("generation_barrier")
+            startup_timeout = _startup_timeout()
+            startup_deadline = time.monotonic() + startup_timeout if startup_timeout else None
             barrier_launch = _join_with_asset_prefetch(
                 queue,
                 data,
@@ -5216,7 +5242,7 @@ def main(argv=None):
                     lease=acquired,
                 )
                 cluster_ver_p = control / f"cluster_verified_{queue.run_uuid}.json"
-                cv_dl = time.monotonic() + 3600
+                cv_dl = startup_deadline or time.monotonic() + 3600
                 cv_dead_since = None
                 while True:
                     try:
@@ -5282,7 +5308,7 @@ def main(argv=None):
                 if p_dead_final:
                     raise RuntimeError("Primary lease disappeared before starting work")
             elif total_nodes > 1:
-                verify_dl = time.monotonic() + 3600
+                verify_dl = startup_deadline or time.monotonic() + 3600
                 verified_nodes = {}
                 helper_dead_since = {}
                 while len(verified_nodes) < total_nodes - 1:
