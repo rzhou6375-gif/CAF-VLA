@@ -314,7 +314,9 @@ def load_vlact_shared_backbone(
     emb_candidates = [k for k in vlm_sd if k.endswith("embed_tokens.weight")]
     if tied_flag and "model.lm_head.weight" in tgt_sd and (len(emb_candidates) == 1):
         emb_k = emb_candidates[0]
-        if "model.lm_head.weight" in vlm_sd:
+        fresh_fast = (os.environ.get("CAF_LOCAL_FAST_TRAIN") == "1"
+                      and os.environ.get("CAF_FRESH_INPUTS") == "1")
+        if not fresh_fast and "model.lm_head.weight" in vlm_sd:
             emb_lm_equal = bool(torch.equal(vlm_sd[emb_k], vlm_sd["model.lm_head.weight"]))
         vlm_sd["model.lm_head.weight"] = vlm_sd[emb_k]
     missing, unexpected = qwen_groot.qwen_vl_interface.load_state_dict(vlm_sd, strict=True)

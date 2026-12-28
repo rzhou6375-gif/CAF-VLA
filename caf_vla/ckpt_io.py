@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -408,14 +409,44 @@ def _stat_sig(p: Path) -> Tuple[int, int, int, int, int]:
     return (int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns), int(st.st_ctime_ns))
 
 
-def _run_nastk_copy(args: List[str], timeout_s: float, stop) -> int:
-    if stop is None:
-        return subprocess.run(
-            args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout_s,
-        ).returncode
+def _report_nastk_stderr(stderr) -> None:
+    stderr.seek(0)
+    excerpt = stderr.read(200).lower()
+    if not excerpt.strip():
+        return
+    reasons = (
+        "absolute path", "relative path", "invalid path", "invalid argument", "permission denied",
+        "access denied", "not authorized", "unauthorized", "authentication failed", "forbidden",
+        "no such file or directory", "not found", "file exists", "no space left on device",
+        "operation not supported", "function not implemented", "input/output error",
+        "i/o error", "connection refused", "connection reset", "network unreachable",
+        "timed out", "timeout", "deadline exceeded", "service unavailable",
+    )
+    matched = [reason for reason in reasons if reason.encode("ascii") in excerpt]
+    detail = ", ".join(matched) if matched else "[redacted]"
+    print(f"[WARN] nastk cp stderr: {detail}", file=sys.stderr, flush=True)
 
+
+def _run_nastk_copy(args: List[str], timeout_s: float, stop) -> int:
+    with tempfile.TemporaryFile() as stderr:
+        try:
+            if stop is None:
+                returncode = subprocess.run(
+                    args, stdout=subprocess.DEVNULL, stderr=stderr, timeout=timeout_s,
+                ).returncode
+            else:
+                returncode = _wait_nastk_copy(args, timeout_s, stop, stderr)
+        except (OSError, subprocess.TimeoutExpired, CkptStageError):
+            _report_nastk_stderr(stderr)
+            raise
+        if returncode:
+            _report_nastk_stderr(stderr)
+        return returncode
+
+
+def _wait_nastk_copy(args: List[str], timeout_s: float, stop, stderr) -> int:
     _check_stop(stop)
-    proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=stderr)
     deadline = time.monotonic() + timeout_s
     try:
         while True:

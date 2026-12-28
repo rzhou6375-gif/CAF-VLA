@@ -114,12 +114,23 @@ def test_fresh_validates_metadata_without_copy_or_large_body_hash(tmp_path, monk
     assert actual["verification"] == "size_and_metadata"
     assert actual["weight_file_sizes"][assets.VLACT] == 128
     assert "vlact_sha256" not in actual
-    assert actual["resnet_sha256"] == assets.RESNET_SHA256
+    assert actual["resnet_expected_sha256"] == assets.RESNET_SHA256
+    assert "resnet_sha256" not in actual
+    assert not (queue.control / "assets").exists()
+    checked = dict(actual)
+    checked["resnet_sha256"] = checked.pop("resnet_expected_sha256")
+    assert pipeline._merge_and_check_provenance(actual, checked) == actual
+    assert pipeline._merge_and_check_provenance(checked, actual) == actual
+    with pytest.raises(ValueError):
+        pipeline._merge_and_check_provenance(dict(checked, resnet_sha256="wrong"), actual)
+    assert pipeline._contract_provenance_sha(checked) == pipeline._contract_provenance_sha(actual)
+    with pytest.raises(ValueError):
+        pipeline._merge_and_check_provenance(actual, dict(checked, resnet_sha256="wrong"))
     model = actual["models"]["Qwen/" + assets.QWEN]
     assert model["file_sizes"][shard.name] == shard.stat().st_size
     assert model["small_file_sha256"] == {"config.json": receipt_data["files"]["config.json"]}
     assert "files_sha256" not in model
-    assert sorted(small_files) == sorted((assets.RESNET, "config.json"))
+    assert small_files == ["config.json"]
     assets.check_training_asset_snapshot(snapshot, stop=queue.stop)
     large.write_bytes(b"changed")
     with pytest.raises(ValueError, match="asset changed"):

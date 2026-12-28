@@ -43,12 +43,18 @@ def _publish_sidecar(path, meta):
     os.replace(tmp, path)
 
 
-def verify_init_payload(payload, config_sha256, seed):
+def init_payload_metadata(payload, config_sha256, seed):
     meta = payload.get("__caf_init_meta__", {})
     if meta.get("seed") != seed or meta.get("config_sha256") != config_sha256:
         raise RuntimeError("Action initialization seed/config mismatch")
-    state = payload.get("state_dict")
-    if not state or not meta.get("state_sha256") or _state_dict_sha256(state) != meta.get("pt_state_sha256"):
+    if not payload.get("state_dict") or not meta.get("state_sha256") or not meta.get("pt_state_sha256"):
+        raise RuntimeError("Action initialization state_dict SHA mismatch")
+    return meta
+
+
+def verify_init_payload(payload, config_sha256, seed):
+    meta = init_payload_metadata(payload, config_sha256, seed)
+    if _state_dict_sha256(payload["state_dict"]) != meta["pt_state_sha256"]:
         raise RuntimeError("Action initialization state_dict SHA mismatch")
     return meta
 

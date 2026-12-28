@@ -32,7 +32,7 @@ except Exception:
     pass
 from caf_vla.ckpt_io import is_nas_path, reject_staged_resume, stage_ckpt_for_load
 from scripts.init_action_head import (
-    _file_sha256, _state_dict_sha256, build_seeded_framework, verify_init_payload,
+    _file_sha256, _state_dict_sha256, build_seeded_framework, init_payload_metadata, verify_init_payload,
 )
 from caf_vla.precision import enforce_strict_fp32_no_tf32
 from caf_vla.data_pack import MimicGenStage1Dataset
@@ -1828,7 +1828,8 @@ def _save_with_digest(payload, path):
     return final_hash.hexdigest()
 
 
-def _publish_initial_head(path, model, expected, config_sha):
+def _publish_initial_head(path, model, expected, config_sha, *, local=None):
+    import shutil
     from scripts.cluster import current_cancel_file, job_fence, write_json
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1855,12 +1856,22 @@ def _publish_initial_head(path, model, expected, config_sha):
                         return
                     os.replace(tmp, path)
             write_json(path.with_suffix(".meta.json"), meta)
+            return True
 
+    candidate = None
     try:
-        torch.save({"__caf_init_meta__": meta, "state_dict": state}, tmp)
-        _retry_resume_io(publish)
+        if local is not None:
+            local.parent.mkdir(parents=True, exist_ok=True)
+            candidate = local.with_name(tmp.name)
+        torch.save({"__caf_init_meta__": meta, "state_dict": state}, candidate or tmp)
+        if candidate is not None:
+            _retry_resume_io(shutil.copyfile, candidate, tmp)
+        if _retry_resume_io(publish) and candidate is not None:
+            os.replace(candidate, local)
     finally:
         _retry_resume_io(tmp.unlink, missing_ok=True)
+        if candidate is not None:
+            candidate.unlink(missing_ok=True)
 
 
 def _backbone_identity(model, audit, qwen_dir, resume_dir, fast):
@@ -1884,13 +1895,14 @@ def _backbone_identity(model, audit, qwen_dir, resume_dir, fast):
     }}
 
 
-def _load_initial_head(path, model, expected, config_sha, primary, *, local=None):
+def _load_initial_head(path, model, expected, config_sha, primary, *, local=None, shared_local=False):
     from scripts.cluster import job_fence, write_json
 
     raw = _retry_resume_read(lambda: torch.load(local or stage_ckpt_for_load(path), map_location="cpu", weights_only=True))
     if not isinstance(raw, dict) or "__caf_init_meta__" not in raw:
         raise ValueError("Refusing an unverified action initialization")
-    meta = verify_init_payload(raw, config_sha, expected["seed"])
+    read_meta = init_payload_metadata if shared_local and local is not None else verify_init_payload
+    meta = read_meta(raw, config_sha, expected["seed"])
     for key, value in expected.items():
         if meta.get(key) != value:
             raise ValueError(f"INIT PROVENANCE MISMATCH on '{key}' in {path}")
@@ -1975,9 +1987,10 @@ def main() -> None:
     cfg.framework.qwenvl.base_vlm = str(stage_ckpt_for_load(cfg.framework.qwenvl.base_vlm))
     inline_init = (args.init_action_head_ckpt and os.environ.get("CAF_FRESH_INPUTS") == "1"
                    and os.environ.get("CAF_LOCAL_FAST_TRAIN") == "1")
-    if inline_init:
+    local_root = os.environ.get("CAF_NODE_MODELS")
+    if inline_init or local_root:
         from copy import deepcopy
-
+    if inline_init:
         init_cfg = deepcopy(cfg)
     if os.environ.get("CAF_VLACT_CKPT") and args.vlact_pretrained_ckpt is None:
         cfg.framework.vlact_pretrained_ckpt = os.environ["CAF_VLACT_CKPT"]
@@ -2242,30 +2255,34 @@ def main() -> None:
         "action_dim": int(action_dim),
         "state_dim": int(state_dim),
     }
+    fresh_local_head = bool(inline_init and local_root and not args.resume_from_state_dir)
     if args.init_action_head_ckpt:
         config_sha = _file_sha256(Path(args.config_yaml))
         init_head_p = Path(args.init_action_head_ckpt)
-        local_root = os.environ.get("CAF_NODE_MODELS") if inline_init else None
         local_init = Path(local_root) / "init" / init_head_p.name if local_root else None
+        copied_from_peer = False
         init_error = None
         if accelerator.is_main_process:
             try:
                 if not init_head_p.exists():
                     if args.resume_from_state_dir or (inline_init and not discovery_payload[3]):
                         raise FileNotFoundError(f"Missing shared initialization for resume: {init_head_p}")
-                    _publish_initial_head(init_head_p, qwen_groot.action_model, expected_init_meta, config_sha)
+                    _publish_initial_head(
+                        init_head_p, qwen_groot.action_model, expected_init_meta, config_sha, local=local_init,
+                    )
                 if local_init is not None and not local_init.is_file():
                     from threading import Event
                     from caf_vla.ckpt_io import copy_model_input
 
                     copy_model_input(init_head_p, local_init, Event())
+                    copied_from_peer = True
             except Exception as exc:
                 init_error = f"Action init publication failed: {type(exc).__name__}: {exc}"
         _sync_rank_error(init_error)
         try:
             got_meta = _load_initial_head(
                 init_head_p, qwen_groot.action_model, expected_init_meta, config_sha, accelerator.is_main_process,
-                local=local_init,
+                local=local_init, shared_local=fresh_local_head and not copied_from_peer,
             )
         except Exception as exc:
             init_error = f"Action init load failed: {type(exc).__name__}: {exc}"
@@ -2280,7 +2297,8 @@ def main() -> None:
                 args.resume_from_state_dir, fast=(os.environ.get("CAF_LOCAL_FAST_TRAIN") == "1"
                                                  and os.environ.get("CAF_FRESH_INPUTS") == "1"),
             )
-            module_hashes[1] = compute_module_state_sha256(qwen_groot.action_model)
+            module_hashes[1] = (got_meta["state_sha256"] if fresh_local_head
+                                else compute_module_state_sha256(qwen_groot.action_model))
         except Exception as exc:
             module_hashes[2] = f"Model digest failed: {type(exc).__name__}: {exc}"
     if dist.is_initialized():
@@ -2592,7 +2610,7 @@ def main() -> None:
             out_dir / f".config_locked.yaml.{socket.gethostname()}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
         )
         saved_cfg = cfg
-        if inline_init and local_root:
+        if local_root:
             saved_cfg = deepcopy(cfg)
             saved_cfg.framework.qwenvl.base_vlm = os.environ["CAF_SOURCE_VLM"]
             if args.vlact_pretrained_ckpt is None:

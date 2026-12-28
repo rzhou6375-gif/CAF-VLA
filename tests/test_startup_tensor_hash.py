@@ -295,3 +295,61 @@ def test_fresh_explicit_attempt_does_not_inherit_worker_suffix(monkeypatch):
     assert pipeline._current_job_id() == "a" * 32
     monkeypatch.setenv("CAF_ATTEMPT_ID", "shared")
     assert pipeline._current_job_id() == "shared"
+
+
+def test_local_init_publication_only_keeps_the_shared_winner(tmp_path, monkeypatch):
+    import concurrent.futures
+    import threading
+    from caf_vla import train_stage1_slow as train
+    from caf_vla.ckpt_io import copy_model_input
+
+    monkeypatch.setenv("CAF_CANCEL_FILE", str(tmp_path / "cancel.json"))
+    shared = tmp_path / "nas" / "rc_12d_42.pt"
+    expected = dict(seed=42, action_dim=12)
+    local = [tmp_path / f"node-{node}" / shared.name for node in range(2)]
+    models = [torch.nn.Linear(11, 12) for _ in local]
+    barrier = threading.Barrier(2)
+    save = torch.save
+
+    def paired(*args, **kwargs):
+        save(*args, **kwargs)
+        barrier.wait(timeout=15)
+
+    monkeypatch.setattr(torch, "save", paired)
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        jobs = [pool.submit(train._publish_initial_head, shared, m, expected, "cfg", local=p)
+                for p, m in zip(local, models)]
+        for job in jobs:
+            job.result(timeout=25)
+    assert sum(p.exists() for p in local) == 1
+    winner = torch.load(shared, map_location="cpu", weights_only=True)
+    meta = init_action_head.verify_init_payload(winner, "cfg", 42)
+
+    scans = []
+    digest = init_action_head._state_dict_sha256
+
+    def counted(state):
+        scans.append(True)
+        return digest(state)
+
+    monkeypatch.setattr(init_action_head, "_state_dict_sha256", counted)
+    for p in local:
+        copied = not p.is_file()
+        if copied:
+            copy_model_input(shared, p, threading.Event())
+        assert p.read_bytes() == shared.read_bytes()
+        for rank in range(8):
+            model = torch.nn.Linear(11, 12)
+            got = train._load_initial_head(shared, model, expected, "cfg", rank == 0,
+                                           local=p, shared_local=not (copied and rank == 0))
+            assert got == meta
+            for key, value in model.state_dict().items():
+                assert torch.equal(value, winner["state_dict"][key])
+        with pytest.raises(RuntimeError, match="seed/config"):
+            train._load_initial_head(shared, model, expected, "wrong", False, local=p, shared_local=True)
+    assert len(scans) == 1
+    assert not list(tmp_path.rglob("*.tmp"))
+    winner["state_dict"]["weight"][0, 0] += 1
+    save(winner, local[0])
+    with pytest.raises(RuntimeError, match="state_dict SHA mismatch"):
+        train._load_initial_head(shared, model, expected, "cfg", True, local=local[0])

@@ -71,7 +71,11 @@ def frozen_encoder(device):
     weight = ResNet18_Weights.IMAGENET1K_V1
     asset = Path("DATA") / Path(weight.url).name
     local = stage_ckpt_for_load(os.environ.get("CAF_RESNET18_CKPT") or asset)
-    if not hashlib.sha256(local.read_bytes()).hexdigest().startswith("f37072fd"):
+    fresh_fast = (
+        os.environ.get("CAF_LOCAL_FAST_TRAIN") == "1"
+        and os.environ.get("CAF_FRESH_INPUTS") == "1"
+    )
+    if not fresh_fast and not hashlib.sha256(local.read_bytes()).hexdigest().startswith("f37072fd"):
         raise ValueError("Expected ResNet18 IMAGENET1K_V1")
     state = torch.load(local, map_location="cpu", weights_only=True)
     backbone = resnet18(weights=None, norm_layer=FrozenBatchNorm2d)

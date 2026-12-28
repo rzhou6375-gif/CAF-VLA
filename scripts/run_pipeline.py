@@ -1160,7 +1160,7 @@ def cleanup_features(recipe, kind, seed):
 def _contract_provenance_sha(prov):
     core = {
         "vlact_sha256": prov.get("vlact_sha256", ""),
-        "resnet_sha256": prov.get("resnet_sha256", ""),
+        "resnet_sha256": prov.get("resnet_sha256", prov.get("resnet_expected_sha256", "")),
         "models": prov.get("models", {}),
     }
     if "verification" in prov:
@@ -1176,7 +1176,13 @@ def _contract_provenance_sha(prov):
 def _merge_and_check_provenance(old_prov, new_prov):
     if old_prov.get("verification") != new_prov.get("verification"):
         raise ValueError("Asset verification mode differs. Use the original verification mode or choose a new run tag.")
-    for key in ("vlact_sha256", "resnet_sha256", "models", "weight_file_sizes"):
+    if "resnet_sha256" in old_prov and "resnet_expected_sha256" in new_prov:
+        old_prov = dict(old_prov)
+        old_prov["resnet_expected_sha256"] = old_prov.pop("resnet_sha256")
+    if "resnet_expected_sha256" in old_prov and "resnet_sha256" in new_prov:
+        new_prov = dict(new_prov)
+        new_prov["resnet_expected_sha256"] = new_prov.pop("resnet_sha256")
+    for key in ("vlact_sha256", "resnet_sha256", "resnet_expected_sha256", "models", "weight_file_sizes"):
         if old_prov.get(key) != new_prov.get(key):
             raise ValueError("Asset provenance differs. Choose a new run tag.")
     old_raw = str(old_prov.get("raw_manifest_sha256") or "")
@@ -2912,6 +2918,8 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
                 if sync.primary:
                     sync.send(audit)
         recipes[rc] = dataclasses.replace(recipes[rc], mode=args.rc_action_mode)
+    fresh_fast = os.environ.get("CAF_FRESH_INPUTS") == "1" and _local_fast_train(args)
+    pack_manifests = {}
     if args.train_only or args.eval_deferred:
         req_files = (
             ("manifest.json", "fit_stats_singletask.json")
@@ -2926,6 +2934,8 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
                 "csdw_weights_gamma0p37.npz",
             )
         )
+        if fresh_fast and verified_launch is not None:
+            req_files = ()
         missing_packs = []
         for t_pk, r_pk in recipes.items():
             for req in req_files:
@@ -2939,6 +2949,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
             )
         for t_pk, r_pk in recipes.items():
             man_pk = read_json(r_pk.pack / "manifest.json")
+            pack_manifests[t_pk] = man_pk
             if not re.fullmatch("[a-f0-9]{64}", man_pk.get("trajectory_sha256", "")):
                 raise ValueError(f"Pack {t_pk} lacks trajectory provenance. Rebuild under a new run tag.")
             if man_pk["action_dim"] != int(r_pk.mode[:-1]) or man_pk["num_views"] != (3 if r_pk.rc else 2):
@@ -2954,7 +2965,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
         queue.run("packs", {t: partial(prepare_pack, r) for t, r in recipes.items()})
     heads = {}
     for t, r in recipes.items():
-        manifest = read_json(r.pack / "manifest.json")
+        manifest = pack_manifests[t] if t in pack_manifests else read_json(r.pack / "manifest.json")
         _validate_pack_12d_stats(r.pack, manifest)
         if (
             (
@@ -2970,7 +2981,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
         heads[path.stem] = lambda run, c=action_head(r.config, 42, path): run(c)
     if recipes_ready is not None:
         recipes_ready.set()
-    if os.environ.get("CAF_FRESH_INPUTS") == "1" and _local_fast_train(args):
+    if fresh_fast:
         print("[PERF] phase=heads_inline source=slow", flush=True)
     elif not args.eval_deferred:
         head_start = time.monotonic()
@@ -4841,6 +4852,8 @@ class _AssetStop:
 def _verify_local_training_assets(queue, data, contract_path, *, snapshot=None, fresh=False):
     result = None
     stop = _AssetStop(queue)
+    if fresh and os.environ.get("CAF_FAST_VERIFY", "1").strip() == "1":
+        return verified_training_assets(data, prepare_links=False, stop=stop, snapshot=snapshot, defer_resnet=True)
 
     def verify(_run):
         nonlocal result
@@ -5451,7 +5464,7 @@ def main(argv=None):
                     list(pool.map(probe, queue.ids))
             if offline_packs and not shared_inputs:
                 check_training_asset_snapshot(asset_snapshot, stop=_AssetStop(queue))
-            with _local_slow_models(queue, saved_prov) if shared_inputs else contextlib.nullcontext():
+            with _local_slow_models(queue, saved_prov) if local_fast else contextlib.nullcontext():
                 run_experiment(args, recipes, queue, sync, data, recipes_ready=recipes_ready, verified_launch=verified_launch)
             post_cancel_st = _check_cancel_with_grace(unknown_grace_s)
             if post_cancel_st == "unknown":

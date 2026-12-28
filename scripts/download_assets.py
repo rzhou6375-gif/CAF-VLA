@@ -895,17 +895,19 @@ def check_training_asset_snapshot(snapshot, *, stop):
             raise ValueError(f"Verified training asset changed before launch: {path.name}")
 
 
-def verified_training_assets(data_dir, *, prepare_links, stop, snapshot=None, skip_rua=True):
+def verified_training_assets(data_dir, *, prepare_links, stop, snapshot=None, skip_rua=True, defer_resnet=False):
     from scripts.cluster import _retry_control_io
 
     data = _prepare_data_links(data_dir) if prepare_links else Path(data_dir)
     fast_verify = os.environ.get("CAF_FAST_VERIFY", "1").strip() == "1"
+    defer_resnet = defer_resnet and fast_verify
+    resnet_path = data / RESNET
 
     def digest(path):
         start = time.monotonic()
         identity = _retry_control_io(lambda: _asset_identity(path.stat()), stop=stop)
         size = identity[2]
-        if not fast_verify or size < _SHA256_MEMO_MIN_BYTES:
+        if (not defer_resnet or path != resnet_path) and (not fast_verify or size < _SHA256_MEMO_MIN_BYTES):
             if size >= _SHA256_MEMO_MIN_BYTES:
                 print(f"[PERF] phase=asset_digest_start file={path.name}", flush=True)
             result = _retry_control_io(lambda: sha256_file(path, stop=stop), stop=stop)
@@ -931,6 +933,8 @@ def verified_training_assets(data_dir, *, prepare_links, stop, snapshot=None, sk
             raise ValueError(f"{name} checkpoint is empty")
         if key in prov and prov[key] != expected:
             raise ValueError(f"{name} SHA-256 mismatch")
+    if defer_resnet:
+        prov["resnet_expected_sha256"] = RESNET_SHA256
     return prov
 
 

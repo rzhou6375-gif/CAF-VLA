@@ -57,7 +57,7 @@ def test_optional_nastk_failure_switches_remaining_stage_to_mount(resume, monkey
 
 
 @pytest.mark.parametrize("cancel", [False, True])
-def test_running_nastk_is_killed_and_reaped_on_timeout_or_cancel(monkeypatch, cancel):
+def test_running_nastk_is_killed_and_reaped_on_timeout_or_cancel(monkeypatch, capsys, cancel):
     stop = Event()
     args = ["nastk", "cp", "source", "target"]
     actions = []
@@ -79,7 +79,9 @@ def test_running_nastk_is_killed_and_reaped_on_timeout_or_cancel(monkeypatch, ca
 
     def start(argv, **kwargs):
         assert argv == args
-        assert kwargs == {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+        assert kwargs["stdout"] == subprocess.DEVNULL
+        kwargs["stderr"].write(b"relative path rejected, password=synthetic-secret")
+        kwargs["stderr"].flush()
         return Child()
 
     monkeypatch.setattr(ckpt_io.subprocess, "Popen", start)
@@ -87,6 +89,31 @@ def test_running_nastk_is_killed_and_reaped_on_timeout_or_cancel(monkeypatch, ca
     with pytest.raises(InterruptedError if cancel else subprocess.TimeoutExpired):
         ckpt_io._run_nastk_copy(args, 30.0, stop)
     assert actions == [("wait", 0.25), ("kill",), ("wait", 2.0)]
+    diagnostic = capsys.readouterr().err
+    assert "relative path" in diagnostic
+    assert "synthetic-secret" not in diagnostic
+
+
+def test_nastk_failure_reports_only_safe_diagnostics_from_stderr_prefix(monkeypatch, capsys):
+    args = ["nastk", "cp", "source", "target"]
+
+    def run(argv, *, stdout, stderr, timeout):
+        assert argv == args and stdout == subprocess.DEVNULL and timeout == 30
+        stderr.write(
+            b"Permission denied: https://example.invalid/object?Signature=example-secret "
+            b"Bearer fake-credential " + b"x" * 200 + b" no space left on device"
+        )
+        stderr.flush()
+        return SimpleNamespace(returncode=1)
+
+    monkeypatch.setattr(ckpt_io.subprocess, "run", run)
+    assert ckpt_io._run_nastk_copy(args, 30, None) == 1
+    diagnostic = capsys.readouterr().err
+    assert "permission denied" in diagnostic
+    assert "no space left on device" not in diagnostic
+    assert "example.invalid" not in diagnostic
+    assert "example-secret" not in diagnostic
+    assert "fake-credential" not in diagnostic
 
 
 def test_default_returns_source_without_scanning_and_force_still_stages(resume, monkeypatch):
