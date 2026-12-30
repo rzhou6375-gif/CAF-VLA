@@ -852,15 +852,9 @@ def train_fast_compensator(
     if preload_ram:
         torch.set_num_threads(min(4, max(1, torch.get_num_threads())))
         ds.preload_caches_to_ram(shared_ds_u16_t=shared_ds_u16_t)
-        if (
-            device.startswith("cuda")
-            and ds._ram_ds_u16_t is not None
-            and (ds._ram_ds_u16_t.device.type == "cpu")
-        ):
-            cache_bytes = int(ds._ram_ds_u16_t.numel() * ds._ram_ds_u16_t.element_size())
-            free_vram, _ = torch.cuda.mem_get_info(torch.device(device))
-            if cache_bytes <= 40 * 1024**3 and free_vram >= cache_bytes + 16 * 1024**3:
-                ds._ram_ds_u16_t = ds._ram_ds_u16_t.to(device=device)
+        if device.startswith("cuda"):
+            cache_bytes = ds.promote_wrist_cache_to_cuda(torch.device(device))
+            if cache_bytes:
                 gc.collect()
                 print(
                     f"[Stage-2 VRAM] Promoted single-task wrist cache ({cache_bytes / 1000000000.0:.1f} GB) directly to {device} HBM",
@@ -947,7 +941,7 @@ def train_fast_compensator(
             exp_v = ds.manifest["manifest_sha256"] if req_k == "manifest_sha256" else getattr(ds, req_k)
             assert str(ref_ckpt_obj.get(req_k)) == str(exp_v), f"reference_fast mismatch on {req_k}!"
     model = FastCompensator(cfg).to(device=device, dtype=torch.float32)
-    _use_diag_cache = os.environ.get("CAF_FAST_DIAG_CACHE", "0").strip().lower() in (
+    _use_diag_cache = os.environ.get("CAF_FAST_DIAG_CACHE", "1").strip().lower() in (
         "1",
         "true",
         "yes",
@@ -1226,7 +1220,10 @@ def train_fast_compensator(
             else:
                 assert loader is not None
                 batch_iter = iter(loader)
+            batch_wait_sec = 0.0
+            batch_wait_start = time.perf_counter()
             for batch in batch_iter:
+                batch_wait_sec += time.perf_counter() - batch_wait_start
                 if preload_ram:
                     vis = batch["vis_tokens"]
                     vis_a = batch["vis_anchor_tokens"]
@@ -1311,9 +1308,8 @@ def train_fast_compensator(
                     g_valid=g_v,
                     lambda_g=lambda_g,
                     lambda_z_weight=lambda_z_weight,
+                    training_step=(ep, global_step),
                 )
-                if not torch.isfinite(losses["loss"]):
-                    raise FloatingPointError(f"Non-finite Stage-2 loss at ep={ep} step={global_step}: {losses}")
                 losses["loss"].backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
                 _prev_alpha = None
@@ -1388,6 +1384,7 @@ def train_fast_compensator(
                 if global_step >= total_steps:
                     reached_max_steps = True
                     break
+                batch_wait_start = time.perf_counter()
             (
                 ep_loss, ep_res, ep_br, ep_gate, ep_grip, ep_grad_alpha_sum,
                 ep_grad_beta_sum, ep_disp_alpha_sum, ep_r0_sat_sum,
@@ -1401,6 +1398,7 @@ def train_fast_compensator(
                 "loss_gate": round(ep_gate / max(n_b, 1), 6),
                 "loss_grip": round(ep_grip / max(n_b, 1), 6),
                 "elapsed_sec": round(time.perf_counter() - t0, 1),
+                "batch_wait_sec": round(batch_wait_sec, 4),
             }
             if hasattr(model, "rcwr_gamma"):
                 rec["rcwr_gamma"] = round(float(model.rcwr_gamma.detach().item()), 5)

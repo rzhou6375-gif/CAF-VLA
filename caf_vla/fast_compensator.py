@@ -131,7 +131,7 @@ class DeepStackWristExtractor(nn.Module):
                 raw_u8 = (
                     t.reshape(-1).view(torch.uint8) if t.numel() > 0 else torch.empty((0,), dtype=torch.uint8)
                 )
-                h.update(raw_u8.numpy().tobytes())
+                h.update(memoryview(raw_u8.numpy()))
         return h.hexdigest()
 
     def _vis_dtype(self) -> torch.dtype:
@@ -176,11 +176,19 @@ class DeepStackWristExtractor(nn.Module):
     @torch.no_grad()
     def forward(self, img_uint8_bhwc: torch.Tensor) -> torch.Tensor:
         pv, grid_thw = self.gpu_patchify_256(img_uint8_bhwc)
-        return self.forward_from_patches(pv, grid_thw, batch_size=grid_thw.shape[0])
+        batch_size = grid_thw.shape[0]
+        fixed_grid_side = 256 // self.patch_size if batch_size else None
+        return self._forward_from_patches(pv, grid_thw, batch_size, fixed_grid_side)
 
     @torch.no_grad()
     def forward_from_patches(
         self, pixel_values: torch.Tensor, grid_thw: torch.Tensor, batch_size: int
+    ) -> torch.Tensor:
+        return self._forward_from_patches(pixel_values, grid_thw, batch_size)
+
+    def _forward_from_patches(
+        self, pixel_values: torch.Tensor, grid_thw: torch.Tensor, batch_size: int,
+        fixed_grid_side: Optional[int] = None,
     ) -> torch.Tensor:
         vis = self.visual
         was_training = vis.training
@@ -201,22 +209,32 @@ class DeepStackWristExtractor(nn.Module):
                 rotary_pos_emb = rotary_pos_emb.reshape(seq_len, -1)
                 emb = torch.cat((rotary_pos_emb, rotary_pos_emb), dim=-1)
                 position_embeddings = (emb.cos(), emb.sin())
-                seqlens = torch.repeat_interleave(grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0])
-                cu_seqlens = F.pad(seqlens.cumsum(dim=0, dtype=torch.int32), (1, 0), value=0)
-                extra_kw = {"max_seqlen": int(seqlens.max().item())} if self._block_accepts_max_seqlen else {}
+                if fixed_grid_side is None:
+                    seqlens = torch.repeat_interleave(grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0])
+                    cu_seqlens = F.pad(seqlens.cumsum(dim=0, dtype=torch.int32), (1, 0), value=0)
+                    max_seqlen = int(seqlens.max().item()) if self._block_accepts_max_seqlen else None
+                else:
+                    max_seqlen = fixed_grid_side * fixed_grid_side
+                    cu_seqlens = torch.arange(
+                        0, (batch_size + 1) * max_seqlen, max_seqlen, dtype=torch.int32, device=v_dev
+                    )
+                extra_kw = {"max_seqlen": max_seqlen} if self._block_accepts_max_seqlen else {}
                 for layer_num in range(self.stop_layer + 1):
                     hs = vis.blocks[layer_num](
                         hs, cu_seqlens=cu_seqlens, position_embeddings=position_embeddings, **extra_kw
                     )
                 if self.visual_tap == "pre_merger":
-                    gh = int(grid_thw[0, 1].item())
-                    gw = int(grid_thw[0, 2].item())
                     ms = self.merge_size
-                    assert (
-                        bool((grid_thw[:, 0] == 1).all())
-                        and bool((grid_thw[:, 1] == gh).all())
-                        and bool((grid_thw[:, 2] == gw).all())
-                    ), f"pre_merger unscramble requires uniform single-frame grid_thw, got {grid_thw.tolist()}"
+                    if fixed_grid_side is None:
+                        gh = int(grid_thw[0, 1].item())
+                        gw = int(grid_thw[0, 2].item())
+                        assert (
+                            bool((grid_thw[:, 0] == 1).all())
+                            and bool((grid_thw[:, 1] == gh).all())
+                            and bool((grid_thw[:, 2] == gw).all())
+                        ), f"pre_merger unscramble requires uniform single-frame grid_thw, got {grid_thw.tolist()}"
+                    else:
+                        gh = gw = fixed_grid_side
                     assert gh % ms == 0 and gw % ms == 0
                     unscrambled = (
                         hs.reshape(batch_size, gh // ms, gw // ms, ms, ms, self.out_dim)
@@ -860,9 +878,12 @@ class FastCompensator(nn.Module):
             obs_h = h_idx if obs_step_h is None else obs_step_h.long().to(device=device)
             if obs_h.shape != (B,):
                 raise ValueError(f"obs_step_h must have shape ({B},), got {tuple(obs_h.shape)}")
-            if bool(((obs_h < 0) | (obs_h >= H)).any()):
+            out_of_range, future = torch.stack((
+                ((obs_h < 0) | (obs_h >= H)).any(), (obs_h > h_idx).any()
+            )).tolist()
+            if out_of_range:
                 raise ValueError(f"obs_step_h out of range [0, {H - 1}]!")
-            if bool((obs_h > h_idx).any()):
+            if future:
                 raise ValueError("Causal violation: obs_step_h > step_h!")
             b_idx_sf = torch.arange(B, device=device)
             prev_idx = (obs_h - 1).clamp_min(0)
@@ -1221,6 +1242,7 @@ def compute_stage2_fast_loss(
     g_valid: Optional[torch.Tensor] = None,
     lambda_g: float = 0.0,
     lambda_z_weight: float = 0.0,
+    training_step: Optional[tuple[int, int]] = None,
 ) -> Dict[str, torch.Tensor]:
     B = r_target_std.shape[0]
     assert r_target_std.shape == (B, 6), f"Bad r_target_std shape: {tuple(r_target_std.shape)}"
@@ -1230,16 +1252,11 @@ def compute_stage2_fast_loss(
     assert out["q_logit"].shape == (B,), f"Bad q_logit shape: {tuple(out['q_logit'].shape)}"
     w = w_valid.float()
     valid_mask = w > 0.0
-    w_ok, r_ok, z_ok = torch.stack(
-        [
-            torch.isfinite(w).all() & ((w >= 0.0) & (w <= 1.0)).all(),
-            ((~valid_mask[:, None]) | torch.isfinite(r_target_std)).all(),
-            ((~valid_mask) | torch.isfinite(z_star)).all(),
-        ]
-    ).tolist()
-    assert w_ok, "Invalid w_valid values!"
-    assert r_ok, "Non-finite r_target_std on valid samples!"
-    assert z_ok, "Non-finite z_star on valid samples!"
+    checks = [
+        torch.isfinite(w).all() & ((w >= 0.0) & (w <= 1.0)).all(),
+        ((~valid_mask[:, None]) | torch.isfinite(r_target_std)).all(),
+        ((~valid_mask) | torch.isfinite(z_star)).all(),
+    ]
     denom = w.sum().clamp(min=1.0)
     z = torch.where(valid_mask, z_star.float(), torch.zeros_like(z_star.float())).clamp(0.0, 1.0)
     r_tar = torch.where(
@@ -1305,13 +1322,25 @@ def compute_stage2_fast_loss(
         gv = w * finite_g.float()
         if g_valid is not None:
             assert g_valid.shape == (B,), f"g_valid must have shape ({B},), got {tuple(g_valid.shape)}"
-            assert bool(torch.isfinite(g_valid).all()), "Non-finite g_valid!"
+            checks.append(torch.isfinite(g_valid).all())
             gv = gv * g_valid.float().clamp(0.0, 1.0)
         g_safe = torch.where(finite_g, g_demo.float(), torch.zeros_like(g_demo.float()))
         g_tar = (g_safe > 0.0).float()
         g_bce = F.binary_cross_entropy_with_logits(out["g_logit"].float(), g_tar, reduction="none")
         loss_grip = (gv * g_bce).sum() / gv.sum().clamp(min=1.0)
         total = total + float(lambda_g) * loss_grip
+    if training_step is not None:
+        checks.append(torch.isfinite(total.detach()))
+    valid = torch.stack(checks).tolist()
+    if training_step is not None:
+        finite_loss = valid.pop()
+    assert valid[0], "Invalid w_valid values!"
+    assert valid[1], "Non-finite r_target_std on valid samples!"
+    assert valid[2], "Non-finite z_star on valid samples!"
+    assert len(valid) == 3 or valid[3], "Non-finite g_valid!"
+    if training_step is not None and not finite_loss:
+        ep, step = training_step
+        raise FloatingPointError(f"Non-finite Stage-2 loss at ep={ep} step={step}")
     return {
         "loss": total,
         "loss_res": loss_res,

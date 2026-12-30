@@ -5,7 +5,9 @@ import hashlib
 import json
 import math
 import os
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 from pathlib import Path
 
@@ -96,22 +98,85 @@ def layer4(encoder, rgb):
         return feats.reshape(b, views, *feats.shape[1:])
 
 
-def build_feature_cache(encoder, rgb, path, device, batch_size=32):
+def _allocate_feature_maps(shape, device):
+    if torch.device(device).type != "cuda":
+        return None
+    size = math.prod(shape) * 4
+    if size > 40 * (1 << 30) or torch.cuda.mem_get_info(device)[0] < size + 16 * (1 << 30):
+        return None
+    try:
+        return torch.empty(shape, device=device, dtype=torch.float32)
+    except torch.cuda.OutOfMemoryError:
+        return None
+
+
+def build_feature_cache(encoder, rgb, path, device, batch_size=32, *, resident=False):
     path = Path(path)
+    shape = (*rgb.shape[:2], 512, 8, 8)
+    cache = _allocate_feature_maps(shape, device) if resident else None
+    if cache is not None:
+        try:
+            return _fill_feature_maps(encoder, rgb, path, device, batch_size, cache)
+        except torch.cuda.OutOfMemoryError:
+            print("[PERF] phase=a2c2_maps resident=0 reason=cuda_oom", flush=True)
+        del cache
+    return _fill_feature_maps(encoder, rgb, path, device, batch_size, None)
+
+
+def _fill_feature_maps(encoder, rgb, path, device, batch_size, cache):
     tmp = path.with_suffix(".tmp.npy")
-    cache = np.lib.format.open_memmap(tmp, mode="w+", dtype="float32", shape=(*rgb.shape[:2], 512, 8, 8))
+    on_device = cache is not None
+    if not on_device:
+        cache = np.lib.format.open_memmap(tmp, mode="w+", dtype="float32", shape=(*rgb.shape[:2], 512, 8, 8))
+    started = time.perf_counter()
     for start in range(0, len(rgb), batch_size):
         pixels = torch.tensor(rgb[start : start + batch_size], device=device)
-        cache[start : start + len(pixels)] = layer4(encoder, pixels).cpu().numpy()
-    cache.flush()
-    del cache
-    mapped = np.load(tmp, mmap_mode="r", allow_pickle=False)
+        features = layer4(encoder, pixels)
+        cache[start : start + len(pixels)] = features if on_device else features.cpu().numpy()
+    if on_device:
+        mapped = cache
+    else:
+        cache.flush()
+        del cache
+        mapped = np.load(tmp, mmap_mode="r", allow_pickle=False)
     for i in {0, len(rgb) // 2, len(rgb) - 1}:
         online = layer4(encoder, torch.tensor(rgb[i : i + 1], device=device))
-        torch.testing.assert_close(online.cpu(), torch.tensor(mapped[i : i + 1]), atol=1e-4, rtol=1e-4)
+        actual = mapped[i : i + 1].cpu() if on_device else torch.tensor(mapped[i : i + 1])
+        torch.testing.assert_close(online.cpu(), actual, atol=1e-4, rtol=1e-4)
+    print(f"[PERF] phase=a2c2_maps resident={int(on_device)} bytes={math.prod(mapped.shape) * 4} "
+          f"elapsed_s={time.perf_counter() - started:.2f}", flush=True)
+    if on_device:
+        return mapped
     del mapped
     tmp.replace(path)
     return np.load(path, mmap_mode="r", allow_pickle=False)
+
+
+def _to_device(array, device):
+    return torch.from_numpy(array).to(device=device, non_blocking=True)
+
+
+def _training_batches(batches, rng, rollout_count, steps, maps):
+    def draw():
+        anchor, offset, current = next(batches)
+        k = rng.integers(rollout_count, size=len(anchor))
+        return anchor, offset, current, k
+
+    if maps is None or torch.is_tensor(maps):
+        for _ in range(steps):
+            yield (*draw(), None)
+        return
+    if steps < 1:
+        return
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        row = draw()
+        future = pool.submit(maps.__getitem__, row[2])
+        for step in range(1, steps + 1):
+            sampled = (*row, future.result())
+            if step < steps:
+                row = draw()
+                future = pool.submit(maps.__getitem__, row[2])
+            yield sampled
 
 
 def positions(n, width):
@@ -378,8 +443,9 @@ def main():
         steps = 2
     milestones = peak10_milestones(steps) if (args.save_peak10_milestones and not args.smoke) else (steps,)
     encoder = frozen_encoder(device)
+    maps = None
     if not args.smoke:
-        maps = build_feature_cache(encoder, rgb, out / "layer4.npy", device)
+        maps = build_feature_cache(encoder, rgb, out / "layer4.npy", device, resident=True)
     arm_bool = arm_active > 0.5
     if not np.any(arm_bool):
         raise ValueError("No arm-active transitions for A2C2 statistics")
@@ -401,29 +467,38 @@ def main():
     log_every = 1 if args.smoke else 500
     running_loss = 0.0
     n_log = 0
+    fetch_s = 0.0
+    samples = _training_batches(batches, rng, plans.shape[1], steps, maps)
+    window_start = time.perf_counter()
     try:
         for step in range(1, steps + 1):
-            anchor, offset, current = next(batches)
-            k = rng.integers(plans.shape[1], size=len(anchor))
-            features = (
-                layer4(encoder, torch.as_tensor(rgb[current], device=device))
-                if args.smoke else torch.as_tensor(maps[current], device=device)
-            )
+            before_fetch = time.perf_counter()
+            anchor, offset, current, k, host_maps = next(samples)
+            if args.smoke:
+                features = layer4(encoder, torch.as_tensor(rgb[current], device=device))
+            elif host_maps is None:
+                features = maps.index_select(0, _to_device(current, device))
+            else:
+                features = _to_device(host_maps, device)
+            fetch_s += time.perf_counter() - before_fetch
             optimizer.zero_grad(set_to_none=True)
             loss = model(
                 features,
-                torch.as_tensor(x[current], device=device),
-                torch.as_tensor(plans[anchor, k], device=device),
-                hidden[anchor].to(device),
-                torch.as_tensor(offset, device=device),
-                torch.as_tensor(tasks[anchor], device=device),
-                target=torch.as_tensor(y[current], device=device),
-                mask=torch.as_tensor(arm_active[current], device=device),
+                _to_device(x[current], device),
+                _to_device(plans[anchor, k], device),
+                hidden[anchor].to(device, non_blocking=True),
+                _to_device(offset, device),
+                _to_device(tasks[anchor], device),
+                target=_to_device(y[current], device),
+                mask=_to_device(arm_active[current], device),
             )
             running_loss += optimizer_step(model, optimizer, loss)
             n_log += 1
             if step % log_every == 0 or step == steps:
-                rec = {"step": step, "loss": round(running_loss / max(n_log, 1), 6)}
+                now = time.perf_counter()
+                rec = {"step": step, "loss": round(running_loss / max(n_log, 1), 6),
+                       "window_map_fetch_s": round(fetch_s, 4), "window_s": round(now - window_start, 4)}
+                window_start, fetch_s = now, 0.0
                 with open(out / "a2c2_train_log.jsonl", "a", encoding="utf-8") as lf:
                     lf.write(json.dumps(rec) + "\n")
                 wb.log(rec, step=step)
@@ -450,6 +525,7 @@ def main():
                 )
                 tmp.replace(out / ("final.pt" if step == steps else f"peak_{j}.pt"))
     finally:
+        samples.close()
         wb.finish()
 
 

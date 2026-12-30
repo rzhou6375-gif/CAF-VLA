@@ -764,7 +764,12 @@ class QwenGR00TCAFSlow(nn.Module):
         rollout_seeds: Optional[List[List[int]]] = None,
     ) -> Dict[str, torch.Tensor]:
         was_training = self.training
-        self.eval()
+        needs_eval = (
+            any(module.training for module in self.modules())
+            or getattr(self._vis_module, "gradient_checkpointing", False) is not False
+        )
+        if needs_eval:
+            self.eval()
         try:
             batch_images = [ex["image"] for ex in examples]
             instructions = [ex["lang"] for ex in examples]
@@ -829,4 +834,5 @@ class QwenGR00TCAFSlow(nn.Module):
             pred_stack = torch.stack(rollouts, dim=1)
             return {"pred_norm_chunks": pred_stack, "c_text": c_text, "c_vis": c_vis}
         finally:
-            self.train(was_training)
+            if needs_eval:
+                self.train(was_training)

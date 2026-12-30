@@ -551,6 +551,9 @@ def validate_c1_provenance(num_views, has_holdout, evaluated, reason):
     raise PermissionError("Formal single-pass training and blind evaluation require an evaluated C1")
 
 
+_WRIST_PROMOTION_CHUNK_BYTES = 64 * 1024**2
+
+
 class Stage2CachedFastDataset(Dataset):
 
     def __init__(
@@ -940,6 +943,35 @@ class Stage2CachedFastDataset(Dataset):
             flush=True,
         )
 
+    def promote_wrist_cache_to_cuda(self, device: torch.device) -> int:
+        mapped = self._mapped_wrist
+        ram = self._ram_ds_u16_t
+        if mapped is not None:
+            cache_bytes = mapped.nbytes
+        elif ram is not None and ram.device.type == "cpu":
+            cache_bytes = ram.numel() * ram.element_size()
+        else:
+            return 0
+        free_vram, _ = torch.cuda.mem_get_info(device)
+        if cache_bytes > 40 * 1024**3 or free_vram < cache_bytes + 16 * 1024**3:
+            return 0
+        try:
+            if mapped is not None:
+                promoted = torch.empty(mapped.shape, dtype=torch.uint16, device=device)
+                rows_per_chunk = max(1, _WRIST_PROMOTION_CHUNK_BYTES // mapped[0:1].nbytes)
+                for start in range(0, len(mapped), rows_per_chunk):
+                    stop = min(start + rows_per_chunk, len(mapped))
+                    chunk = np.array(mapped[start:stop], copy=True, order="C")
+                    promoted[start:stop].copy_(torch.from_numpy(chunk))
+            else:
+                promoted = ram.to(device=device)
+        except torch.cuda.OutOfMemoryError:
+            print("[Stage-2 VRAM] Wrist cache promotion ran out of VRAM, keeping host cache", flush=True)
+            return 0
+        self._ram_ds_u16_t = promoted
+        self._mapped_wrist = None
+        return cache_bytes
+
     def get_batch_from_ram(
         self,
         anchor_indices: np.ndarray,
@@ -1018,16 +1050,17 @@ class Stage2CachedFastDataset(Dataset):
             b_t = self.u_norm.unnormalize(pred_norm_h[:, :6])
             r_raw = u_demo_t - b_t
         else:
-            dm_slow_h = self.dm_norm.unnormalize(pred_norm_h[:, :6])
-            assert (
-                self._anc_task_id is not None
-                and self._b1_A_by_tid is not None
-                and (self._b1_b_by_tid is not None)
-            )
-            tids = self._anc_task_id[idx]
-            A_b = self._b1_A_by_tid[tids]
-            b_b = self._b1_b_by_tid[tids]
-            b_t = (np.einsum("bj,bij->bi", dm_slow_h.astype(np.float64), A_b) + b_b).astype(np.float32)
+            if include_bt or self.residual_target_mode == "r_pred":
+                dm_slow_h = self.dm_norm.unnormalize(pred_norm_h[:, :6])
+                assert (
+                    self._anc_task_id is not None
+                    and self._b1_A_by_tid is not None
+                    and (self._b1_b_by_tid is not None)
+                )
+                tids = self._anc_task_id[idx]
+                A_b = self._b1_A_by_tid[tids]
+                b_b = self._b1_b_by_tid[tids]
+                b_t = (np.einsum("bj,bij->bi", dm_slow_h.astype(np.float64), A_b) + b_b).astype(np.float32)
             if self.residual_target_mode == "r_gt":
                 r_raw = u_demo_t - self._flat_b1_dm_gt[g_t]
             elif self.residual_target_mode == "r_pred":
@@ -1059,11 +1092,12 @@ class Stage2CachedFastDataset(Dataset):
                 if self._mapped_wrist is not None:
                     view = torch.from_numpy(self._mapped_wrist[g_indices])
                     return view.view(torch.bfloat16).to(device=device, dtype=torch.float32, non_blocking=True)
-                idx_t = torch.from_numpy(g_indices).to(device=self._ram_ds_u16_t.device)
-                sel = torch.index_select(self._ram_ds_u16_t, 0, idx_t)
-                if sel.dtype == torch.uint16:
-                    return sel.view(torch.bfloat16).to(device=device, non_blocking=True).float()
-                return sel.to(device=device, dtype=torch.float32, non_blocking=True)
+                idx_t = torch.from_numpy(g_indices).to(device=self._ram_ds_u16_t.device, non_blocking=True)
+                source = self._ram_ds_u16_t
+                if source.dtype == torch.uint16:
+                    sel = torch.index_select(source.view(torch.bfloat16), 0, idx_t)
+                    return sel.to(device=device, non_blocking=True).float()
+                return torch.index_select(source, 0, idx_t).to(device=device, dtype=torch.float32, non_blocking=True)
 
             if self.visual_readout_mode == "live_kv":
                 vis_t = _fetch_ds(g_obs)
