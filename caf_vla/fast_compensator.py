@@ -869,13 +869,19 @@ class FastCompensator(nn.Module):
         plan_f: Optional[torch.Tensor] = None,
         obs_step_h: Optional[torch.Tensor] = None,
         keep_prop_mask: Optional[torch.Tensor] = None,
+        *,
+        device_h_idx: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         B = cond_f.shape[0]
         H = int(self.cfg.max_horizon)
         device = cond_f.device
+        if device_h_idx is None:
+            device_h_idx = h_idx.to(device=device, non_blocking=True)
         if self.cfg.use_motion_shortfall:
             assert plan_f is not None
-            obs_h = h_idx if obs_step_h is None else obs_step_h.long().to(device=device)
+            if obs_step_h is not None and obs_step_h.device != h_idx.device:
+                h_idx = device_h_idx
+            obs_h = h_idx if obs_step_h is None else obs_step_h.long().to(device=h_idx.device)
             if obs_h.shape != (B,):
                 raise ValueError(f"obs_step_h must have shape ({B},), got {tuple(obs_h.shape)}")
             out_of_range, future = torch.stack((
@@ -885,6 +891,7 @@ class FastCompensator(nn.Module):
                 raise ValueError(f"obs_step_h out of range [0, {H - 1}]!")
             if future:
                 raise ValueError("Causal violation: obs_step_h > step_h!")
+            obs_h = device_h_idx if obs_h is h_idx else obs_h.to(device=device, non_blocking=True)
             b_idx_sf = torch.arange(B, device=device)
             prev_idx = (obs_h - 1).clamp_min(0)
             prev_plan = plan_f[b_idx_sf, prev_idx, :6]
@@ -906,7 +913,7 @@ class FastCompensator(nn.Module):
             cond_in = torch.cat([cond_f, sf * avail_f, avail_f], dim=-1)
         else:
             cond_in = cond_f
-        return self.cond_mlp(self.cond_in_proj(cond_in) + self.step_emb(h_idx))
+        return self.cond_mlp(self.cond_in_proj(cond_in) + self.step_emb(device_h_idx))
 
     def forward(
         self,
@@ -938,6 +945,8 @@ class FastCompensator(nn.Module):
             raise ValueError(
                 f"step_h out of valid range [0, {H - 1}]: min={int(h_idx.min())}, max={int(h_idx.max())}"
             )
+        source_h_idx = h_idx
+        h_idx = h_idx.to(device=device, non_blocking=True)
         cond_f = cond_39d.float()
         plan_f: Optional[torch.Tensor] = None
         if self.cfg.use_plan_kv or self.cfg.use_motion_shortfall:
@@ -1021,7 +1030,12 @@ class FastCompensator(nn.Module):
             cond_f, ctx_tokens, v_kv_main, scale_vis_drop=False
         )
         cond_emb = self._build_cond_emb(
-            cond_f=cond_f, h_idx=h_idx, plan_f=plan_f, obs_step_h=obs_step_h, keep_prop_mask=keep_prop_mask
+            cond_f=cond_f,
+            h_idx=source_h_idx,
+            plan_f=plan_f,
+            obs_step_h=None if obs_step_h is step_h else obs_step_h,
+            keep_prop_mask=keep_prop_mask,
+            device_h_idx=h_idx,
         )
         plan_tok: Optional[torch.Tensor] = None
         kv_plan_local: Optional[torch.Tensor] = None

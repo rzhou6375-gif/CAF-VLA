@@ -2604,6 +2604,9 @@ class Queue:
         claim_backoff = {}
         claim_io_errs = {}
         errors = []
+        from caf_vla.local_features import WristPool
+
+        wrist_pool = WristPool()
         threads = []
         state_epoch = 0
 
@@ -2730,7 +2733,9 @@ class Queue:
                     scope = _job_lease.set(acquired)
                     s_scope = _job_stop_event.set(self.interrupt)
                     try:
-                        result = it.action(lambda cmd: _run_attempt(cmd, env, log, self.stop, acquired))
+                        result = it.action(lambda cmd: _run_attempt(
+                            cmd, wrist_pool.for_command(cmd, env, ROOT), log, self.stop, acquired
+                        ))
                     finally:
                         _job_stop_event.reset(s_scope)
                         _job_lease.reset(scope)
@@ -2884,6 +2889,7 @@ class Queue:
         finally:
             for t in threads:
                 t.join()
+            wrist_pool.close()
         if errors:
             raise errors[0]
         if self.stop.is_set():

@@ -80,7 +80,7 @@ def _prefetch_ram_batches(load, indices, batch_size, batches, depth):
                 future.cancel()
 
 
-def _transfer_mapped_wrist_batch(batch, device):
+def _transfer_mapped_wrist_batch(batch, device, *, host_steps=False):
     def transfer_wrist(value):
         if value is not None:
             return value.to(device=device, dtype=torch.float32, non_blocking=True)
@@ -89,12 +89,17 @@ def _transfer_mapped_wrist_batch(batch, device):
     live = batch["vis_tokens"]
     anchor = batch["vis_anchor_tokens"]
     moved = {
-        name: value.to(device=device, non_blocking=True) if value is not None else None
+        name: value if value is None or (host_steps and name in ("step_h", "obs_step_h"))
+        else value.to(device=device, non_blocking=True)
         for name, value in batch.items()
-        if name not in ("vis_tokens", "vis_anchor_tokens")
+        if name not in ("vis_tokens", "vis_anchor_tokens", "_wrist_pair")
     }
-    moved["vis_tokens"] = transfer_wrist(live)
-    moved["vis_anchor_tokens"] = moved["vis_tokens"] if anchor is live else transfer_wrist(anchor)
+    if "_wrist_pair" in batch:
+        pair = transfer_wrist(batch["_wrist_pair"])
+        moved["vis_tokens"], moved["vis_anchor_tokens"] = pair.chunk(2)
+    else:
+        moved["vis_tokens"] = transfer_wrist(live)
+        moved["vis_anchor_tokens"] = moved["vis_tokens"] if anchor is live else transfer_wrist(anchor)
     return moved
 
 
@@ -1270,7 +1275,7 @@ def train_fast_compensator(
                 )
                 load_batch = partial(
                     ds.get_batch_from_ram, device="cpu" if mmap_prefetch else device, rng=hk_rng,
-                    include_bt=False, pin_mapped_wrist=bool(mmap_prefetch),
+                    include_bt=False, pin_mapped_wrist=bool(mmap_prefetch), host_steps=True,
                 )
                 batch_count = min(steps_per_epoch, total_steps - global_step) if mmap_prefetch else steps_per_epoch
                 ram_batches = _prefetch_ram_batches(load_batch, ep_idx, batch_size, batch_count, mmap_prefetch or 1)
@@ -1282,7 +1287,7 @@ def train_fast_compensator(
             batch_wait_start = time.perf_counter()
             for batch in batch_iter:
                 if mmap_prefetch:
-                    batch = _transfer_mapped_wrist_batch(batch, device)
+                    batch = _transfer_mapped_wrist_batch(batch, device, host_steps=True)
                 batch_wait_sec += time.perf_counter() - batch_wait_start
                 if preload_ram:
                     vis = batch["vis_tokens"]
@@ -1326,7 +1331,7 @@ def train_fast_compensator(
                     cond, pchunk = apply_training_plan_noise(
                         cond=cond,
                         pchunk=pchunk,
-                        sh=sh,
+                        sh=sh.to(device=cond.device, non_blocking=True),
                         plan_noise_std=float(plan_noise_std),
                         train_horizon=int(train_horizon),
                         use_plan_kv=bool(use_plan_kv or use_motion_shortfall),
@@ -1452,6 +1457,10 @@ def train_fast_compensator(
                 ep_loss, ep_res, ep_br, ep_gate, ep_grip, ep_grad_alpha_sum,
                 ep_grad_beta_sum, ep_disp_alpha_sum, ep_r0_sat_sum,
             ) = epoch_stats.tolist()
+            wrist_rows = getattr(ds, "_wrist_rows", None)
+            if wrist_rows is not None:
+                print(f"[PERF] phase=wrist_rows epoch={ep} hits={wrist_rows.hits} "
+                      f"source_reads={wrist_rows.misses}", flush=True)
             rec = {
                 "epoch": ep,
                 "step": global_step,
@@ -1488,9 +1497,9 @@ def train_fast_compensator(
                         _ema_m = ema.shadow
                         _c_emb = _ema_m._build_cond_emb(
                             cond_f=cond.float(),
-                            h_idx=sh.long(),
+                            h_idx=sh.long().to(device=cond.device, non_blocking=True),
                             plan_f=pchunk.float() if pchunk is not None else None,
-                            obs_step_h=obs_sh,
+                            obs_step_h=obs_sh.to(device=cond.device, non_blocking=True),
                             keep_prop_mask=None,
                         )
                         _alphas_all = []
@@ -1549,6 +1558,9 @@ def train_fast_compensator(
     finally:
         if ram_batches is not None:
             ram_batches.close()
+        wrist_rows = getattr(ds, "_wrist_rows", None)
+        if wrist_rows is not None:
+            wrist_rows.close()
         wb.finish()
     assert global_step == total_steps, f"Incomplete training: {global_step} of {total_steps} steps"
     save_checkpoint(

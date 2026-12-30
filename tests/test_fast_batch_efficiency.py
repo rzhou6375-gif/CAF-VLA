@@ -79,7 +79,7 @@ def test_mapped_wrist_promotion_respects_existing_limits(monkeypatch, cache_gib,
     assert ds._ram_ds_u16_t is None
 
 
-def test_ram_r_gt_without_baseline_matches_probe_batch_and_rng():
+def _ram_r_gt_dataset():
     ds = Stage2CachedFastDataset.__new__(Stage2CachedFastDataset)
     ds._ram_loaded = True
     ds._ram_chunks = np.arange(84, dtype=np.float32).reshape(3, 2, 2, 7)
@@ -114,6 +114,11 @@ def test_ram_r_gt_without_baseline_matches_probe_batch_and_rng():
     ds.residual_scale = ResidualScale6D(sigma=np.ones(6, dtype=np.float32))
     ds.dm_norm = SimpleNamespace(unnormalize=lambda values: values)
 
+    return ds
+
+
+def test_ram_r_gt_without_baseline_matches_probe_batch_and_rng():
+    ds = _ram_r_gt_dataset()
     rows = np.array([2, 0, 0, 1])
     probe_rng = np.random.default_rng(123)
     batch_rng = np.random.default_rng(123)
@@ -132,3 +137,69 @@ def test_ram_r_gt_without_baseline_matches_probe_batch_and_rng():
         else:
             assert torch.equal(batch[key], expected), key
     assert batch_rng.bit_generator.state == probe_rng.bit_generator.state
+
+@pytest.mark.parametrize("readout,feedback", [
+    ("regime_split_gated", "fresh"), ("regime_split_gated", "stale"),
+    ("live_kv", "fresh"), ("anchor_kv", "fresh"),
+])
+def test_fast_wrist_batch_uses_once_per_source_row(tmp_path, monkeypatch, readout, feedback):
+    from caf_vla.train_stage2_fast import _transfer_mapped_wrist_batch
+
+    ds = _ram_r_gt_dataset()
+    ds.use_wrist_vis = True
+    ds.visual_readout_mode = readout
+    ds.feedback_mode = feedback
+    ds._ram_ds_u16_t = None
+    bits = torch.arange(48).reshape(3, 2, 8).bfloat16().view(torch.uint16).numpy()
+    path = tmp_path / "wrist.npy"
+    np.save(path, bits)
+    ds._mapped_wrist = np.load(path, mmap_mode="r")
+    rows = np.array([0, 0, 1, 1, 0, 1, 2])
+    reference_rng = np.random.default_rng(110)
+    actual_rng = np.random.default_rng(110)
+    expected = ds.get_batch_from_ram(rows, "cpu", reference_rng, include_bt=False)
+    obs = rows + expected["obs_step_h"].numpy()
+    sel = obs if readout == "live_kv" else rows if readout == "anchor_kv" else np.concatenate([obs, rows])
+    reads = []
+    source = ds._mapped_wrist
+
+    class CountingRows:
+        shape = source.shape
+
+        def __getitem__(self, index):
+            reads.append(int(index))
+            return source[index]
+
+    ds._mapped_wrist = CountingRows()
+    gather = data_pack._gather_wrist_rows
+
+    def cpu_only(arr, idx, *, pinned, cache=None):
+        assert pinned is True
+        return gather(arr, idx, pinned=False)
+
+    monkeypatch.setattr(data_pack, "_gather_wrist_rows", cpu_only)
+    host = ds.get_batch_from_ram(rows, "cpu", actual_rng, pin_mapped_wrist=True, host_steps=True, include_bt=False)
+    assert reads == sorted(set(sel))
+    assert ("_wrist_pair" in host) == (feedback == "fresh" and readout == "regime_split_gated")
+    received = _transfer_mapped_wrist_batch(host, "cpu", host_steps=True)
+    assert set(received) == set(expected)
+    for key, value in expected.items():
+        if value is None:
+            assert received[key] is None
+        else:
+            torch.testing.assert_close(received[key], value, rtol=0, atol=0, check_stride=True)
+    assert actual_rng.bit_generator.state == reference_rng.bit_generator.state
+    assert (received["vis_tokens"] is received["vis_anchor_tokens"]) == (feedback == "stale")
+    for name, index in [("vis_tokens", obs), ("vis_anchor_tokens", rows)]:
+        if received[name] is not None:
+            assert received[name].is_contiguous()
+            assert torch.equal(received[name], torch.from_numpy(bits[index]).view(torch.bfloat16).float())
+
+
+def test_gather_wrist_bit_patterns_and_bounds():
+    bits = np.arange(65536, dtype=np.uint16).reshape(64, 16, 64)
+    rows = np.r_[np.arange(63, -1, -1), 0, 63, 10]
+    got = data_pack._gather_wrist_rows(bits, rows, pinned=False)
+    np.testing.assert_array_equal(got.view(torch.uint16).numpy(), bits[rows])
+    with pytest.raises(IndexError):
+        data_pack._gather_wrist_rows(bits, np.array([0, 64]), pinned=False)

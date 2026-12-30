@@ -6,7 +6,6 @@ import hashlib
 import json
 import math
 import os
-import tempfile
 import time
 import uuid
 from collections import deque
@@ -22,6 +21,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from caf_vla.ckpt_io import stage_ckpt_for_load
+from caf_vla.local_features import _reserve_local_features
 from caf_vla.data_pack import read_manifest, MIMICGEN_CLEAN_INSTRUCTIONS, load_rgb_frames, resolve_stats_path
 from caf_vla.geometry import resolve_stats_bundle
 from caf_vla.precision import enforce_strict_fp32_no_tf32, peak10_milestones
@@ -31,8 +31,6 @@ from caf_vla.spindle import raw_osc_action
 IMAGENET_STATS = {"mean": [0.485, 0.456, 0.406], "std": [0.229, 0.224, 0.225]}
 CHUNK_SIZE = 16
 GRAD_CLIP_NORM = 10.0
-_LOCAL_FEATURE_HEADROOM = 60 << 30
-_LOCAL_DISK_TYPES = frozenset({"ext2", "ext3", "ext4", "xfs", "f2fs"})
 
 
 class FeatureType(str, Enum):
@@ -148,43 +146,6 @@ def build_feature_cache(encoder, rgb, path, device, batch_size=32, *, resident=F
         return np.load(path, mmap_mode="r", allow_pickle=False)
     finally:
         tmp.unlink(missing_ok=True)
-
-
-def _local_disk(directory_fd):
-    info = Path(f"/proc/self/fdinfo/{directory_fd}").read_text(encoding="ascii")
-    mount_id = next((line.split()[-1] for line in info.splitlines() if line.startswith("mnt_id:")), None)
-    if mount_id is None:
-        return False
-    with Path("/proc/self/mountinfo").open(encoding="utf-8", errors="surrogateescape") as mounts:
-        for row in mounts:
-            if row.split(" ", 1)[0] == mount_id:
-                return row.split(" - ", 1)[-1].split()[0] in _LOCAL_DISK_TYPES
-    return False
-
-
-def _available_bytes(fd):
-    stats = os.fstatvfs(fd)
-    return stats.f_bavail * stats.f_frsize
-
-
-def _reserve_local_features(size):
-    if not hasattr(os, "posix_fallocate"):
-        return None
-    with ExitStack() as directory, ExitStack() as candidate:
-        try:
-            directory_fd = os.open("/tmp", os.O_RDONLY | os.O_DIRECTORY)
-            directory.callback(os.close, directory_fd)
-            if not _local_disk(directory_fd) or _available_bytes(directory_fd) < size + _LOCAL_FEATURE_HEADROOM:
-                return None
-            backing = candidate.enter_context(tempfile.TemporaryFile(dir=f"/proc/self/fd/{directory_fd}"))
-            file_fd = backing.fileno()
-            os.posix_fallocate(file_fd, 0, size)
-            if os.fstat(file_fd).st_blocks * 512 < size or _available_bytes(directory_fd) < _LOCAL_FEATURE_HEADROOM:
-                return None
-        except OSError:
-            return None
-        candidate.pop_all()
-        return backing
 
 
 @contextmanager

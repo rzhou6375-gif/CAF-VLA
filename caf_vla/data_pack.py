@@ -559,6 +559,22 @@ def _anchor_identity(handle):
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
 
 
+def _gather_wrist_rows(source, rows, *, pinned, cache=None):
+    target = torch.empty((len(rows), *source.shape[1:]), dtype=torch.uint16, pin_memory=pinned)
+    out = target.numpy()
+    previous = None
+    for slot in np.argsort(rows):
+        row = rows[slot]
+        if previous is not None and row == rows[previous]:
+            out[slot] = out[previous]
+        elif cache is not None:
+            cache.read(source, row, out[slot])
+        else:
+            out[slot] = source[row]
+        previous = slot
+    return target.view(torch.bfloat16)
+
+
 class Stage2CachedFastDataset(Dataset):
 
     def __init__(
@@ -858,7 +874,8 @@ class Stage2CachedFastDataset(Dataset):
                 self._ram_ds_u16_t = torch.from_numpy(np.ascontiguousarray(arr))
                 self._mapped_wrist = None
             else:
-                self._mapped_wrist = np.load(self.deepstack_cache_path, mmap_mode="r", allow_pickle=False)
+                from caf_vla.local_features import mapped_wrist
+                self._mapped_wrist, self._wrist_rows = mapped_wrist(self.deepstack_cache_path)
         else:
             ds_bytes = int(np.prod(self._expected_ds_shape)) * 2
             for cg_p in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
@@ -995,6 +1012,7 @@ class Stage2CachedFastDataset(Dataset):
         *,
         include_bt: bool = True,
         pin_mapped_wrist: bool = False,
+        host_steps: bool = False,
     ) -> Dict[str, Optional[torch.Tensor]]:
         assert self._ram_loaded and self._ram_chunks is not None
         assert self._ram_ct is not None and self._ram_cv is not None
@@ -1037,7 +1055,7 @@ class Stage2CachedFastDataset(Dataset):
         g_t0 = ep_start + t0_eff
         g_t = g_t0 + h
         g_obs = g_t0 if self.feedback_mode == "stale" else g_t
-        plan_chunk = np.asarray(self._ram_chunks[g_t0, k_sel, :, :], dtype=np.float32).copy()
+        plan_chunk = np.asarray(self._ram_chunks[g_t0, k_sel, :, :], dtype=np.float32)
         if self.k4_empirical_plan_noise > 0.0 and self.num_rollouts_k >= 3 and (self.deterministic_h is None):
             r_emp = self._k4_aug_rng
             o1 = r_emp.integers(1, self.num_rollouts_k, size=B, dtype=np.int64)
@@ -1092,7 +1110,7 @@ class Stage2CachedFastDataset(Dataset):
         ]
         if self.include_robot_id:
             cond_parts.append(self._flat_robot_oh[g_obs])
-        cond_arr = np.concatenate(cond_parts, axis=1).astype(np.float32)
+        cond_arr = np.concatenate(cond_parts, axis=1).astype(np.float32, copy=False)
         if self.is_per_robot_scale:
             assert isinstance(self.residual_scale, PerRobotResidualScale6D)
             r_tar_arr = self.residual_scale.normalize_for_robot(r_raw, rids)
@@ -1101,14 +1119,17 @@ class Stage2CachedFastDataset(Dataset):
         z_arr = self._flat_z_star[g_t]
         vis_t: Optional[torch.Tensor] = None
         vis_anc_t: Optional[torch.Tensor] = None
+        mapped_pair = None
         if self.use_wrist_vis:
             assert self._ram_ds_u16_t is not None or self._mapped_wrist is not None
 
             def _fetch_ds(g_indices: np.ndarray) -> torch.Tensor:
                 if self._mapped_wrist is not None:
-                    view = torch.from_numpy(self._mapped_wrist[g_indices])
                     if pin_mapped_wrist:
-                        return view.view(torch.bfloat16).pin_memory()
+                        return _gather_wrist_rows(
+                            self._mapped_wrist, g_indices, pinned=True, cache=getattr(self, "_wrist_rows", None)
+                        )
+                    view = torch.from_numpy(self._mapped_wrist[g_indices])
                     return view.view(torch.bfloat16).to(device=device, dtype=torch.float32, non_blocking=True)
                 idx_t = torch.from_numpy(g_indices).to(device=self._ram_ds_u16_t.device, non_blocking=True)
                 source = self._ram_ds_u16_t
@@ -1121,10 +1142,14 @@ class Stage2CachedFastDataset(Dataset):
                 vis_t = _fetch_ds(g_obs)
             elif self.visual_readout_mode == "anchor_kv":
                 vis_anc_t = _fetch_ds(g_t0)
+            elif self.feedback_mode == "stale":
+                vis_t = vis_anc_t = _fetch_ds(g_obs)
             else:
-                vis_t = _fetch_ds(g_obs)
-                vis_anc_t = vis_t if self.feedback_mode == "stale" else _fetch_ds(g_t0)
-        step_h_t = torch.from_numpy(h).to(device=device, non_blocking=True)
+                pair = _fetch_ds(np.concatenate((g_obs, g_t0)))
+                vis_t, vis_anc_t = pair[:B], pair[B:]
+                if pin_mapped_wrist and self._mapped_wrist is not None:
+                    mapped_pair = pair
+        step_h_t = torch.from_numpy(h).to(device="cpu" if host_steps else device, non_blocking=True)
         obs_step_h_t = torch.zeros_like(step_h_t) if self.feedback_mode == "stale" else step_h_t
         out_batch: Dict[str, Optional[torch.Tensor]] = {
             "vis_tokens": vis_t,
@@ -1148,6 +1173,8 @@ class Stage2CachedFastDataset(Dataset):
             "g_valid": torch.from_numpy(g_valid_t).to(device=device, non_blocking=True),
             "w_valid": torch.from_numpy(self._flat_arm_active[g_t]).to(device=device, non_blocking=True),
         }
+        if mapped_pair is not None:
+            out_batch["_wrist_pair"] = mapped_pair
         if include_bt:
             out_batch["b_t"] = torch.from_numpy(b_t).to(device=device, non_blocking=True)
         return out_batch
@@ -1156,6 +1183,7 @@ class Stage2CachedFastDataset(Dataset):
         state = self.__dict__.copy()
         for k in (
             "_mapped_wrist",
+            "_wrist_rows",
             "_h5_anc",
             "_h5_ds",
             "_ram_chunks",

@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from caf_vla import a2c2_adapter as adapter
+from caf_vla import local_features
 
 
 @pytest.mark.parametrize("fs,accepted", [("ext4", True), ("xfs", True), ("nfs4", False), ("overlay", False)])
@@ -25,8 +26,8 @@ def test_local_scratch_mount_id(fs, accepted, monkeypatch):
             return io.StringIO("74 1 8:1 / / rw - ext4 /dev/sda rw\n"
                                f"75 74 0:43 / /tmp rw - {fs} scratch rw\n")
 
-    monkeypatch.setattr(adapter, "Path", ProcFile)
-    assert adapter._local_disk(12) is accepted
+    monkeypatch.setattr(local_features, "Path", ProcFile)
+    assert local_features._local_disk(12) is accepted
 
 
 @pytest.mark.parametrize("condition", ["local", "network", "no_space", "unavailable", "sparse", "race"])
@@ -58,15 +59,15 @@ def test_reservation_requires_actual_blocks_and_headroom(condition, monkeypatch)
         created.append(dir)
         return backing
 
-    monkeypatch.setattr(adapter, "os", SimpleNamespace(
+    monkeypatch.setattr(local_features, "os", SimpleNamespace(
         O_RDONLY=0, O_DIRECTORY=1, open=lambda path, flags: 100, close=closed_dirs.append,
         fstat=lambda fd: SimpleNamespace(st_blocks=7 if condition == "sparse" else 8),
         posix_fallocate=allocate,
     ))
-    monkeypatch.setattr(adapter, "_local_disk", lambda fd: condition != "network")
-    monkeypatch.setattr(adapter, "_available_bytes", available)
-    monkeypatch.setattr(adapter, "tempfile", SimpleNamespace(TemporaryFile=temporary))
-    result = adapter._reserve_local_features(size)
+    monkeypatch.setattr(local_features, "_local_disk", lambda fd: condition != "network")
+    monkeypatch.setattr(local_features, "_available_bytes", available)
+    monkeypatch.setattr(local_features, "tempfile", SimpleNamespace(TemporaryFile=temporary))
+    result = local_features._reserve_local_features(size)
     assert closed_dirs == [100]
     if condition in ("network", "no_space"):
         assert not created
