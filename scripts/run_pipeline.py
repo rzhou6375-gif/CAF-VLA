@@ -1726,8 +1726,7 @@ def benchmark_train(r, portfolio, include_csdw, track, sync, run):
     if not (run.ready(a2_cmd) and run.ready(cmd_fresh_train) and run.ready(cmd_stale_train)):
         _run_feature_pair(r, "cmd", run, wrist=not (run.ready(cmd_fresh_train) and run.ready(cmd_stale_train)))
     run(a2_cmd)
-    run(cmd_fresh_train)
-    run(cmd_stale_train)
+    run.fast_variants((cmd_fresh_train, cmd_stale_train))
     sync.archive(r.out / "a2c2")
     sync.archive(r.out / "cmd_fresh")
     sync.archive(r.out / "cmd_stale_trained")
@@ -2490,6 +2489,7 @@ def init_context(args, root, data):
     env.setdefault("CAF_FAST_VERIFY", "1")
     if bool(getattr(args, "train_only", False)):
         env["CAF_SKIP_EGL_ENV"] = "1"
+        env.setdefault("CAF_FAST_PER_GPU", "2")
     env["CAF_LOCAL_FAST_TRAIN"] = "1" if _local_fast_train(args) else "0"
     env.update(
         CAF_BASE_VLM=str(data / QWEN),
@@ -3392,6 +3392,20 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
     for recipe in recipes.values():
         groups[recipe.robot].append(recipe)
     mg_recipes = {t: r for t, r in recipes.items() if not r.rc}
+
+    def mg_train_items():
+        return [
+            MixedJob(
+                stage="benchmark_train",
+                key=task,
+                action=partial(benchmark_train, recipe, portfolio, args.rc_include_csdw, args.track_c, sync),
+                width=1,
+                after=prune,
+                inputs_digest=(lambda r=recipe: _mg12_train_inputs_digest(root, r, portfolio)),
+            )
+            for task, recipe in sorted(mg_recipes.items(), key=lambda kv: -kv[1].steps)
+        ]
+
     stage2_fast_handled = False
     if fast_schedule and rc in tasks:
         r_rc = recipes[rc]
@@ -3553,17 +3567,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
                         inputs_digest=(lambda grp=group: _spindle_inputs_digest(root, grp, include_pack_stats=True)),
                     )
                 )
-        for t_mg, r_mg in sorted(mg_recipes.items(), key=lambda kv: -kv[1].steps):
-            stage2_items.append(
-                MixedJob(
-                    stage="benchmark_train",
-                    key=t_mg,
-                    action=partial(benchmark_train, r_mg, portfolio, args.rc_include_csdw, args.track_c, sync),
-                    width=1,
-                    after=prune,
-                    inputs_digest=(lambda r_cur=r_mg: _mg12_train_inputs_digest(root, r_cur, portfolio)),
-                )
-            )
+        stage2_items.extend(mg_train_items())
         if need_cmd_stage:
             for k_c in ("a2c2", "cmd_fresh", "cmd_stale_trained"):
                 stage2_items.append(
@@ -3672,12 +3676,16 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
             warn_only=bool(args.train_only and not args.smoke),
         )
     if (not stage2_fast_handled) and args.train_only:
-        queue.run(
-            "benchmark_train",
-            {t: partial(benchmark_train, r, portfolio, args.rc_include_csdw, args.track_c, sync) for t, r in mg_recipes.items()},
-            after=prune,
-            inputs_digest={t: (lambda r_mg=r: _mg12_train_inputs_digest(root, r_mg, portfolio)) for t, r in mg_recipes.items()},
-        )
+        if (args.mg_only and len(queue.ids) >= 8 and _fast_schedule_env_enabled()
+                and queue.env.get("CAF_FAST_PER_GPU") == "2"):
+            queue.run_mixed(mg_train_items())
+        else:
+            queue.run(
+                "benchmark_train",
+                {t: partial(benchmark_train, r, portfolio, args.rc_include_csdw, args.track_c, sync) for t, r in mg_recipes.items()},
+                after=prune,
+                inputs_digest={t: (lambda r_mg=r: _mg12_train_inputs_digest(root, r_mg, portfolio)) for t, r in mg_recipes.items()},
+            )
     elif not stage2_fast_handled:
         queue.run(
             "benchmark",

@@ -994,8 +994,7 @@ def train_fast_compensator(
     loader = None
     mmap_prefetch = 0
     if preload_ram:
-        thread_cap = 2 if os.environ.get("CAF_GPU_SHARED") == "1" else 4
-        torch.set_num_threads(min(thread_cap, max(1, torch.get_num_threads())))
+        torch.set_num_threads(min(4, max(1, torch.get_num_threads())))
         ds.preload_caches_to_ram(
             shared_ds_u16_t=shared_ds_u16_t, preloaded_plan_chunks=preloaded_plan_chunks
         )

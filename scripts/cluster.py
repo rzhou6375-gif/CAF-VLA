@@ -2488,21 +2488,15 @@ class MixedJob:
 
 
 def _run_fast_variants(commands, record, dispatch, prepare, partner_env, env, log, stop, lease):
-    sample = next((c for c in commands if "--no_wrist_vis" not in c.args), None)
-    parallel = False
-    if len(commands) > 1 and sample is not None:
-        wrist = ROOT / sample.args[sample.args.index("--deepstack_cache_h5") + 1]
-        try:
-            parallel = wrist.suffix == ".npy" and 0 < wrist.stat().st_size <= (16 << 30)
-        except OSError:
-            pass
-    if not parallel:
+    if len(commands) < 2:
         for cmd in commands:
             dispatch(cmd)
             record(cmd)
         return
 
+    sample = next((c for c in commands if "--no_wrist_vis" not in c.args), commands[0])
     prepare(sample)
+    print(f"[SCHEDULE] job={log.stem} fast_variants={len(commands)} fast_per_gpu=2", flush=True)
     first = dict(env, CAF_GPU_SHARED="1")
     second = dict(partner_env(), CAF_GPU_SHARED="1", CAF_JOB_LEASE=env["CAF_JOB_LEASE"])
     other_log = log.with_suffix(".fast2.log")
@@ -2512,13 +2506,13 @@ def _run_fast_variants(commands, record, dispatch, prepare, partner_env, env, lo
         record(cmd)
 
     with ThreadPoolExecutor(max_workers=1) as pool:
-        for i in range(0, len(commands), 2):
-            other = None
-            if i + 1 < len(commands):
-                other = pool.submit(copy_context().run, run, commands[i + 1], second, other_log)
+        for i in range(0, len(commands) - 1, 2):
+            other = pool.submit(copy_context().run, run, commands[i + 1], second, other_log)
             run(commands[i], first, log)
-            if other is not None:
-                other.result()
+            other.result()
+    if len(commands) % 2:
+        dispatch(commands[-1])
+        record(commands[-1])
 
 
 class Queue:
@@ -2744,11 +2738,10 @@ class Queue:
         generation = self.run_uuid or uuid.uuid4().hex
         cond = threading.Condition()
         free_slots = list(range(n_local))
-        packing = (
-            self.env.get("CAF_FAST_PER_GPU") == "2"
-            and all(it.width == 1 for it in items)
-            and any(it.share_fast_gpu for it in items)
-        )
+        dual_fast = self.env.get("CAF_FAST_PER_GPU") == "2" and all(it.width == 1 for it in items)
+        packing = dual_fast and any(it.share_fast_gpu for it in items)
+        if any(it.share_fast_gpu or it.stage == "benchmark_train" for it in items):
+            print(f"[SCHEDULE] local_gpus={n_local} fast_per_gpu={2 if dual_fast else 1}", flush=True)
         shared_slots = {}
         done_ids = set()
         running_ids = set()
@@ -2913,7 +2906,8 @@ class Queue:
                     scope = _job_lease.set(acquired)
                     s_scope = _job_stop_event.set(self.interrupt)
                     try:
-                        group = it.stage == "benchmark_train" and reuse_fast and _checkpoint_staging_enabled(env)
+                        group = (it.stage == "benchmark_train" and self.env.get("CAF_LOCAL_FAST_TRAIN") == "1"
+                                 and _checkpoint_staging_enabled(env))
                         if group:
                             from caf_vla.ckpt_io import launch_checkpoint_pin
                             from caf_vla.local_features import stage_group_inputs
@@ -2936,7 +2930,7 @@ class Queue:
                             with wrist_pool.use(cmd, env, ROOT) as launch_env:
                                 return _run_attempt(cmd, launch_env, log, self.stop, acquired)
 
-                        if group and self.env.get("CAF_FAST_PER_GPU") == "2" and all(x.width == 1 for x in items):
+                        if dual_fast and it.stage == "benchmark_train" and not it.share_fast_gpu:
                             def fast_variants(commands, record):
                                 _run_fast_variants(
                                     commands, record, dispatch, prepare,
@@ -3042,7 +3036,7 @@ class Queue:
                         if now_mono < claim_backoff.get(ident, 0.0):
                             continue
                         n_free = len(free_slots)
-                        if packing and len(running_ids) >= 16:
+                        if packing and len(running_ids) >= 2 * n_local:
                             break
                     if n_free == 0 and not packing:
                         break

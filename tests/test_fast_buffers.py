@@ -65,7 +65,7 @@ def test_foreach_stats_preserve_missing_gradient_semantics(split):
 def test_shared_gpu_never_promotes_oversized_tables(monkeypatch):
     dataset = object.__new__(Stage2CachedFastDataset)
     dataset._ram_ds_u16_t = None
-    dataset._mapped_wrist = type("Mapped",(),{"nbytes":17<<30})()
+    dataset._mapped_wrist = type("Mapped",(),{"nbytes":(24<<30)+1})()
     monkeypatch.setenv("CAF_GPU_SHARED","1")
     monkeypatch.setattr(torch.cuda, "mem_get_info",lambda dev: pytest.fail("Oversized cache"))
     assert dataset.promote_wrist_cache_to_cuda(torch.device("cuda")) == 0
@@ -73,3 +73,21 @@ def test_shared_gpu_never_promotes_oversized_tables(monkeypatch):
     for free,total in ((43,80),(48,48)):
         monkeypatch.setattr(torch.cuda,"mem_get_info",lambda dev:(free<<30,total<<30))
         assert dataset.promote_wrist_cache_to_cuda(torch.device("cuda")) == 0
+
+@pytest.mark.parametrize("size,free,total,eligible", [
+    (13,78,79,True),(16.2,60,79,True),(16.3,60,79,True),(18,56,79,False),
+    (24,78,79,True),(24,78,78,True),(24,68,70,False),(18,53,79,False),
+    (24,70,79,False),(18,60,79,True),(18,59,79,False),
+    (31,78,79,False),(34,78,79,False),
+])
+def test_shared_wrist_budget_preserves_host_fallback(monkeypatch,size,free,total,eligible):
+    monkeypatch.setenv("CAF_GPU_SHARED","1")
+    monkeypatch.setattr(torch.cuda,"mem_get_info",lambda dev:(free<<30,total<<30))
+    dataset = object.__new__(Stage2CachedFastDataset)
+    dataset._mapped_wrist = None
+    n = int(size*(1<<29))
+    host = torch.zeros(1,dtype=torch.uint16).expand(n)
+    dataset._ram_ds_u16_t = host
+    result = dataset.promote_wrist_cache_to_cuda(torch.device("cpu"))
+    assert result == (2*n if eligible else 0)
+    assert dataset._ram_ds_u16_t is host
