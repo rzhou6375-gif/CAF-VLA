@@ -24,9 +24,12 @@ try:
     tmp_mp.set_sharing_strategy("file_system")
 except Exception:
     pass
+from caf_vla.visual_identity import same_visual
 from caf_vla.precision import enforce_strict_fp32_no_tf32, peak10_milestones
 from caf_vla.ckpt_io import stage_ckpt_for_load
 from caf_vla.data_pack import (
+    context_rows,
+    resident_context,
     Stage2CachedFastDataset,
     _anchor_identity,
     validate_c1_provenance,
@@ -1006,11 +1009,12 @@ def train_fast_compensator(
         use_final_adaln=use_final_adaln,
     )
     if ref_ckpt_obj is not None:
-        req_ref_keys = (
-            ("manifest_sha256", "normalizer_sha256", "slow_ckpt_sha256")
-            if allow_cross_layer_visual_cache
-            else ("manifest_sha256", "normalizer_sha256", "slow_ckpt_sha256", "deepstack_visual_sha256")
-        )
+        req_ref_keys = ("manifest_sha256", "normalizer_sha256", "slow_ckpt_sha256")
+        if not allow_cross_layer_visual_cache and not same_visual(
+            ref_ckpt_obj.get("visual_source_v1"), ref_ckpt_obj.get("deepstack_visual_sha256"),
+            ds.visual_source_v1, ds.deepstack_visual_sha256,
+        ):
+            raise ValueError("reference_fast visual identity mismatch")
         for req_k in req_ref_keys:
             exp_v = ds.manifest["manifest_sha256"] if req_k == "manifest_sha256" else getattr(ds, req_k)
             assert str(ref_ckpt_obj.get(req_k)) == str(exp_v), f"reference_fast mismatch on {req_k}!"
@@ -1224,6 +1228,7 @@ def train_fast_compensator(
             "visual_tap": ds.visual_tap,
             "token_layout": ds.token_layout,
             "deepstack_visual_sha256": ds.deepstack_visual_sha256,
+            "visual_source_v1": ds.visual_source_v1,
             "target_type": target_type,
             "residual_target_mode": residual_target_mode,
             "feedback_mode": feedback_mode,
@@ -1260,6 +1265,7 @@ def train_fast_compensator(
         config={"tier": tier, "mode": mode, "seed": seed, "total_steps": total_steps, "lr": lr},
         enabled=not smoke,
     )
+    ctx_tables = resident_context(device, ds._ram_ct, ds._ram_cv) if preload_ram and not smoke else None
     reached_max_steps = False
     ram_batches = None
     try:
@@ -1276,6 +1282,7 @@ def train_fast_compensator(
                 load_batch = partial(
                     ds.get_batch_from_ram, device="cpu" if mmap_prefetch else device, rng=hk_rng,
                     include_bt=False, pin_mapped_wrist=bool(mmap_prefetch), host_steps=True,
+                    defer_context=ctx_tables is not None,
                 )
                 batch_count = min(steps_per_epoch, total_steps - global_step) if mmap_prefetch else steps_per_epoch
                 ram_batches = _prefetch_ram_batches(load_batch, ep_idx, batch_size, batch_count, mmap_prefetch or 1)
@@ -1292,8 +1299,10 @@ def train_fast_compensator(
                 if preload_ram:
                     vis = batch["vis_tokens"]
                     vis_a = batch["vis_anchor_tokens"]
-                    ct = batch["c_text"]
-                    cv = batch["c_vis"]
+                    if ctx_tables is not None:
+                        ct, cv = context_rows(ctx_tables, batch["_context_rows"])
+                    else:
+                        ct, cv = batch["c_text"], batch["c_vis"]
                     cond = batch["cond_39d"]
                     pchunk = batch["plan_chunk_norm"]
                     sh = batch["step_h"]
@@ -1592,6 +1601,7 @@ def train_fast_compensator(
                 "single_pass_allowed": bool(allow_single_pass_c1_logged),
                 "final_ckpt": final_ckpt.name,
                 "saved_ckpts": saved_ckpts_manifest,
+                "visual_source_v1": ds.visual_source_v1,
                 "epochs": int(eff_stop_epoch),
                 "global_step": int(global_step),
                 "manifest_sha256": ds.manifest["manifest_sha256"],

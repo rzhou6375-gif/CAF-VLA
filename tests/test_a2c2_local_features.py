@@ -140,11 +140,14 @@ def test_pinned_prefetch_only_commits_delivered_samples(consume, monkeypatch):
     main_thread = get_ident()
     pin_calls = []
 
-    def pin(tensor):
-        pin_calls.append(get_ident())
-        return tensor
+    empty = torch.empty
 
-    monkeypatch.setattr(torch.Tensor, "pin_memory", pin)
+    def allocate(*args, pin_memory=False, **kwargs):
+        assert pin_memory
+        pin_calls.append(get_ident())
+        return empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", allocate)
     rng, preview_rng, expected_rng = (np.random.default_rng(42) for _ in range(3))
     lengths = [11, 8]
     batches = adapter.anchor_batches(lengths, rng, 3)
@@ -165,6 +168,50 @@ def test_pinned_prefetch_only_commits_delivered_samples(consume, monkeypatch):
     assert rng.bit_generator.state == expected_rng.bit_generator.state
     assert consume <= len(pin_calls) <= 7
     assert len(set(pin_calls)) == 1 and main_thread not in pin_calls
+
+
+def test_pinned_a2c2_reads_only_selected_rows_and_preserves_bits(tmp_path, monkeypatch):
+    bits = np.array([0x80000000, 0x7FC0ABCD, 0x3F800000, 0x00000001,
+                     0xFF800000, 0x00000000], dtype=np.uint32).reshape(3, 2)
+    path = tmp_path / "cache.npy"
+    np.save(path, bits.view(np.float32))
+    maps = np.load(path, mmap_mode="r")
+
+    class RowReads:
+        dtype = maps.dtype
+        shape = maps.shape
+
+        def __getitem__(self, row):
+            assert isinstance(row, np.integer)
+            return maps[row]
+
+    empty = torch.empty
+    allocated = []
+
+    def allocate(*args, pin_memory=False, **kwargs):
+        assert pin_memory
+        allocated.append(empty(*args, **kwargs))
+        return allocated[-1]
+
+    monkeypatch.setattr(torch, "empty", allocate)
+    rows = np.array([2, 0, 2, -2, 1], dtype=np.int64)
+    starts = iter([(rows, rows, rows)])
+    with adapter.closing(adapter._training_batches(
+        starts, np.random.default_rng(1), 1, 1, RowReads(), device="cuda"
+    )) as batches:
+        actual = next(batches)[-1]
+        assert allocated == [actual]
+        np.testing.assert_array_equal(actual.numpy().view(np.uint32), bits[rows])
+
+    for invalid in (3, -4):
+        rows = np.array([0, invalid], dtype=np.int64)
+        starts = iter([(rows, rows, rows)])
+        with adapter.closing(adapter._training_batches(
+            starts, np.random.default_rng(1), 1, 1, RowReads(), device="cuda"
+        )) as batches:
+            with pytest.raises(IndexError):
+                next(batches)
+    maps._mmap.close()
 
 
 @pytest.mark.parametrize("local,fresh,resume,expected", [

@@ -903,7 +903,7 @@ def check_training_asset_snapshot(snapshot, *, stop):
 
 
 def verified_training_assets(
-    data_dir, *, prepare_links, stop, snapshot=None, skip_rua=True, prebuilt_inputs=False, verify_resnet=False,
+    data_dir, *, prepare_links, stop, snapshot=None, skip_rua=True, prebuilt_inputs=False, verify_small_models=False,
 ):
     from scripts.cluster import _retry_control_io
 
@@ -915,9 +915,8 @@ def verified_training_assets(
         start = time.monotonic()
         identity = _retry_control_io(lambda: _asset_identity(path.stat()), stop=stop)
         size = identity[2]
-        if (not prebuilt_inputs and (not fast_verify or size < _SHA256_MEMO_MIN_BYTES)) or (
-            verify_resnet and path == data / RESNET
-        ):
+        check_small = not prebuilt_inputs or (verify_small_models and path not in (data / VLACT, data / RESNET))
+        if not fast_verify or (check_small and size < _SHA256_MEMO_MIN_BYTES):
             if size >= _SHA256_MEMO_MIN_BYTES:
                 print(f"[PERF] phase=asset_digest_start file={path.name}", flush=True)
             result = _retry_control_io(lambda: sha256_file(path, stop=stop), stop=stop)

@@ -1138,7 +1138,13 @@ class CompletedCommands:
 
     def ready(self, cmd):
         stamp = self.stamp(cmd)
-        return stamp.is_file() and (record := self.snapshot(cmd)) is not None and record == read_json(stamp)
+        if cmd.module not in ("caf_vla.train_stage2_fast", "caf_vla.a2c2_adapter"):
+            return stamp.is_file() and (record := self.snapshot(cmd)) is not None and record == read_json(stamp)
+        try:
+            saved = read_json(stamp)
+        except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
+            return False
+        return isinstance(saved, dict) and saved == self.snapshot(cmd)
 
     def __call__(self, cmd):
         check_cli(cmd)
@@ -4553,7 +4559,7 @@ class _BarrierStateUnknownError(TimeoutError):
 
 
 def _startup_timeout():
-    if os.environ.get("CAF_FRESH_INPUTS") != "1":
+    if os.environ.get("CAF_FRESH_INPUTS") != "1" and os.environ.get("CAF_RESUME_INPUTS") != "1":
         return None
     seconds = int(os.environ.get("CAF_STARTUP_TIMEOUT_S", "600"))
     if seconds <= 0:
@@ -4567,6 +4573,7 @@ def generation_barrier(
     nodes,
     timeout=None,
     *,
+    deadline=None,
     rank_lease=None,
     assets_provenance_sha="",
     launch_mode="full",
@@ -4577,7 +4584,8 @@ def generation_barrier(
     control = queue.control
     if timeout is None:
         timeout = _startup_timeout() or 14400
-    deadline = time.monotonic() + timeout
+    if deadline is None:
+        deadline = time.monotonic() + timeout
     marker = control / "ready.json"
     launch = control / "launch.json"
     joined_dead_since = None
@@ -5019,8 +5027,8 @@ def _verify_local_training_assets(queue, data, contract_path, *, snapshot=None, 
         recorded = (resume_record or {}).get("models", {})
         check_small = any(m.get("small_file_sha256") for m in recorded.values())
         return verified_training_assets(
-            data, prepare_links=False, stop=stop, snapshot=snapshot, prebuilt_inputs=not check_small,
-            verify_resnet=resume_record is not None,
+            data, prepare_links=False, stop=stop, snapshot=snapshot, prebuilt_inputs=True,
+            verify_small_models=check_small,
         )
 
     def verify(_run):
@@ -5398,6 +5406,7 @@ def main(argv=None):
                 rank,
                 total_nodes,
                 prefetch=offline_packs and not fast_assets and not primary,
+                deadline=startup_deadline,
                 rank_lease=acquired,
                 assets_provenance_sha=prov_sha,
                 launch_mode=cur_launch_mode,

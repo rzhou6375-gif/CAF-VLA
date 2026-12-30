@@ -144,7 +144,7 @@ def test_fresh_validates_metadata_without_copy_or_large_body_hash(tmp_path, monk
     assert merged["models"]["Qwen/" + assets.QWEN]["small_file_sha256"] == {"config.json": receipt_data["files"]["config.json"]}
     assert pipeline._contract_provenance_sha(merged) == pipeline._contract_provenance_sha(actual)
     assert pipeline._merge_and_check_provenance(merged, checked) == merged
-    for old, filenames in ((actual, [assets.RESNET]), (merged, [assets.RESNET, "config.json"])):
+    for old, filenames in ((actual, []), (merged, ["config.json"])):
         small_files.clear()
         new = pipeline._verify_local_training_assets(queue, data, contract, fresh=True, resume_record=old)
         assert sorted(small_files) == sorted(filenames)
@@ -162,7 +162,14 @@ def test_fresh_validates_metadata_without_copy_or_large_body_hash(tmp_path, monk
         assets.check_training_asset_snapshot(snapshot, stop=queue.stop)
     large.write_bytes(b"w" * 128)
     (data / assets.RESNET).write_bytes(b"broken")
+    small_files.clear()
+    resumed = pipeline._verify_local_training_assets(queue, data, contract, fresh=True, resume_record=actual)
+    assert small_files == []
+    assert resumed["resnet_expected_sha256"] == assets.RESNET_SHA256 and "resnet_sha256" not in resumed
     with pytest.raises(ValueError, match="ResNet"):
+        assets.verified_training_assets(data, prepare_links=False, stop=queue.stop)
+    (data / assets.RESNET).write_bytes(b"")
+    with pytest.raises(ValueError, match="ResNet-18 checkpoint is empty"):
         pipeline._verify_local_training_assets(queue, data, contract, fresh=True, resume_record=actual)
     (data / assets.RESNET).write_bytes(b"resnet")
     with shard.open("ab") as out:

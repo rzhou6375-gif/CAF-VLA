@@ -203,3 +203,52 @@ def test_gather_wrist_bit_patterns_and_bounds():
     np.testing.assert_array_equal(got.view(torch.uint16).numpy(), bits[rows])
     with pytest.raises(IndexError):
         data_pack._gather_wrist_rows(bits, np.array([0, 64]), pinned=False)
+
+
+@pytest.mark.parametrize("mapped", [False, True])
+def test_cached_context_identical_batches_and_rng(mapped):
+    from caf_vla.train_stage2_fast import _transfer_mapped_wrist_batch
+
+    ds = _ram_r_gt_dataset()
+    rows = np.array([2, 0, 0, 1])
+    base, cached = np.random.default_rng(778), np.random.default_rng(778)
+    tables = (torch.from_numpy(ds._ram_ct), torch.from_numpy(ds._ram_cv))
+    for _ in range(3):
+        expected = ds.get_batch_from_ram(rows, "cpu", base, include_bt=False, host_steps=True)
+        batch = ds.get_batch_from_ram(rows, "cpu", cached, include_bt=False, host_steps=True, defer_context=True)
+        assert "c_text" not in batch and "c_vis" not in batch
+        if mapped:
+            batch = _transfer_mapped_wrist_batch(batch, "cpu", host_steps=True)
+        idx = batch.pop("_context_rows")
+        batch["c_text"], batch["c_vis"] = data_pack.context_rows(tables, idx)
+        torch.testing.assert_close(batch, expected, atol=0, rtol=0, check_stride=True)
+        hidden = torch.cat(tables, dim=-1)
+        selected, = data_pack.context_rows((hidden,), idx)
+        assert torch.equal(selected, hidden[idx.numpy()])
+    assert base.bit_generator.state == cached.bit_generator.state
+
+
+def test_context_cache_reserves_headroom_and_keeps_host_on_oom(monkeypatch):
+    table = torch.arange(96, dtype=torch.float32).reshape(3, 32)
+    monkeypatch.setenv("CAF_LOCAL_FAST_TRAIN", "1")
+    monkeypatch.setenv("CAF_GPU_SHARED", "0")
+    assert data_pack.resident_context("cpu", table) is None
+    calls = []
+
+    def transfer(tensor, device):
+        calls.append(device)
+        if len(calls) == 2:
+            raise torch.cuda.OutOfMemoryError()
+        return tensor
+
+    monkeypatch.setattr(torch.Tensor, "to", transfer)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (24 * 1024**3, 0))
+    assert data_pack.resident_context("cuda", table) is None
+    assert not calls
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (78 * 1024**3, 0))
+    assert data_pack.resident_context("cuda", table, table.numpy()) is None
+    assert len(calls) == 2
+    assert data_pack.resident_context("cuda", table)[0] is table
+    monkeypatch.setenv("CAF_GPU_SHARED", "1")
+    assert data_pack.resident_context("cuda", table) is None
+    assert len(calls) == 3

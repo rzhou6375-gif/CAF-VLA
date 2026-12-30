@@ -8,6 +8,7 @@ import h5py
 import numpy as np
 import torch
 
+from caf_vla.visual_identity import require_online_visual
 from caf_vla.cache_builder import load_slow_wrapper_from_ckpt, rollout_seed
 from scripts.cluster import slow_checkpoint_sha
 from caf_vla.ckpt_io import stage_ckpt_for_load
@@ -85,8 +86,8 @@ def run_b64_vs_b1_parity(
     state_encoder = sb["state_encoder"]
     dm_norm = sb["dm_norm"]
     act_norm = dm_norm
-    slow_ckpt = stage_ckpt_for_load(slow_ckpt)
     slow_sha = slow_checkpoint_sha(slow_ckpt)
+    slow_ckpt = stage_ckpt_for_load(slow_ckpt)
     expected = {
         "manifest_sha256": man["manifest_sha256"],
         "normalizer_sha256": sb["normalizer_sha256"],
@@ -132,14 +133,12 @@ def run_b64_vs_b1_parity(
         for f in (hanc, hw):
             if any(f.attrs.get(k) != v for k, v in expected.items()):
                 raise ValueError("Cache identity does not match the motion model")
-        prefix = slow.deepstack.compute_prefix_weights_sha256()
-        if (
-            not prefix
-            == hw.attrs["deepstack_visual_sha256"]
-            == hanc.attrs["visual_prefix_sha256"]
-            == fckpt["deepstack_visual_sha256"]
-        ):
-            raise ValueError("Visual prefix mismatch")
+        require_online_visual(
+            slow.deepstack, slow_sha,
+            (hw.attrs, "deepstack_visual_sha256"),
+            (hanc.attrs, "visual_prefix_sha256"),
+            (fckpt, "deepstack_visual_sha256"),
+        )
         rng_seed = int(hanc.attrs["rng_seed"])
         rgb, offsets = load_rgb_frames(pack_dir, man, fit_only=True)
         wrist = hw["deepstack_wrist"]
@@ -347,7 +346,7 @@ def main() -> None:
         if path is None:
             return None
         return _read_c1(
-            path, target, prov["manifest_sha256"], slow_checkpoint_sha(stage_ckpt_for_load(ckpt)),
+            path, target, prov["manifest_sha256"], slow_checkpoint_sha(ckpt),
             prov["normalizer_sha256"],
         )
 

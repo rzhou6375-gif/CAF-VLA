@@ -22,7 +22,7 @@ import torch.nn.functional as F
 
 from caf_vla.ckpt_io import stage_ckpt_for_load
 from caf_vla.local_features import _reserve_local_features
-from caf_vla.data_pack import read_manifest, MIMICGEN_CLEAN_INSTRUCTIONS, load_rgb_frames, resolve_stats_path
+from caf_vla.data_pack import context_rows, resident_context, read_manifest, MIMICGEN_CLEAN_INSTRUCTIONS, load_rgb_frames, resolve_stats_path
 from caf_vla.geometry import resolve_stats_bundle
 from caf_vla.precision import enforce_strict_fp32_no_tf32, peak10_milestones
 from caf_vla.spindle import raw_osc_action
@@ -229,8 +229,15 @@ def _training_batches(batches, rng, rollout_count, steps, maps, *, device=None, 
     staging = _sample_rows(*preview, rollout_count) if preview is not None else samples
 
     def read(rows):
-        batch = maps[rows]
-        return torch.from_numpy(batch).pin_memory() if pin else batch
+        if not pin:
+            return maps[rows]
+        if maps.dtype != np.float32:
+            return torch.from_numpy(maps[rows]).pin_memory()
+        batch = torch.empty((len(rows), *maps.shape[1:]), dtype=torch.float32, pin_memory=True)
+        out = batch.numpy()
+        for i, row in enumerate(rows):
+            out[i] = maps[row]
+        return batch
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = deque()
@@ -548,6 +555,7 @@ def main():
         running_loss = 0.0
         n_log = 0
         fetch_s = 0.0
+        ctx_tables = resident_context(device, hidden) if not args.smoke else None
         preview = None
         if maps is not None and not torch.is_tensor(maps):
             preview_rng = copy.deepcopy(rng)
@@ -575,7 +583,8 @@ def main():
                     features,
                     _to_device(x[current], device),
                     _to_device(plans[anchor, k], device),
-                    hidden[anchor].to(device, non_blocking=True),
+                    (context_rows(ctx_tables, torch.from_numpy(anchor))[0] if ctx_tables is not None
+                     else hidden[anchor].to(device, non_blocking=True)),
                     _to_device(offset, device),
                     _to_device(tasks[anchor], device),
                     target=_to_device(y[current], device),

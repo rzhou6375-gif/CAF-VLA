@@ -7,6 +7,7 @@ import h5py
 import numpy as np
 import torch
 from torch.utils.data import Dataset
+from caf_vla.visual_identity import cache_visual_source, same_visual
 from caf_vla.geometry import (
     compute_split_sha256,
     NominalMapB1,
@@ -559,6 +560,27 @@ def _anchor_identity(handle):
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
 
 
+def resident_context(device, *tables):
+    if (torch.device(device).type != "cuda" or os.environ.get("CAF_LOCAL_FAST_TRAIN") != "1"
+            or os.environ.get("CAF_GPU_SHARED") == "1"):
+        return None
+    tensors = tuple(t if torch.is_tensor(t) else torch.from_numpy(t) for t in tables)
+    size = sum(t.numel() * t.element_size() for t in tensors)
+    if size > 8 * 1024**3 or torch.cuda.mem_get_info(device)[0] < size + 24 * 1024**3:
+        return None
+    try:
+        result = tuple(t.to(device=device) for t in tensors)
+    except torch.cuda.OutOfMemoryError:
+        return None
+    print(f"[PERF] phase=context_resident bytes={size}", flush=True)
+    return result
+
+
+def context_rows(tables, indices):
+    rows = indices.to(device=tables[0].device, non_blocking=True)
+    return tuple(t.index_select(0, rows) for t in tables)
+
+
 def _gather_wrist_rows(source, rows, *, pinned, cache=None):
     target = torch.empty((len(rows), *source.shape[1:]), dtype=torch.uint16, pin_memory=pinned)
     out = target.numpy()
@@ -678,6 +700,7 @@ class Stage2CachedFastDataset(Dataset):
                 ), f"Normalizer SHA mismatch! anchor_cache ({anc_norm_sha[:12]}) != {self.fit_stats_file} ({self.normalizer_sha256[:12]})!"
             self.num_rollouts_k = int(ha["pred_norm_chunks"].shape[1])
             self.slow_ckpt_sha256 = str(ha.attrs.get("slow_ckpt_sha256", ""))
+            self.anchor_visual_source = cache_visual_source(ha.attrs)
             self.anchor_visual_prefix_sha256 = str(ha.attrs.get("visual_prefix_sha256", ""))
             for key in ("has_holdout", "c1_evaluated", "c1_passed", "smoke_run"):
                 if not isinstance(ha.attrs.get(key), (bool, np.bool_)):
@@ -711,6 +734,7 @@ class Stage2CachedFastDataset(Dataset):
             self.deepstack_idx = int(hd.attrs.get("deepstack_idx", 0))
             self.visual_tap = str(hd.attrs.get("visual_tap", "deepstack"))
             self.token_layout = str(hd.attrs.get("token_layout", "merged_grid"))
+            self.visual_source_v1 = cache_visual_source(hd.attrs)
             self.deepstack_visual_sha256 = str(hd.attrs.get("deepstack_visual_sha256", ""))
             self.wrist_allow_tf32: Optional[bool] = (
                 bool(hd.attrs["allow_tf32"]) if "allow_tf32" in hd.attrs else None
@@ -721,20 +745,20 @@ class Stage2CachedFastDataset(Dataset):
                 assert self.deepstack_idx == int(
                     expected_deepstack_idx
                 ), f"DeepStack layer mismatch! Cache has deepstack_idx={self.deepstack_idx}, expected {expected_deepstack_idx}!"
-            if self.stats_schema_version >= 61:
-                assert bool(self.anchor_visual_prefix_sha256) and bool(
-                    self.deepstack_visual_sha256
-                ), "caches require non-empty visual_prefix_sha256 & deepstack_visual_sha256!"
-            if self.anchor_visual_prefix_sha256 and self.deepstack_visual_sha256:
-                if self.allow_cross_layer_visual_cache:
-                    ds_slow_sha = str(hd.attrs.get("slow_ckpt_sha256", ""))
-                    assert (
-                        bool(self.slow_ckpt_sha256) and ds_slow_sha == self.slow_ckpt_sha256
-                    ), f"Cross-layer visual cache slow_ckpt_sha256 mismatch: anchor={self.slow_ckpt_sha256[:12]} vs wrist={ds_slow_sha[:12]}!"
-                else:
-                    assert (
-                        self.anchor_visual_prefix_sha256 == self.deepstack_visual_sha256
-                    ), f"anchor_cache visual_prefix_sha256 ({self.anchor_visual_prefix_sha256[:12]}) != wrist cache deepstack_visual_sha256 ({self.deepstack_visual_sha256[:12]})! Under Full-FT ViT, Motion and Cmd MUST each use their own wrist cache!"
+            if self.stats_schema_version >= 61 or self.anchor_visual_source or self.visual_source_v1 or (
+                self.anchor_visual_prefix_sha256 and self.deepstack_visual_sha256
+            ):
+                if not ((self.anchor_visual_source or self.anchor_visual_prefix_sha256)
+                        and (self.visual_source_v1 or self.deepstack_visual_sha256)):
+                    raise ValueError("Missing visual cache identity")
+                if self.allow_cross_layer_visual_cache or self.anchor_visual_source or self.visual_source_v1:
+                    if not self.slow_ckpt_sha256 or hd.attrs.get("slow_ckpt_sha256") != self.slow_ckpt_sha256:
+                        raise ValueError("Cross-layer visual cache slow_ckpt_sha256 mismatch")
+                if not self.allow_cross_layer_visual_cache and not same_visual(
+                    self.anchor_visual_source, self.anchor_visual_prefix_sha256,
+                    self.visual_source_v1, self.deepstack_visual_sha256,
+                ):
+                    raise ValueError("Visual prefix mismatch between anchor and wrist caches")
         self.ep_keys: List[str] = list(self.manifest["fit_episode_keys"])
         self.ep_tasks: List[str] = list(self.manifest["fit_episode_tasks"])
         self.ep_lengths: List[int] = list(self.manifest["fit_episode_lengths"])
@@ -850,7 +874,10 @@ class Stage2CachedFastDataset(Dataset):
             if (
                 ds_meta.get("complete") is not True
                 or str(ds_meta.get("manifest_sha256", "")) != str(self.manifest["manifest_sha256"])
-                or str(ds_meta.get("deepstack_visual_sha256", "")) != str(self.deepstack_visual_sha256)
+                or not same_visual(
+                    ds_meta.get("visual_source_v1"), ds_meta.get("deepstack_visual_sha256", ""),
+                    self.visual_source_v1, self.deepstack_visual_sha256,
+                )
                 or (int(ds_meta.get("deepstack_idx", -999)) != int(self.deepstack_idx))
                 or (ds_meta.get("allow_tf32") != self.wrist_allow_tf32)
             ):
@@ -1013,6 +1040,7 @@ class Stage2CachedFastDataset(Dataset):
         include_bt: bool = True,
         pin_mapped_wrist: bool = False,
         host_steps: bool = False,
+        defer_context: bool = False,
     ) -> Dict[str, Optional[torch.Tensor]]:
         assert self._ram_loaded and self._ram_chunks is not None
         assert self._ram_ct is not None and self._ram_cv is not None
@@ -1154,12 +1182,6 @@ class Stage2CachedFastDataset(Dataset):
         out_batch: Dict[str, Optional[torch.Tensor]] = {
             "vis_tokens": vis_t,
             "vis_anchor_tokens": vis_anc_t,
-            "c_text": torch.from_numpy(np.ascontiguousarray(self._ram_ct[g_t0])).to(
-                device=device, non_blocking=True
-            ),
-            "c_vis": torch.from_numpy(np.ascontiguousarray(self._ram_cv[g_t0])).to(
-                device=device, non_blocking=True
-            ),
             "cond_39d": torch.from_numpy(cond_arr).to(device=device, non_blocking=True),
             "plan_chunk_norm": torch.from_numpy(np.ascontiguousarray(plan_chunk)).to(
                 device=device, non_blocking=True
@@ -1173,6 +1195,15 @@ class Stage2CachedFastDataset(Dataset):
             "g_valid": torch.from_numpy(g_valid_t).to(device=device, non_blocking=True),
             "w_valid": torch.from_numpy(self._flat_arm_active[g_t]).to(device=device, non_blocking=True),
         }
+        if defer_context:
+            out_batch["_context_rows"] = torch.from_numpy(g_t0)
+        else:
+            out_batch["c_text"] = torch.from_numpy(np.ascontiguousarray(self._ram_ct[g_t0])).to(
+                device=device, non_blocking=True
+            )
+            out_batch["c_vis"] = torch.from_numpy(np.ascontiguousarray(self._ram_cv[g_t0])).to(
+                device=device, non_blocking=True
+            )
         if mapped_pair is not None:
             out_batch["_wrist_pair"] = mapped_pair
         if include_bt:

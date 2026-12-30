@@ -96,6 +96,20 @@ def _virtual_barrier_clock(queue, monkeypatch, callback=None):
 
 
 @pytest.mark.parametrize("rank", [0, 1])
+def test_resume_handshake_uses_remaining_startup_budget(tmp_path, monkeypatch, rank):
+    queue = cluster.Queue(tmp_path, ["0"], {})
+    clock = _virtual_barrier_clock(queue, monkeypatch)
+    monkeypatch.setenv("CAF_RESUME_INPUTS", "1")
+    monkeypatch.setenv("CAF_STARTUP_TIMEOUT_S", "37")
+    deadline = clock[0] + pipeline._startup_timeout()
+    clock[0] += 34.75
+    with pytest.raises(TimeoutError):
+        pipeline._join_with_asset_prefetch(queue, tmp_path, rank, 2, prefetch=False, deadline=deadline)
+    assert clock[0] == deadline
+    assert not (queue.control / "ready.json").exists()
+
+
+@pytest.mark.parametrize("rank", [0, 1])
 @pytest.mark.parametrize("outcome", ["recover", "timeout", "cancel", "stop"])
 def test_generation_waits_for_cancel_observation(tmp_path, monkeypatch, rank, outcome):
     queue = cluster.Queue(tmp_path, ["0"], {})

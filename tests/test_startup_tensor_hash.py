@@ -273,15 +273,18 @@ def test_fast_vlact_mmap_keeps_safe_loader(tmp_path, monkeypatch, kind):
     assert calls == ([True, False] if kind in {"old", "unsupported"} else [True])
 
 
-def test_fresh_timeout_is_separate_from_training(monkeypatch):
+@pytest.mark.parametrize("mode", ["CAF_FRESH_INPUTS", "CAF_RESUME_INPUTS"])
+def test_launch_timeout_is_separate_from_training(monkeypatch, mode):
     from scripts import run_pipeline as pipeline
 
     monkeypatch.delenv("CAF_STARTUP_TIMEOUT_S", raising=False)
-    monkeypatch.setenv("CAF_FRESH_INPUTS", "1")
+    monkeypatch.delenv("CAF_FRESH_INPUTS", raising=False)
+    monkeypatch.delenv("CAF_RESUME_INPUTS", raising=False)
+    monkeypatch.setenv(mode, "1")
     assert pipeline._startup_timeout() == 600
     monkeypatch.setenv("CAF_STARTUP_TIMEOUT_S", "37")
     assert pipeline._startup_timeout() == 37
-    monkeypatch.setenv("CAF_FRESH_INPUTS", "0")
+    monkeypatch.setenv(mode, "0")
     assert pipeline._startup_timeout() is None
 
 

@@ -14,6 +14,7 @@ if torch.cuda.is_available():
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+from caf_vla.visual_identity import same_visual
 from caf_vla.ckpt_io import stage_ckpt_for_load
 from caf_vla.precision import enforce_strict_fp32_no_tf32
 from caf_vla.train_stage2_fast import _validate_cache_identity
@@ -92,9 +93,11 @@ def main() -> None:
         ds.slow_ckpt_sha256
     ), f"fast_ckpt slow_ckpt_sha256 mismatch: {ckpt.get('slow_ckpt_sha256')} != {ds.slow_ckpt_sha256}"
     if cfg.use_wrist_vis:
-        assert str(ckpt.get("deepstack_visual_sha256", "")) == str(
-            ds.deepstack_visual_sha256
-        ), f"fast_ckpt deepstack_visual_sha256 mismatch: {ckpt.get('deepstack_visual_sha256')} != {ds.deepstack_visual_sha256}"
+        if not same_visual(
+            ckpt.get("visual_source_v1"), ckpt.get("deepstack_visual_sha256", ""),
+            ds.visual_source_v1, ds.deepstack_visual_sha256,
+        ):
+            raise ValueError("Fast checkpoint visual identity mismatch")
     if ckpt.get("robot_names") is not None:
         assert tuple(ckpt["robot_names"]) == tuple(
             ds.robot_names

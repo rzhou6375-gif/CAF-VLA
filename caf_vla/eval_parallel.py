@@ -20,6 +20,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import torch
 from PIL import Image
+from caf_vla.visual_identity import require_online_visual
 from caf_vla.baselines import PassiveSE3Tracker, SPACEAdapter
 from caf_vla.data_pack import (
     read_manifest,
@@ -1499,11 +1500,10 @@ def _parallel_eval_worker(job: dict) -> List[dict]:
             assert str(f_ckpt["visual_tap"]) == str(
                 slow_wrapper.deepstack.visual_tap
             ), f"Fast ckpt visual_tap='{f_ckpt['visual_tap']}' != online '{slow_wrapper.deepstack.visual_tap}'!"
-        if f_ckpt.get("deepstack_visual_sha256"):
-            online_ds_sha = slow_wrapper.deepstack.compute_prefix_weights_sha256()
-            assert (
-                f_ckpt["deepstack_visual_sha256"] == online_ds_sha
-            ), f"Fast ckpt visual weights SHA ({f_ckpt['deepstack_visual_sha256'][:12]}) != online slow backbone visual SHA ({online_ds_sha[:12]})! Visual cache mismatch!"
+        if f_ckpt.get("visual_source_v1") or f_ckpt.get("deepstack_visual_sha256"):
+            require_online_visual(
+                slow_wrapper.deepstack, slow_ckpt_sha, (f_ckpt, "deepstack_visual_sha256"),
+            )
         if job.get("pool") in LOCKED_TEST_POOLS:
             assert not bool(
                 f_ckpt.get("ignore_c1_for_debug", False)
