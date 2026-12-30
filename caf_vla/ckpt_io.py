@@ -1306,15 +1306,21 @@ def _pin_prepared_file(source, names):
     ready = meta / f"{key}.ready.json"
     if not ready.is_file() or ready.is_symlink():
         return None
-    with _key_lock(root / ".locks" / f"{key}.lock", nonblocking=True) as acquired:
-        if not acquired or (meta / f"{key}.rejected.json").exists():
-            return None
-        doc = json.loads(ready.read_text(encoding="utf-8"))
-        if (not isinstance(doc, dict) or doc.get("key") != key or doc.get("files") != manifest
-                or doc.get("staged_files") != _snapshot_staged_resume(entry, manifest)):
-            return None
-        _pin_entry_for_pid(meta, key)
-        return entry / source.name
+    for attempt in range(13):
+        if attempt:
+            time.sleep(0.002)
+        with _key_lock(root / ".locks" / f"{key}.lock", nonblocking=True) as acquired:
+            if not acquired:
+                continue
+            if (meta / f"{key}.rejected.json").exists():
+                return None
+            doc = json.loads(ready.read_text(encoding="utf-8"))
+            if (not isinstance(doc, dict) or doc.get("key") != key or doc.get("files") != manifest
+                    or doc.get("staged_files") != _snapshot_staged_resume(entry, manifest)):
+                return None
+            _pin_entry_for_pid(meta, key)
+            return entry / source.name
+    return None
 
 
 def unpin_ckpt_for_pid(path: Union[str, Path]) -> bool:

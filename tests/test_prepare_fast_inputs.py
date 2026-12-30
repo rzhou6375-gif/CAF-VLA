@@ -325,3 +325,32 @@ def test_optional_cache_failure_does_not_consume_feature_budget(offline, monkeyp
     monkeypatch.setattr(Path, "stat", sized)
     prep.prepare(root, TAG)
     assert seen == inputs[:3]
+
+
+def test_local_pin_contention_does_not_restage_or_rescan_source(offline, monkeypatch):
+    from contextlib import contextmanager
+
+    _, _, wrist = offline
+    source = wrist.parent / "anchor.h5"
+    source.write_bytes(b"a")
+    local = ckpt_io.stage_ckpt_for_load(source)
+    ckpt_io.unpin_ckpt_for_pid(local)
+    collect = ckpt_io._collect_files
+    calls = []
+    attempts = []
+
+    def scan(path):
+        calls.append(path)
+        return collect(path)
+
+    @contextmanager
+    def contend(lock, *, nonblocking):
+        assert nonblocking
+        attempts.append(lock)
+        yield len(attempts) > 7
+
+    monkeypatch.setattr(ckpt_io, "_collect_files", scan)
+    monkeypatch.setattr(ckpt_io, "_key_lock", contend)
+    monkeypatch.setattr(ckpt_io, "_copy_one_file", lambda *a, **k: pytest.fail("duplicate copy"))
+    assert ckpt_io.prepared_fast_input(source) == local
+    assert len(attempts) == 8 and calls == [source]
