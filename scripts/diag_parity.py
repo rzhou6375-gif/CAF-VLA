@@ -11,7 +11,7 @@ import torch
 from caf_vla.visual_identity import require_online_visual
 from caf_vla.cache_builder import load_slow_wrapper_from_ckpt, rollout_seed
 from scripts.cluster import slow_checkpoint_sha
-from caf_vla.ckpt_io import stage_ckpt_for_load
+from caf_vla.ckpt_io import prepared_fast_input, stage_ckpt_for_load
 from caf_vla.precision import enforce_strict_fp32_no_tf32
 from caf_vla.data_pack import (
     read_manifest,
@@ -43,7 +43,7 @@ def compute_em_and_zstar_provenance(pack_dir: Path, fit_stats_file: str) -> dict
     em_sha = hashlib.sha256(em_raw).hexdigest()
     man = read_manifest(pack_dir)
     h_fit = hashlib.sha256()
-    with h5py.File(pack_dir / "fit_256.hdf5", "r") as hf:
+    with h5py.File(prepared_fast_input(pack_dir / "fit_256.hdf5"), "r") as hf:
         for ek in man["fit_episode_keys"]:
             arr = np.ascontiguousarray(hf["episodes"][ek]["z_star"][:], dtype=np.float32)
             h_fit.update(ek.encode("utf-8"))
@@ -125,8 +125,8 @@ def run_b64_vs_b1_parity(
     inc_rob = int(fcfg.cond_in_dim) == 39 + len(robot_names)
     ridx_t = torch.tensor([robot_id], device=device, dtype=torch.long)
     with (
-        h5py.File(pack_dir / "fit_256.hdf5", "r") as hfit,
-        h5py.File(anchor_h5, "r") as hanc,
+        h5py.File(prepared_fast_input(pack_dir / "fit_256.hdf5"), "r") as hfit,
+        h5py.File(prepared_fast_input(anchor_h5), "r") as hanc,
         open_wrist_cache(wrist_h5) as hw,
     ):
         expected.update(seed=slow_seed, checkpoint_format="raw_bf16", ema_applied=False, complete=True)

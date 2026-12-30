@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from caf_vla.visual_identity import same_visual
-from caf_vla.ckpt_io import stage_ckpt_for_load
+from caf_vla.ckpt_io import prepared_fast_input, stage_ckpt_for_load
 from caf_vla.precision import enforce_strict_fp32_no_tf32
 from caf_vla.train_stage2_fast import _validate_cache_identity
 from caf_vla.data_pack import Stage2CachedFastDataset
@@ -58,6 +58,7 @@ def main() -> None:
     ap.add_argument("--exec_horizon", type=int, default=8)
     ap.add_argument("--out_json", required=True)
     args = ap.parse_args()
+    args.anchor_h5 = str(prepared_fast_input(args.anchor_h5))
     device = "cuda" if torch.cuda.is_available() else "cpu"
     ckpt = torch.load(stage_ckpt_for_load(args.fast_ckpt), map_location="cpu", weights_only=False)
     if args.exec_horizon != 8 or ckpt.get("target_type") != "motion" or ckpt.get("allow_tf32") is not False:

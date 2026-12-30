@@ -594,8 +594,17 @@ def test_stage2_defers_vlact_until_first_slow_consumer(cache_setup, tmp_path, mo
             enter_fast()
             with ExitStack() as stack:
                 child = cluster._prepare_command_checkpoints(fast, queue.env, queue.stop, stack)
-                assert not ckpt_io.is_nas_path(child["CAF_BASE_VLM"])
-        assert sorted(calls) == (["a.safetensors", "config.json"] if case == "required" else ["a.safetensors"])
+                assert ckpt_io.is_nas_path(child["CAF_BASE_VLM"])
+                cluster._prepare_command_checkpoints(child_command("caf_vla.a2c2_adapter", ()),
+                                                      queue.env, queue.stop, stack)
+        assert calls == []
+        if case != "missing_slow":
+            for module in ("caf_vla.cache_builder", "scripts.diag_parity"):
+                with ExitStack() as stack:
+                    child = cluster._prepare_command_checkpoints(child_command(module, ()), queue.env, queue.stop, stack)
+                    assert not ckpt_io.is_nas_path(child["CAF_BASE_VLM"])
+                    assert (Path(child["CAF_BASE_VLM"]) / "a.safetensors").read_bytes() == b"qwen"
+                    assert sorted(calls) == (["a.safetensors", "config.json"] if case == "required" else ["a.safetensors"])
         if case == "mutation":
             changed = nas / "changed.pt"
             changed.write_bytes(b"two")

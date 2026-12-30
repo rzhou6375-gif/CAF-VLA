@@ -14,7 +14,7 @@ import torch
 from contextlib import contextmanager, nullcontext
 from caf_vla.visual_identity import visual_metadata
 from caf_vla.precision import enforce_strict_fp32_no_tf32
-from caf_vla.ckpt_io import _pid_is_alive, stage_ckpt_for_load
+from caf_vla.ckpt_io import prepared_fast_input, _pid_is_alive, stage_ckpt_for_load
 from caf_vla.data_pack import resolve_robot_by_task, resolve_stats_path, load_rgb_frames, read_manifest
 from caf_vla.geometry import resolve_stats_bundle
 from caf_vla.starvla_slow import QwenGR00TCAFSlow, _load_cpu_weights, get_vlm_hidden_size, resolve_vision_train_mode
@@ -251,7 +251,7 @@ def build_anchor_cache_and_run_c1_audit(
     out_p.parent.mkdir(parents=True, exist_ok=True)
     with (
         _anchor_output(out_p, out_c1_json) as (tmp_p, tmp_report),
-        h5py.File(pdir / "fit_256.hdf5", "r") as h5_in,
+        h5py.File(prepared_fast_input(pdir / "fit_256.hdf5"), "r") as h5_in,
         h5py.File(tmp_p, "w") as h5_out,
         ThreadPoolExecutor(max_workers=1) as prefetch,
     ):

@@ -192,3 +192,136 @@ def test_prepare_can_rebuild_a_missing_copy(offline):
     local.unlink()
     prep.prepare(root, TAG)
     assert local.read_bytes() == source.read_bytes()
+
+def test_fast_inputs_prepare_and_pin_selected_hdf5(offline, monkeypatch):
+    monkeypatch.setattr(prep, "_has_room", lambda size: True)
+    root, _, wrist = offline
+    run = wrist.parents[3]
+    anchors = [wrist.parent / "anchor.h5", wrist.parent.parent / "cmd_42" / "anchor.h5"]
+    inputs = [*anchors, *(run / "packs" / task / "fit_256.hdf5" for task in ("rc24", prep.MG12[0]))]
+    for i, path in enumerate(inputs):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(bytes([1 + i]) * 10)
+    prep.prepare(root, TAG)
+    for path in inputs:
+        assert ckpt_io.prepared_fast_input(path) == path
+    (run / "cluster_queue" / "benchmark_train").mkdir(parents=True)
+    prep.prepare(root, TAG)
+    monkeypatch.setattr(ckpt_io, "_copy_one_file", lambda *a, **k: pytest.fail("unexpected training copy"))
+    for path in inputs:
+        local = ckpt_io.prepared_fast_input(path)
+        assert local != path and local.read_bytes() == path.read_bytes()
+        assert ckpt_io.unpin_ckpt_for_pid(local)
+    monkeypatch.setenv("CAF_LOCAL_FAST_TRAIN", "0")
+    assert ckpt_io.prepared_fast_input(anchors[0]) == anchors[0]
+
+
+@pytest.mark.parametrize("why", ["changed", "local", "missing", "busy"])
+def test_fast_hdf5_cold_read_skips_recopier(offline, monkeypatch, why):
+    _, _, wrist = offline
+    path = wrist.parent / "anchor.h5"
+    path.write_bytes(b"original")
+    local = ckpt_io.stage_ckpt_for_load(path)
+    ckpt_io.unpin_ckpt_for_pid(local)
+    if why in ("changed", "local"):
+        replacement = path.with_suffix(".new")
+        replacement.write_bytes(b"replaced")
+        replacement.replace(path if why == "changed" else local)
+    elif why == "missing":
+        local.unlink()
+    else:
+        from contextlib import contextmanager
+
+        @contextmanager
+        def busy(lock, *, nonblocking):
+            assert nonblocking
+            yield False
+
+        monkeypatch.setattr(ckpt_io, "_key_lock", busy)
+    monkeypatch.setattr(ckpt_io, "_copy_one_file", lambda *a, **k: pytest.fail("unexpected training copy"))
+    assert ckpt_io.prepared_fast_input(path) == path
+
+
+def test_fast_preparation_respects_space_and_small_packs(offline, monkeypatch):
+    root, _, wrist = offline
+    run = wrist.parents[3]
+    (run / "cluster_queue" / "benchmark_train").mkdir(parents=True)
+    h5 = run / "packs" / "rc24" / "fit_256.hdf5"
+    h5.parent.mkdir(parents=True)
+    h5.write_bytes(b"fit")
+    rgb = h5.with_name("rgb.npy")
+    rgb.write_bytes(b"rgb")
+    anchor = wrist.parent / "anchor.h5"
+    anchor.write_bytes(b"anchor")
+    stages = []
+    monkeypatch.setattr(prep, "stage_ckpt_for_load", lambda p, **kw: stages.append(p) or p)
+    monkeypatch.setattr(prep, "_has_room", lambda size: False)
+    prep.prepare(root, TAG)
+    assert not any(p in stages for p in (h5, rgb, anchor))
+    monkeypatch.setattr(prep, "_has_room", lambda size: True)
+    stat = Path.stat
+
+    def oversized(path, *args, **kwargs):
+        info = stat(path, *args, **kwargs)
+        if path == h5:
+            return SimpleNamespace(st_size=(256 << 20) + 1, st_mode=info.st_mode)
+        return info
+
+    monkeypatch.setattr(Path, "stat", oversized)
+    prep.prepare(root, TAG)
+    assert anchor in stages and h5 not in stages and rgb not in stages
+
+
+def test_only_pending_mg_features_use_local_inputs(offline, monkeypatch):
+    root, data, wrist = offline
+    run = wrist.parents[3]
+    markers = run / "cluster_queue" / "benchmark_train"
+    markers.mkdir(parents=True)
+    pending, done = prep.MG12[:2]
+    (markers / f"{done}.done").write_text("{}")
+    monkeypatch.setattr(prep, "_has_room", lambda size: True)
+    for task in (pending, done):
+        folder = run / "features" / task / "motion_42"
+        folder.mkdir(parents=True)
+        (folder / "anchor.h5").write_bytes(b"test")
+        publish(folder / "wrist.npy")
+    prep.prepare(root, TAG)
+    monkeypatch.setattr(ckpt_io, "_copy_one_file", lambda *a, **k: pytest.fail("training must never stage features"))
+    for task in (pending, done):
+        for file in ("anchor.h5", "wrist.npy"):
+            path = run / "features" / task / "motion_42" / file
+            local = Path(ckpt_io.prepared_fast_input(path))
+            assert (local != path) == (task == pending)
+            assert local.read_bytes() == path.read_bytes()
+
+
+def test_optional_cache_failure_does_not_consume_feature_budget(offline, monkeypatch):
+    root, _, wrist = offline
+    run = wrist.parents[3]
+    (run / "cluster_queue" / "benchmark_train").mkdir(parents=True)
+    inputs = [run / "features" / task / "motion_42" / "wrist.npy" for task in prep.MG12[:4]]
+    for p in inputs:
+        p.parent.mkdir(parents=True)
+        publish(p)
+    stat = Path.stat
+    seen = []
+
+    def sized(path, *args, **kwargs):
+        info = stat(path, *args, **kwargs)
+        return SimpleNamespace(st_size=20 << 30, st_mode=info.st_mode) if path in inputs else info
+
+    def stage(path, **kwargs):
+        if path not in inputs:
+            return path
+        seen.append(path)
+        if path == inputs[0]:
+            raise RuntimeError("unresolvable optional input")
+        if path == inputs[1]:
+            return path
+        return root.parent.parent / "local" / path.name
+
+    monkeypatch.setattr(prep, "stage_ckpt_for_load", stage)
+    monkeypatch.setattr(prep, "_has_room", lambda size: True)
+    monkeypatch.setattr(Path, "stat", sized)
+    prep.prepare(root, TAG)
+    assert seen == inputs[:3]

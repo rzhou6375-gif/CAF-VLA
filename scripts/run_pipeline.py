@@ -38,6 +38,7 @@ from scripts.cluster import (
     _lease_guard,
     _owns_inode,
     _resolve_results_repo,
+    _resumed_weights,
     _retry_control_io,
     check_cli,
     claim,
@@ -1069,7 +1070,7 @@ class CompletedCommands:
         digest = hashlib.sha256(json.dumps(key, separators=(",", ":")).encode()).hexdigest()
         return self.root / "cluster_queue" / "completed" / (digest + ".json")
 
-    def snapshot(self, cmd):
+    def snapshot(self, cmd, reuse=None):
         artifacts_list = list(command_artifacts(cmd, self.robot))
         inputs_list = []
         optional_inputs = []
@@ -1112,6 +1113,15 @@ class CompletedCommands:
             if not info.st_size:
                 return None
             rk = self._rel_key(path)
+            if reuse is not None and path.suffix == ".pt":
+                saved, published, pending = reuse
+                prior = saved.get(rk)
+                if (isinstance(prior, list) and len(prior) == 2 and prior[0] == info.st_size
+                        and isinstance(prior[1], str) and re.fullmatch("[a-f0-9]{64}", prior[1])
+                        and max(info.st_mtime_ns, info.st_ctime_ns) <= published):
+                    pending[path] = ((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns), prior[1])
+                    result[rk] = prior
+                    continue
             if path.suffix in (".json", ".jsonl", ".pt"):
                 result[rk] = [info.st_size, sha256_file(path)]
             else:
@@ -1140,11 +1150,21 @@ class CompletedCommands:
         stamp = self.stamp(cmd)
         if cmd.module not in ("caf_vla.train_stage2_fast", "caf_vla.a2c2_adapter"):
             return stamp.is_file() and (record := self.snapshot(cmd)) is not None and record == read_json(stamp)
+        previous = _resumed_weights.get()
         try:
             saved = read_json(stamp)
+            if not isinstance(saved, dict):
+                return False
+            published = stamp.stat().st_mtime_ns if previous is not None else None
         except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
             return False
-        return isinstance(saved, dict) and saved == self.snapshot(cmd)
+        if previous is None:
+            return saved == self.snapshot(cmd)
+        pending = {}
+        if saved != self.snapshot(cmd, (saved, published, pending)):
+            return False
+        previous.update(pending)
+        return True
 
     def __call__(self, cmd):
         check_cli(cmd)
@@ -2376,28 +2396,34 @@ def _prepare_local_models(queue, provenance, wave, tasks):
             and (original.get("CAF_FRESH_INPUTS") == "1" or original.get("CAF_RESUME_INPUTS") == "1")
             and qwen.name == QWEN and vlact == qwen.parent / VLACT):
         bundle = verified_bundle(qwen.parent)
-    deferred_key = None
+    defer = (original.get("CAF_RESUME_PREBUILT") == "1"
+             and original.get("CAF_LOCAL_FAST_TRAIN") == "1"
+             and _checkpoint_staging_enabled(original) and _fast_resume_hint(queue.control, tasks))
+    if defer:
+        source = bundle[0] if bundle is not None else qwen
+        child = dict(original, CAF_BASE_VLM=str(source), CAF_SOURCE_VLM=str(qwen),
+                     CAF_SOURCE_VLACT=str(vlact), CAF_DEFER_VLM="1")
+        child.pop("CAF_VERIFIED_BACKBONE", None)
+        child.pop("CAF_RELOAD_VLACT", None)
+        if bundle is not None:
+            child["CAF_VERIFIED_BACKBONE"] = str(source)
+        elif is_nas_path(vlact):
+            child["CAF_RELOAD_VLACT"] = wave_input_key(vlact, vlact.resolve())
+        print("[PERF] phase=vlm_deferred reason=resume_stage2", flush=True)
+        return child
     if bundle is not None:
         path, cert = bundle
         local = {"CAF_BASE_VLM": prepare(path)}
         sizes = {name: meta[0] for name, meta in cert["files"].items()}
     else:
-        if (original.get("CAF_RESUME_PREBUILT") == "1"
-                and _checkpoint_staging_enabled(original)
-                and is_nas_path(vlact) and _fast_resume_hint(queue.control, tasks)):
-            deferred_key = wave_input_key(vlact, vlact.resolve())
-        if deferred_key:
-            print("[PERF] phase=vlact_deferred reason=resume_stage2", flush=True)
-            local = {"CAF_BASE_VLM": prepare(qwen)}
-        else:
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                pending = {pool.submit(prepare, qwen): "CAF_BASE_VLM",
-                           pool.submit(wave.run, prepare, vlact): "CAF_VLACT_CKPT"}
-                try:
-                    local = {pending[f]: f.result() for f in as_completed(pending)}
-                except BaseException:
-                    queue.stop.set()
-                    raise
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pending = {pool.submit(prepare, qwen): "CAF_BASE_VLM",
+                       pool.submit(wave.run, prepare, vlact): "CAF_VLACT_CKPT"}
+            try:
+                local = {pending[f]: f.result() for f in as_completed(pending)}
+            except BaseException:
+                queue.stop.set()
+                raise
         sizes = provenance.get("models", {}).get("Qwen/" + QWEN, {}).get("file_sizes", {})
         vlact_size = provenance.get("weight_file_sizes", {}).get(VLACT)
         if vlact_size is not None and Path(local.get("CAF_VLACT_CKPT", vlact)).stat().st_size != vlact_size:
@@ -2412,10 +2438,8 @@ def _prepare_local_models(queue, provenance, wave, tasks):
     direct = [path for path in local.values() if is_nas_path(path)]
     if direct:
         child["CAF_DIRECT_INPUTS"] = json.dumps(direct)
-    if deferred_key:
-        child["CAF_RELOAD_VLACT"] = deferred_key
-    else:
-        child.pop("CAF_RELOAD_VLACT", None)
+    child.pop("CAF_RELOAD_VLACT", None)
+    child.pop("CAF_DEFER_VLM", None)
     print(f"[PERF] phase=local_models_ready prepared={int(bundle is not None)} qwen={local['CAF_BASE_VLM']}", flush=True)
     return child
 
@@ -3370,11 +3394,14 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
         def _stage_jobs_verified_fast(stage_names, keys, digest_map):
             names_t = (stage_names,) if isinstance(stage_names, str) else tuple(stage_names)
             for k in keys:
+                markers = [queue.control / name / f"{k}.done" for name in names_t]
+                if not any(path.is_file() for path in markers):
+                    return False
                 d_fn = digest_map.get(k) if isinstance(digest_map, dict) else digest_map
                 d_val = d_fn() if d_fn is not None else None
                 ok_k = any(
-                    verify_job_outputs(queue.control / st_n / f"{k}.done", queue.contract_sha, d_val)
-                    for st_n in names_t
+                    verify_job_outputs(path, queue.contract_sha, d_val, reuse_fast=resume_prebuilt)
+                    for path in markers
                 )
                 if not ok_k:
                     return False
@@ -3559,6 +3586,11 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
                         deps=post_deps,
                     )
                 )
+        if resume_prebuilt and not mixed_csdw:
+            priority = {("kitchen_train", f"cand_{primary_cand}"), ("kitchen_train", "a2c2"),
+                        ("kitchen_post_train", "motion_rpred")}
+            stage2_items.sort(key=lambda it: 0 if it.stage == "kitchen_caches" else
+                              1 if (it.stage, it.key) in priority else 2)
         if mixed_csdw:
             stage2_items = _interleave_csdw(stage2_items, csdw_items())
         if stage2_items:
@@ -5327,7 +5359,10 @@ def main(argv=None):
                     reporter = threading.Thread(target=heartbeat, args=(queue, sync, finished, prune), daemon=True)
                     reporter.start()
                 old_prov = _read_control_json(prov_path) if _control_stat(prov_path) is not None else None
-                if offline_packs:
+                if (offline_packs and resume_prebuilt and old_prov and old_prov.get("prebuilt_inputs") is True
+                        and os.environ.get("STRICT_MODEL_RECEIPT", "0").strip() != "1"):
+                    prov = dict(old_prov)
+                elif offline_packs:
                     prov = _verify_local_training_assets(
                         queue, data, contract_path, snapshot=asset_snapshot, fresh=shared_inputs,
                         resume_record=old_prov if resume_prebuilt else None,
@@ -5389,9 +5424,9 @@ def main(argv=None):
 
                 if prov.get("prebuilt_inputs") or (isinstance(old_prov, dict) and old_prov.get("prebuilt_inputs")):
                     prov["pack_ids"] = _prebuilt_pack_ids(recipes)
-                if (not prov.get("prebuilt_inputs") and packs_prematerialized) or (
+                if not resume_prebuilt and ((not prov.get("prebuilt_inputs") and packs_prematerialized) or (
                     isinstance(old_prov, dict) and "packs_manifest_sha256" in old_prov
-                ):
+                )):
                     prov["packs_manifest_sha256"] = _packs_prov_map()
                 if old_prov is not None:
                     prov = _merge_and_check_provenance(old_prov, prov)

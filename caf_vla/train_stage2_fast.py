@@ -26,11 +26,14 @@ except Exception:
     pass
 from caf_vla.visual_identity import same_visual
 from caf_vla.precision import enforce_strict_fp32_no_tf32, peak10_milestones
-from caf_vla.ckpt_io import stage_ckpt_for_load
+from caf_vla.ckpt_io import prepared_fast_input, stage_ckpt_for_load
 from caf_vla.data_pack import (
     context_rows,
     resident_context,
+    PreloadedEpisodes,
+    _file_identity,
     Stage2CachedFastDataset,
+    _read_fast_episode,
     _anchor_identity,
     validate_c1_provenance,
     build_power_law_sample_weights,
@@ -281,6 +284,7 @@ def collect_training_measure_calibration_residuals(
     return_full_metadata: bool = False,
     *,
     preload_plan_chunks: bool = False,
+    preload_episodes: bool = False,
 ):
     pdir = Path(pack_dir)
     manifest = json.loads((pdir / "manifest.json").read_text(encoding="utf-8"))
@@ -326,20 +330,32 @@ def collect_training_measure_calibration_residuals(
     reuse_plans = preload_plan_chunks and return_full_metadata and residual_target_mode != "r_gt"
     u_list, b1_gt_list, z_list, rid_list, arm_list = ([], [], [], [], [])
     is_12d = int(manifest.get("action_dim", 7)) == 12
-    with h5py.File(pdir / "fit_256.hdf5", "r") as hp:
+    episodes = None
+    original_fit = pdir / "fit_256.hdf5"
+    fit_path = Path(prepared_fast_input(original_fit))
+    with h5py.File(fit_path, "r") as hp:
+        if preload_episodes and return_full_metadata:
+            source = _anchor_identity(hp)
+            pack_source = source if fit_path == original_fit else _file_identity(original_fit.stat())
+            episodes = PreloadedEpisodes(fit_path, pack_source, source, expected_sha, tuple(ep_keys), [])
         for ep_i, (ek, task, T) in enumerate(zip(ep_keys, ep_tasks, ep_lens)):
             nv = max(0, int(T) - 1)
             grp = hp["episodes"][ek]
-            u_ep = grp["actions_cmd_7d"][:, :6].astype(np.float32)
-            dm_source = grp["actions_motion_7d"]
-            z_ep = grp["z_star"][:].astype(np.float32)
+            if episodes is not None:
+                episode = _read_fast_episode(grp, is_12d, ek)
+                episodes.rows.append(episode)
+                u_ep, dm_source, z_ep = episode.cmd[:, :6], episode.motion, episode.z_star
+            else:
+                u_ep = grp["actions_cmd_7d"][:, :6].astype(np.float32)
+                dm_source = grp["actions_motion_7d"]
+                z_ep = grp["z_star"][:].astype(np.float32)
             assert (
                 len(u_ep) == len(dm_source) == len(z_ep) == nv
             ), f"Calibration episode {ep_i} ({ek}) length mismatch: expected {nv}, got u={len(u_ep)}, dm={len(dm_source)}, z={len(z_ep)}"
             rid = resolve_robot_id(robot_by_task.get(task, "Panda"), robot_names=robot_names)
             u_list.append(u_ep)
             if not reuse_plans:
-                dm_ep = dm_source[:, :6].astype(np.float32)
+                dm_ep = dm_source if episodes is not None else dm_source[:, :6].astype(np.float32)
                 b1_gt_list.append(b1_by_task.get(task, b1).predict_np(dm_ep))
             z_list.append(z_ep)
             rid_list.append(np.full((nv,), rid, dtype=np.int64))
@@ -353,6 +369,9 @@ def collect_training_measure_calibration_residuals(
                     or (not all(isinstance(d, dict) and d.get("b1_arm_active_only") is True for d in b1_diag.values()))
                 ):
                     raise ValueError("12D calibration requires schema_version>=63 with b1_arm_active_only=True")
+            if episodes is not None:
+                arm_list.append(episode.arm_active.astype(bool))
+            elif is_12d:
                 if "base_action" not in grp:
                     raise ValueError(f"12D calibration episode {ek} missing required base_action dataset")
                 ba = grp["base_action"][:]
@@ -406,7 +425,7 @@ def collect_training_measure_calibration_residuals(
                 raise ValueError("No arm-active frames in Stage-2 residual calibration")
             w_trans = w_trans / w_sum
         r_all = (flat_u - flat_b1_gt).astype(np.float32)
-        return {
+        metadata = {
             "residuals": r_all,
             "z_star": flat_z.astype(np.float32),
             "robot_ids": flat_rid,
@@ -415,6 +434,9 @@ def collect_training_measure_calibration_residuals(
             "stats_schema_version": int(sb["schema_version"]),
             "exact_analytical": True,
         }
+        if episodes is not None:
+            metadata["preloaded_episodes"] = episodes
+        return metadata
     rng = np.random.default_rng(int(cal_seed))
     idx = rng.choice(len(anc_arr), size=int(n_samples), replace=True, p=probs)
     t0 = anc_arr[idx, 0]
@@ -462,6 +484,8 @@ def collect_training_measure_calibration_residuals(
             "stats_schema_version": int(sb["schema_version"]),
             "exact_analytical": False,
         }
+        if episodes is not None:
+            metadata["preloaded_episodes"] = episodes
         if reuse_plans:
             metadata["preloaded_plan_chunks"] = (plan_source, chunks_all)
         return metadata
@@ -776,6 +800,8 @@ def train_fast_compensator(
             "single_contact_gated",
         ), f"rcwr_contrast only modulates gate q_t and requires a gated mode, got '{mode}'!"
         assert float(lambda_q) > 0.0, "rcwr_contrast requires lambda_q > 0.0!"
+    loading_start = time.perf_counter()
+    anchor_cache_h5 = str(prepared_fast_input(anchor_cache_h5))
     cal = collect_training_measure_calibration_residuals(
         pack_dir=pack_dir,
         anchor_cache_h5=anchor_cache_h5,
@@ -786,7 +812,9 @@ def train_fast_compensator(
         sampling_alpha=sampling_alpha,
         return_full_metadata=True,
         preload_plan_chunks=preload_ram,
+        preload_episodes=preload_ram,
     )
+    print(f"[PERF] phase=fast_calibrated elapsed_s={time.perf_counter() - loading_start:.2f}", flush=True)
     preloaded_plan_chunks = cal.pop("preloaded_plan_chunks", None)
     ref_meta_info: Optional[dict] = None
     ref_ckpt_obj: Optional[dict] = None
@@ -884,6 +912,7 @@ def train_fast_compensator(
         include_robot_id=include_robot_id,
         allow_cross_layer_visual_cache=allow_cross_layer_visual_cache,
         k4_empirical_plan_noise=k4_empirical_plan_noise,
+        preloaded_episodes=cal.pop("preloaded_episodes", None),
     )
     slow_seed = _validate_cache_identity(anchor_cache_h5, deepstack_cache_h5, ds)
     if ds.smoke_run is not smoke:
@@ -927,6 +956,7 @@ def train_fast_compensator(
             shared_ds_u16_t=shared_ds_u16_t, preloaded_plan_chunks=preloaded_plan_chunks
         )
         del preloaded_plan_chunks
+        print(f"[PERF] phase=fast_ram_ready elapsed_s={time.perf_counter() - loading_start:.2f}", flush=True)
         if device.startswith("cuda"):
             cache_bytes = ds.promote_wrist_cache_to_cuda(torch.device(device))
             if ds._mapped_wrist is not None:
@@ -1448,6 +1478,8 @@ def train_fast_compensator(
                 ])
                 n_b += 1
                 global_step += 1
+                if global_step == 1:
+                    print(f"[PERF] phase=fast_step1 elapsed_s={time.perf_counter() - loading_start:.2f}", flush=True)
                 if global_step in swa_steps:
                     swa_snapshots.append(
                         {k: v.detach().cpu().clone() for k, v in ema.shadow.state_dict().items()}

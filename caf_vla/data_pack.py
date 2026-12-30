@@ -2,11 +2,12 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Dict, List, Literal, Optional, Sequence, Tuple
+from typing import Dict, List, Literal, NamedTuple, Optional, Sequence, Tuple
 import h5py
 import numpy as np
 import torch
 from torch.utils.data import Dataset
+from caf_vla.ckpt_io import prepared_fast_input
 from caf_vla.visual_identity import cache_visual_source, same_visual
 from caf_vla.geometry import (
     compute_split_sha256,
@@ -557,7 +558,45 @@ _WRIST_PROMOTION_CHUNK_BYTES = 64 * 1024**2
 
 def _anchor_identity(handle):
     st = os.fstat(handle.id.get_vfd_handle()) if handle.driver == "sec2" else os.stat(handle.filename)
+    return _file_identity(st)
+
+
+def _file_identity(st):
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+
+class FastEpisode(NamedTuple):
+    cmd: np.ndarray
+    motion: np.ndarray
+    state: np.ndarray
+    z_star: np.ndarray
+    arm_active: np.ndarray
+
+
+class PreloadedEpisodes(NamedTuple):
+    path: Path
+    pack_source: Tuple[int, ...]
+    source: Tuple[int, ...]
+    manifest_sha256: str
+    keys: Tuple[str, ...]
+    rows: List[FastEpisode]
+
+
+def _read_fast_episode(g, is_12d, ep_key):
+    act7 = g["actions_cmd_7d"][:].astype(np.float32)
+    motion = g["actions_motion_7d"][:, :6].astype(np.float32)
+    state = g["state_11d"][:].astype(np.float32)
+    z_star = g["z_star"][:].astype(np.float32)
+    if is_12d:
+        if "base_action" not in g:
+            raise ValueError(f"12D episode {ep_key} missing required base_action dataset")
+        ba = g["base_action"][:]
+        if ba.shape != (len(act7), 5) or (not np.isfinite(ba).all()):
+            raise ValueError(f"12D episode {ep_key} has invalid base_action shape/values: {ba.shape}")
+        arm_active = (ba[:, 4] <= 0.0).astype(np.float32)
+    else:
+        arm_active = np.ones((len(act7),), dtype=np.float32)
+    return FastEpisode(act7, motion, state, z_star, arm_active)
 
 
 def resident_context(device, *tables):
@@ -619,6 +658,7 @@ class Stage2CachedFastDataset(Dataset):
         include_robot_id: Optional[bool] = None,
         allow_cross_layer_visual_cache: bool = False,
         k4_empirical_plan_noise: float = 0.0,
+        preloaded_episodes: Optional[PreloadedEpisodes] = None,
     ) -> None:
         super().__init__()
         self.pack_dir = Path(pack_dir)
@@ -769,24 +809,28 @@ class Stage2CachedFastDataset(Dataset):
         self.ep_z_star: List[np.ndarray] = []
         self.ep_arm_active: List[np.ndarray] = []
         is_12d = int(self.manifest.get("action_dim", 7)) == 12
-        with h5py.File(self.pack_dir / "fit_256.hdf5", "r") as hp:
-            for ep_key in self.ep_keys:
-                g = hp["episodes"][ep_key]
-                act7 = g["actions_cmd_7d"][:].astype(np.float32)
-                self.ep_u_cmd.append(act7[:, :6])
-                self.ep_g_demo.append(act7[:, 6])
-                self.ep_dm_mot.append(g["actions_motion_7d"][:, :6].astype(np.float32))
-                self.ep_state_11d.append(g["state_11d"][:].astype(np.float32))
-                self.ep_z_star.append(g["z_star"][:].astype(np.float32))
-                if is_12d:
-                    if "base_action" not in g:
-                        raise ValueError(f"12D episode {ep_key} missing required base_action dataset")
-                    ba = g["base_action"][:]
-                    if ba.shape != (len(act7), 5) or (not np.isfinite(ba).all()):
-                        raise ValueError(f"12D episode {ep_key} has invalid base_action shape/values: {ba.shape}")
-                    self.ep_arm_active.append((ba[:, 4] <= 0.0).astype(np.float32))
-                else:
-                    self.ep_arm_active.append(np.ones((len(act7),), dtype=np.float32))
+        if preloaded_episodes is not None:
+            if (
+                preloaded_episodes.source != _file_identity(preloaded_episodes.path.stat())
+                or (preloaded_episodes.path != self.pack_dir / "fit_256.hdf5"
+                    and preloaded_episodes.pack_source != _file_identity((self.pack_dir / "fit_256.hdf5").stat()))
+                or preloaded_episodes.manifest_sha256 != self.manifest["manifest_sha256"]
+                or preloaded_episodes.keys != tuple(self.ep_keys)
+                or len(preloaded_episodes.rows) != len(self.ep_keys)
+            ):
+                raise ValueError("Preloaded episodes do not match the fit pack")
+            rows = preloaded_episodes.rows
+        else:
+            with h5py.File(prepared_fast_input(self.pack_dir / "fit_256.hdf5"), "r") as hp:
+                rows = [_read_fast_episode(hp["episodes"][key], is_12d, key) for key in self.ep_keys]
+        for ep in rows:
+            self.ep_u_cmd.append(ep.cmd[:, :6])
+            self.ep_g_demo.append(ep.cmd[:, 6])
+            self.ep_dm_mot.append(ep.motion)
+            self.ep_state_11d.append(ep.state)
+            self.ep_z_star.append(ep.z_star)
+            self.ep_arm_active.append(ep.arm_active)
+        del rows
         self.anchors: List[Tuple[int, int, int, int]] = []
         self.task_to_indices: Dict[str, List[int]] = {}
         ep_start_g = 0
@@ -887,6 +931,9 @@ class Stage2CachedFastDataset(Dataset):
             self._ram_ds_u16_t = ds_tensor
         elif Path(self.deepstack_cache_path).suffix == ".npy":
             ds_bytes = int(np.prod(self._expected_ds_shape)) * 2
+            wrist_input = self.deepstack_cache_path
+            if ds_bytes <= 40 << 30:
+                wrist_input = prepared_fast_input(wrist_input)
             within_cg = True
             for cg_p in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
                 if os.path.exists(cg_p):
@@ -897,12 +944,12 @@ class Stage2CachedFastDataset(Dataset):
                             within_cg = False
                     break
             if ds_bytes <= 12 * (1 << 30) and within_cg:
-                arr = np.load(self.deepstack_cache_path, mmap_mode="c", allow_pickle=False)
+                arr = np.load(wrist_input, mmap_mode="c", allow_pickle=False)
                 self._ram_ds_u16_t = torch.from_numpy(np.ascontiguousarray(arr))
                 self._mapped_wrist = None
             else:
                 from caf_vla.local_features import mapped_wrist
-                self._mapped_wrist, self._wrist_rows = mapped_wrist(self.deepstack_cache_path)
+                self._mapped_wrist, self._wrist_rows = mapped_wrist(wrist_input)
         else:
             ds_bytes = int(np.prod(self._expected_ds_shape)) * 2
             for cg_p in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):

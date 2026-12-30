@@ -60,6 +60,7 @@ def redact(text):
 _job_lease = ContextVar("job_lease", default=None)
 _aux_job_lease = ContextVar("aux_job_lease", default=None)
 _job_stop_event = ContextVar("job_stop_event", default=None)
+_resumed_weights = ContextVar("resumed_weights", default=None)
 
 
 def current_stop_event():
@@ -1691,6 +1692,16 @@ def _prepare_command_checkpoints(command, env, cancelled, stack):
     )
     stack.enter_context(ckpt_io.temporary_checkpoint_inputs() if temporary else ckpt_io.launch_checkpoint_pin())
     fallback = []
+    if env.get("CAF_DEFER_VLM") == "1" and command.module in (
+        "caf_vla.train_stage1_slow", "caf_vla.cache_builder", "scripts.diag_parity", "scripts.init_action_head",
+    ):
+        source = env["CAF_BASE_VLM"]
+        local = ckpt_io.stage_ckpt_for_load(source, allow_direct_fallback=not require_nastk, stop=cancelled)
+        env = dict(env, CAF_BASE_VLM=str(local))
+        if env.get("CAF_VERIFIED_BACKBONE"):
+            env["CAF_VERIFIED_BACKBONE"] = str(local)
+        if ckpt_io.is_nas_path(local):
+            fallback.append(str(local))
     if (command.module == "caf_vla.train_stage1_slow" and env.get("CAF_RELOAD_VLACT")
             and not env.get("CAF_VERIFIED_BACKBONE") and env.get("CAF_SOURCE_VLACT")):
         source = env["CAF_SOURCE_VLACT"]
@@ -1776,7 +1787,12 @@ def run_streaming(command, env, log, cancelled):
     slow = command.module == "caf_vla.train_stage1_slow"
     interrupt = current_stop_event()
     with contextlib.ExitStack() as staging:
+        before = time.monotonic()
         env = _prepare_command_checkpoints(command, env, cancelled, staging)
+        if env.get("CAF_LOCAL_FAST_TRAIN") == "1":
+            with contextlib.suppress(OSError, ValueError):
+                print(f"[PERF] phase=inputs_ready task={Path(log).stem} module={command.module} "
+                      f"elapsed_s={time.monotonic() - before:.2f}", flush=True)
         argv = command.argv(env)
         if slow:
             with contextlib.suppress(OSError, ValueError):
@@ -1844,7 +1860,7 @@ def _stream_child_output(proc, log, slow, interrupt):
                 if line is None:
                     break
                 txt = redact(line)
-                if slow and txt.startswith("[PERF] phase="):
+                if txt.startswith("[PERF] phase="):
                     with contextlib.suppress(OSError, ValueError):
                         print(f"[{log.stem}] {txt.rstrip()}", flush=True)
                 try:
@@ -2170,6 +2186,16 @@ def output_sizes(root, paths):
     return sizes
 
 
+def _result_digest(path):
+    previous = _resumed_weights.get()
+    if previous and path in previous:
+        signature, digest = previous[path]
+        st = path.stat()
+        if signature == (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns):
+            return digest
+    return sha256_file(path)
+
+
 def output_shas(root, paths):
     shas = {}
     for path in paths:
@@ -2177,11 +2203,12 @@ def output_shas(root, paths):
             raise ValueError(f"Missing or unsafe job output {path}")
         rel = path.relative_to(root).as_posix()
         if rel.endswith((".json", ".jsonl", ".pt")):
-            shas[rel] = slow_checkpoint_sha(path) if rel.startswith("slow/") else sha256_file(path)
+            shas[rel] = slow_checkpoint_sha(path) if rel.startswith("slow/") else _result_digest(path)
     return shas
 
 
-def verify_job_outputs(done, expected_contract=None, inputs_sha=None, *, raise_on_io=False, sizes_only=False, expected_paths=None):
+def verify_job_outputs(done, expected_contract=None, inputs_sha=None, *, raise_on_io=False,
+                       sizes_only=False, expected_paths=None, reuse_fast=False):
     root = done.parents[2]
     try:
         record = read_json(done)
@@ -2201,10 +2228,15 @@ def verify_job_outputs(done, expected_contract=None, inputs_sha=None, *, raise_o
             shas = record.get("output_sha256")
             if not isinstance(shas, dict):
                 return False
+            published = done.stat().st_mtime_ns if reuse_fast else None
             for rel in hashed_rels:
                 expected_sha = shas.get(rel)
                 if not isinstance(expected_sha, str):
                     return False
+                if (published is not None and rel.startswith("results/") and rel.endswith(".pt")
+                        and re.fullmatch("[a-f0-9]{64}", expected_sha)
+                        and max((st := (root / rel).stat()).st_mtime_ns, st.st_ctime_ns) <= published):
+                    continue
                 actual_sha = slow_checkpoint_sha(root / rel) if rel.startswith("slow/") else sha256_file(root / rel)
                 if actual_sha != expected_sha:
                     return False
@@ -2628,19 +2660,22 @@ class Queue:
                     return False
             return True
 
+        reuse_fast = (self.env.get("CAF_LOCAL_FAST_TRAIN") == "1"
+                      and self.env.get("CAF_RESUME_PREBUILT") == "1")
+
         def _check_completed(it):
             done = self.control / it.stage / f"{it.key}.done"
             if not done.is_file():
                 return False
-            digest = _digest_for(it)
-            if not verify_job_outputs(done, self.contract_sha, digest, raise_on_io=True):
-                return False
-            if not it.refresh:
-                return True
-            try:
-                return read_json(done).get("run_uuid") == generation
-            except (FileNotFoundError, ValueError):
-                return False
+            if it.refresh:
+                try:
+                    doc = read_json(done)
+                    if not isinstance(doc, dict) or doc.get("run_uuid") != generation:
+                        return False
+                except (FileNotFoundError, ValueError):
+                    return False
+            return verify_job_outputs(done, self.contract_sha, _digest_for(it), raise_on_io=True,
+                                      reuse_fast=reuse_fast)
 
         def _lock_is_live(it):
             lock = self.control / it.stage / f"{it.key}.lock"
@@ -2678,6 +2713,7 @@ class Queue:
             gpu_ids = [self.ids[i] for i in alloc]
             slot_id = alloc[0]
             alloc_released = False
+            reused = _resumed_weights.set({} if reuse_fast else None)
 
             def _release_alloc():
                 nonlocal alloc_released, state_epoch
@@ -2776,6 +2812,7 @@ class Queue:
                     errors.append(exc)
                 self.cancel()
             finally:
+                _resumed_weights.reset(reused)
                 _release_alloc()
 
         pending = list(items)

@@ -24,6 +24,7 @@ DEFAULT_LOCAL_CKPT_DIR = (
     f"/tmp/caf_vla_ckpt_cache_{os.geteuid()}" if hasattr(os, "geteuid") else "/tmp/caf_vla_ckpt_cache"
 )
 DEFAULT_LOCAL_CKPT_MAX_GB = 120.0
+_FAST_FEATURE_NAMES = ("anchor.h5", "fit_256.hdf5")
 DEFAULT_NASTK_TIMEOUT_S = 1800.0
 DEFAULT_LOCK_TIMEOUT_S = 3600.0
 DEFAULT_EVICT_GRACE_S = 300.0
@@ -832,7 +833,7 @@ def _stage(
     is_dir, files = _collect_files(src_in)
     prepare_resume = prepare_resume and is_dir and src_real.name.startswith(".resume-")
     prepared_vlm = is_dir and src_real.parent.name == "prepared_slow_v1" and src_real.name == "Qwen3-VL-4B-Instruct"
-    snapshot_required = prepare_resume or prepared_vlm or (not is_dir and src_in.name == "wrist.npy")
+    snapshot_required = prepare_resume or prepared_vlm or (not is_dir and src_in.name in ("wrist.npy", *_FAST_FEATURE_NAMES))
     on_nas = (
         is_nas_path(src_in)
         or is_nas_path(src_real)
@@ -1270,9 +1271,31 @@ def reject_staged_resume(path: Path, source: Path) -> None:
 
 
 def pin_prepared_wrist(source):
-    root = _local_cache_root()
+    return _pin_prepared_file(source, ("wrist.npy",))
+
+
+def pin_prepared_feature(source):
+    return _pin_prepared_file(source, _FAST_FEATURE_NAMES)
+
+
+def prepared_fast_input(path):
+    if os.environ.get("CAF_LOCAL_FAST_TRAIN") == "1":
+        try:
+            local = pin_prepared_wrist(path) if Path(path).name == "wrist.npy" else pin_prepared_feature(path)
+            if local is not None:
+                print(f"[PERF] phase=fast_input_hit source={path} local={local}", flush=True)
+                return local
+        except (OSError, ValueError, RuntimeError, CkptStageError):
+            pass
+    return path
+
+
+def _pin_prepared_file(source, names):
     source = Path(source)
-    if source.name != "wrist.npy" or not (root / "meta").is_dir():
+    if source.name not in names:
+        return None
+    root = _local_cache_root()
+    if not (root / "meta").is_dir():
         return None
     _, files = _collect_files(source)
     real = source.resolve(strict=True)

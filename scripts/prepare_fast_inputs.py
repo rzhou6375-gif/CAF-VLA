@@ -30,9 +30,12 @@ def prepare(root, tag):
     os.environ.setdefault("CAF_LOCAL_CKPT_MAX_GB", "250")
     stop = threading.Event()
 
-    def stage(path):
-        local = stage_ckpt_for_load(path, allow_direct_fallback=False, stop=stop)
-        print(f"[PREPARE] ready {local}", flush=True)
+    def stage(path, *, optional=False):
+        local = stage_ckpt_for_load(path, allow_direct_fallback=optional, stop=stop)
+        if not optional or not is_nas_path(local):
+            print(f"[PREPARE] ready {local}", flush=True)
+            return True
+        return False
 
     bundle = verified_bundle(data)
     weights = [bundle[0] if bundle else data / QWEN]
@@ -42,6 +45,56 @@ def prepare(root, tag):
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(stage, weights))
     stage(data / RESNET)
+    _prepare_wrist(run, in_fast, stage)
+    if in_fast:
+        _prepare_features(run, stage)
+
+
+def _prepare_features(run, stage):
+    rc = run / "features" / "rc24"
+    paths = [rc / kind / "anchor.h5" for kind in ("motion_42", "cmd_42")]
+    paths.extend(run / "packs" / task / "fit_256.hdf5" for task in ("rc24", *MG12))
+    pending = []
+    for task in MG12:
+        try:
+            if not (run / "cluster_queue" / "benchmark_train" / f"{task}.done").is_file():
+                pending.append(task)
+        except OSError:
+            continue
+    paths.extend(run / "features" / task / kind / name
+                 for name in ("anchor.h5", "wrist.npy") for kind in ("motion_42", "cmd_42") for task in pending)
+    remaining = 32 << 30
+    for path in paths:
+        try:
+            if not path.is_file() or not is_nas_path(path):
+                continue
+            size = path.stat().st_size
+            if not size or (path.name == "fit_256.hdf5" and size > 256 << 20):
+                continue
+            extra = path.parent.parent.name in MG12
+            if extra and (size > remaining or (path.name == "wrist.npy" and not path.with_suffix(".json").is_file())):
+                continue
+            if _has_room(size):
+                copied = stage(path, optional=True)
+                if copied and extra:
+                    remaining -= size
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"[PREPARE] Using source {path} ({type(exc).__name__})", flush=True)
+
+
+def _has_room(size):
+    if not hasattr(os, "O_DIRECTORY"):
+        return False
+    cache = _local_cache_root()
+    cache.mkdir(parents=True, exist_ok=True)
+    directory_fd = os.open(cache, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        return _local_disk(directory_fd) and _available_bytes(directory_fd) >= size + (80 << 30)
+    finally:
+        os.close(directory_fd)
+
+
+def _prepare_wrist(run, in_fast, stage):
     wrist = run / "features" / "rc24" / "motion_42" / "wrist.npy"
     if not wrist.is_file() or not wrist.with_suffix(".json").is_file():
         print("[PREPARE] No published motion wrist cache yet. Training will handle it.", flush=True)
@@ -64,15 +117,9 @@ def prepare(root, tag):
     if cached:
         print(f"[PREPARE] ready {cached}", flush=True)
         return
-    cache = _local_cache_root()
-    cache.mkdir(parents=True, exist_ok=True)
-    directory_fd = os.open(cache, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        if not _local_disk(directory_fd) or _available_bytes(directory_fd) < size + (80 << 30):
-            print("[PREPARE] No suitable disk for full wrist. Keeping NAS input.", flush=True)
-            return
-    finally:
-        os.close(directory_fd)
+    if not _has_room(size):
+        print("[PREPARE] No suitable disk for full wrist. Keeping NAS input.", flush=True)
+        return
     try:
         stage(wrist)
     except CkptStageError as exc:

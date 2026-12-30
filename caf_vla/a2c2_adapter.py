@@ -20,7 +20,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from caf_vla.ckpt_io import stage_ckpt_for_load
+from caf_vla.ckpt_io import prepared_fast_input, stage_ckpt_for_load
 from caf_vla.local_features import _reserve_local_features
 from caf_vla.data_pack import context_rows, resident_context, read_manifest, MIMICGEN_CLEAN_INSTRUCTIONS, load_rgb_frames, resolve_stats_path
 from caf_vla.geometry import resolve_stats_bundle
@@ -450,7 +450,7 @@ def prepare_data(pack, anchor, *, smoke=False):
         ):
             raise ValueError("12D A2C2 requires schema_version>=63 with b1_arm_active_only=True")
     states, actions, task, arm_flags = [], [], [], []
-    with h5py.File(pack / "fit_256.hdf5", "r") as f:
+    with h5py.File(prepared_fast_input(pack / "fit_256.hdf5"), "r") as f:
         for i, key in enumerate(manifest["fit_episode_keys"]):
             n = manifest["fit_episode_lengths"][i] - 1
             ep = f["episodes"][key]
@@ -470,7 +470,7 @@ def prepare_data(pack, anchor, *, smoke=False):
             task.append(np.full((n, 1), task_scalar(language), np.float32))
     x, y, tasks, arm_active = [np.concatenate(a) for a in (states, actions, task, arm_flags)]
     x, y = x.astype(np.float32), y.astype(np.float32)
-    with h5py.File(anchor, "r") as f:
+    with h5py.File(prepared_fast_input(anchor), "r") as f:
         attrs = f.attrs
         for k, expected in dict(
             complete=True,
@@ -514,6 +514,7 @@ def main():
     device = torch.device("cuda")
     out = args.output_dir
     out.mkdir(parents=True, exist_ok=True)
+    loading_start = time.perf_counter()
     x, y, tasks, plans, hidden, manifest, slow_sha, arm_active = prepare_data(
         args.pack_dir, args.anchor_cache_h5, smoke=args.smoke
     )
@@ -528,6 +529,7 @@ def main():
     prefetch_depth = int(os.environ.get("CAF_A2C2_PREFETCH_DEPTH", "4" if device.type == "cuda" else "1"))
     if not 1 <= prefetch_depth <= 4:
         raise ValueError("A2C2 prefetch depth must be between 1 and 4")
+    print(f"[PERF] phase=a2c2_inputs elapsed_s={time.perf_counter() - loading_start:.2f}", flush=True)
     encoder = frozen_encoder(device)
     with ExitStack() as resources:
         maps = None if args.smoke else resources.enter_context(
@@ -591,6 +593,8 @@ def main():
                     mask=_to_device(arm_active[current], device),
                 )
                 running_loss += optimizer_step(model, optimizer, loss)
+                if step == 1:
+                    print(f"[PERF] phase=a2c2_step1 elapsed_s={time.perf_counter() - loading_start:.2f}", flush=True)
                 n_log += 1
                 if step % log_every == 0 or step == steps:
                     now = time.perf_counter()
