@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import math
 import os
+import tempfile
 import time
 import uuid
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing, contextmanager
 from enum import Enum
 from pathlib import Path
 
@@ -27,6 +31,8 @@ from caf_vla.spindle import raw_osc_action
 IMAGENET_STATS = {"mean": [0.485, 0.456, 0.406], "std": [0.229, 0.224, 0.225]}
 CHUNK_SIZE = 16
 GRAD_CLIP_NORM = 10.0
+_LOCAL_FEATURE_HEADROOM = 60 << 30
+_LOCAL_DISK_TYPES = frozenset({"ext2", "ext3", "ext4", "xfs", "f2fs"})
 
 
 class FeatureType(str, Enum):
@@ -65,6 +71,13 @@ def context(c_text, c_vis):
     return cat
 
 
+def _preverified_resnet():
+    return os.environ.get("CAF_LOCAL_FAST_TRAIN") == "1" and (
+        os.environ.get("CAF_FRESH_INPUTS") == "1"
+        or os.environ.get("CAF_RESUME_PREBUILT") == "1"
+    )
+
+
 def frozen_encoder(device):
     from torchvision.models import ResNet18_Weights, resnet18
     from torchvision.models._utils import IntermediateLayerGetter
@@ -73,11 +86,7 @@ def frozen_encoder(device):
     weight = ResNet18_Weights.IMAGENET1K_V1
     asset = Path("DATA") / Path(weight.url).name
     local = stage_ckpt_for_load(os.environ.get("CAF_RESNET18_CKPT") or asset)
-    fresh_fast = (
-        os.environ.get("CAF_LOCAL_FAST_TRAIN") == "1"
-        and os.environ.get("CAF_FRESH_INPUTS") == "1"
-    )
-    if not fresh_fast and not hashlib.sha256(local.read_bytes()).hexdigest().startswith("f37072fd"):
+    if not _preverified_resnet() and not hashlib.sha256(local.read_bytes()).hexdigest().startswith("f37072fd"):
         raise ValueError("Expected ResNet18 IMAGENET1K_V1")
     state = torch.load(local, map_location="cpu", weights_only=True)
     backbone = resnet18(weights=None, norm_layer=FrozenBatchNorm2d)
@@ -110,73 +119,179 @@ def _allocate_feature_maps(shape, device):
         return None
 
 
-def build_feature_cache(encoder, rgb, path, device, batch_size=32, *, resident=False):
-    path = Path(path)
-    shape = (*rgb.shape[:2], 512, 8, 8)
-    cache = _allocate_feature_maps(shape, device) if resident else None
+def _resident_feature_maps(encoder, rgb, device, batch_size):
+    cache = _allocate_feature_maps((*rgb.shape[:2], 512, 8, 8), device)
     if cache is not None:
         try:
-            return _fill_feature_maps(encoder, rgb, path, device, batch_size, cache)
+            _fill_feature_maps(encoder, rgb, device, batch_size, cache, "hbm")
         except torch.cuda.OutOfMemoryError:
             print("[PERF] phase=a2c2_maps resident=0 reason=cuda_oom", flush=True)
-        del cache
-    return _fill_feature_maps(encoder, rgb, path, device, batch_size, None)
+        else:
+            return cache
+    return None
 
 
-def _fill_feature_maps(encoder, rgb, path, device, batch_size, cache):
-    tmp = path.with_suffix(".tmp.npy")
-    on_device = cache is not None
-    if not on_device:
+def build_feature_cache(encoder, rgb, path, device, batch_size=32, *, resident=False):
+    if resident:
+        cache = _resident_feature_maps(encoder, rgb, device, batch_size)
+        if cache is not None:
+            return cache
+    path = Path(path)
+    tmp = path.with_name(f".{path.stem}.{uuid.uuid4().hex}.tmp.npy")
+    try:
         cache = np.lib.format.open_memmap(tmp, mode="w+", dtype="float32", shape=(*rgb.shape[:2], 512, 8, 8))
+        try:
+            _fill_feature_maps(encoder, rgb, device, batch_size, cache, "shared")
+        finally:
+            cache._mmap.close()
+        tmp.replace(path)
+        return np.load(path, mmap_mode="r", allow_pickle=False)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _local_disk(directory_fd):
+    info = Path(f"/proc/self/fdinfo/{directory_fd}").read_text(encoding="ascii")
+    mount_id = next((line.split()[-1] for line in info.splitlines() if line.startswith("mnt_id:")), None)
+    if mount_id is None:
+        return False
+    with Path("/proc/self/mountinfo").open(encoding="utf-8", errors="surrogateescape") as mounts:
+        for row in mounts:
+            if row.split(" ", 1)[0] == mount_id:
+                return row.split(" - ", 1)[-1].split()[0] in _LOCAL_DISK_TYPES
+    return False
+
+
+def _available_bytes(fd):
+    stats = os.fstatvfs(fd)
+    return stats.f_bavail * stats.f_frsize
+
+
+def _reserve_local_features(size):
+    if not hasattr(os, "posix_fallocate"):
+        return None
+    with ExitStack() as directory, ExitStack() as candidate:
+        try:
+            directory_fd = os.open("/tmp", os.O_RDONLY | os.O_DIRECTORY)
+            directory.callback(os.close, directory_fd)
+            if not _local_disk(directory_fd) or _available_bytes(directory_fd) < size + _LOCAL_FEATURE_HEADROOM:
+                return None
+            backing = candidate.enter_context(tempfile.TemporaryFile(dir=f"/proc/self/fd/{directory_fd}"))
+            file_fd = backing.fileno()
+            os.posix_fallocate(file_fd, 0, size)
+            if os.fstat(file_fd).st_blocks * 512 < size or _available_bytes(directory_fd) < _LOCAL_FEATURE_HEADROOM:
+                return None
+        except OSError:
+            return None
+        candidate.pop_all()
+        return backing
+
+
+@contextmanager
+def _training_feature_maps(encoder, rgb, path, device, batch_size=32):
+    resident = _resident_feature_maps(encoder, rgb, device, batch_size)
+    if resident is not None:
+        yield resident
+        return
+    shape = (*rgb.shape[:2], 512, 8, 8)
+    backing = _reserve_local_features(math.prod(shape) * 4)
+    if backing is not None:
+        with backing:
+            try:
+                local = np.memmap(backing, dtype="float32", mode="r+", shape=shape)
+            except OSError:
+                local = None
+            if local is not None:
+                try:
+                    _fill_feature_maps(encoder, rgb, device, batch_size, local, "local")
+                    yield local
+                finally:
+                    local._mmap.close()
+                return
+    shared = build_feature_cache(encoder, rgb, path, device, batch_size)
+    try:
+        yield shared
+    finally:
+        shared._mmap.close()
+
+
+def _rgb_batches(rgb, batch_size):
+    def read(start):
+        return np.array(rgb[start : start + batch_size], copy=True, order="C")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(read, 0)
+        for start in range(0, len(rgb), batch_size):
+            pixels = future.result()
+            if start + batch_size < len(rgb):
+                future = pool.submit(read, start + batch_size)
+            yield start, pixels
+
+
+def _fill_feature_maps(encoder, rgb, device, batch_size, cache, storage):
+    on_device = torch.is_tensor(cache)
     started = time.perf_counter()
-    for start in range(0, len(rgb), batch_size):
-        pixels = torch.tensor(rgb[start : start + batch_size], device=device)
-        features = layer4(encoder, pixels)
-        cache[start : start + len(pixels)] = features if on_device else features.cpu().numpy()
-    if on_device:
-        mapped = cache
-    else:
+    with closing(_rgb_batches(rgb, batch_size)) as batches:
+        for start, host_pixels in batches:
+            pixels = _to_device(host_pixels, device)
+            features = layer4(encoder, pixels)
+            cache[start : start + len(pixels)] = features if on_device else features.cpu().numpy()
+    if not on_device:
         cache.flush()
-        del cache
-        mapped = np.load(tmp, mmap_mode="r", allow_pickle=False)
     for i in {0, len(rgb) // 2, len(rgb) - 1}:
         online = layer4(encoder, torch.tensor(rgb[i : i + 1], device=device))
-        actual = mapped[i : i + 1].cpu() if on_device else torch.tensor(mapped[i : i + 1])
+        actual = cache[i : i + 1].cpu() if on_device else torch.tensor(cache[i : i + 1])
         torch.testing.assert_close(online.cpu(), actual, atol=1e-4, rtol=1e-4)
-    print(f"[PERF] phase=a2c2_maps resident={int(on_device)} bytes={math.prod(mapped.shape) * 4} "
+    print(f"[PERF] phase=a2c2_maps resident={int(on_device)} storage={storage} bytes={math.prod(cache.shape) * 4} "
           f"elapsed_s={time.perf_counter() - started:.2f}", flush=True)
-    if on_device:
-        return mapped
-    del mapped
-    tmp.replace(path)
-    return np.load(path, mmap_mode="r", allow_pickle=False)
 
 
 def _to_device(array, device):
     return torch.from_numpy(array).to(device=device, non_blocking=True)
 
 
-def _training_batches(batches, rng, rollout_count, steps, maps):
-    def draw():
-        anchor, offset, current = next(batches)
+def _sample_rows(batches, rng, rollout_count):
+    for anchor, offset, current in batches:
         k = rng.integers(rollout_count, size=len(anchor))
-        return anchor, offset, current, k
+        yield anchor, offset, current, k
 
+
+def _training_batches(batches, rng, rollout_count, steps, maps, *, device=None, prefetch_depth=1, preview=None):
+    samples = _sample_rows(batches, rng, rollout_count)
     if maps is None or torch.is_tensor(maps):
         for _ in range(steps):
-            yield (*draw(), None)
+            yield (*next(samples), None)
         return
-    if steps < 1:
-        return
+    if not 1 <= prefetch_depth <= 4:
+        raise ValueError("A2C2 prefetch depth must be between 1 and 4")
+    pin = device is not None and torch.device(device).type == "cuda"
+    staging = _sample_rows(*preview, rollout_count) if preview is not None else samples
+
+    def read(rows):
+        batch = maps[rows]
+        return torch.from_numpy(batch).pin_memory() if pin else batch
+
     with ThreadPoolExecutor(max_workers=1) as pool:
-        row = draw()
-        future = pool.submit(maps.__getitem__, row[2])
-        for step in range(1, steps + 1):
-            sampled = (*row, future.result())
-            if step < steps:
-                row = draw()
-                future = pool.submit(maps.__getitem__, row[2])
-            yield sampled
+        pending = deque()
+        submitted = 0
+        try:
+            for _ in range(steps):
+                while submitted < steps and len(pending) < prefetch_depth:
+                    row = next(staging)
+                    pending.append((row, pool.submit(read, row[2])))
+                    submitted += 1
+                row, future = pending.popleft()
+                host_maps = future.result()
+                if submitted < steps:
+                    upcoming = next(staging)
+                    pending.append((upcoming, pool.submit(read, upcoming[2])))
+                    submitted += 1
+                if preview is not None:
+                    row = next(samples)
+                yield (*row, host_maps)
+        finally:
+            for _, future in pending:
+                future.cancel()
 
 
 def positions(n, width):
@@ -442,91 +557,104 @@ def main():
     if args.smoke:
         steps = 2
     milestones = peak10_milestones(steps) if (args.save_peak10_milestones and not args.smoke) else (steps,)
+    prefetch_depth = int(os.environ.get("CAF_A2C2_PREFETCH_DEPTH", "4" if device.type == "cuda" else "1"))
+    if not 1 <= prefetch_depth <= 4:
+        raise ValueError("A2C2 prefetch depth must be between 1 and 4")
     encoder = frozen_encoder(device)
-    maps = None
-    if not args.smoke:
-        maps = build_feature_cache(encoder, rgb, out / "layer4.npy", device, resident=True)
-    arm_bool = arm_active > 0.5
-    if not np.any(arm_bool):
-        raise ValueError("No arm-active transitions for A2C2 statistics")
-    model = A2C2Adapter(x[arm_bool].mean(0), x[arm_bool].std(0), y[arm_bool].mean(0), y[arm_bool].std(0)).to(device)
-    optimizer = torch.optim.AdamW(
-        model.parameters(), lr=1e-5, weight_decay=1e-5, fused=bool(device.type == "cuda")
-    )
-    from scripts.cluster import OptionalWandbRun
-    import re as _re_sl
+    with ExitStack() as resources:
+        maps = None if args.smoke else resources.enter_context(
+            _training_feature_maps(encoder, rgb, out / "layer4.npy", device)
+        )
+        arm_bool = arm_active > 0.5
+        if not np.any(arm_bool):
+            raise ValueError("No arm-active transitions for A2C2 statistics")
+        model = A2C2Adapter(x[arm_bool].mean(0), x[arm_bool].std(0), y[arm_bool].mean(0), y[arm_bool].std(0)).to(device)
+        optimizer = torch.optim.AdamW(
+            model.parameters(), lr=1e-5, weight_decay=1e-5, fused=bool(device.type == "cuda")
+        )
+        from scripts.cluster import OptionalWandbRun
+        import re as _re_sl
 
-    _clean_out = _re_sl.sub(r"^\.[0-9a-f]{16,}\.", "", out.name)
-    wb = OptionalWandbRun(
-        project="caf_a2c2",
-        name=f"{Path(args.pack_dir).name}_{_clean_out}",
-        log_dir=out,
-        config={"steps": steps, "lr": 1e-5},
-        enabled=not args.smoke,
-    )
-    log_every = 1 if args.smoke else 500
-    running_loss = 0.0
-    n_log = 0
-    fetch_s = 0.0
-    samples = _training_batches(batches, rng, plans.shape[1], steps, maps)
-    window_start = time.perf_counter()
-    try:
-        for step in range(1, steps + 1):
-            before_fetch = time.perf_counter()
-            anchor, offset, current, k, host_maps = next(samples)
-            if args.smoke:
-                features = layer4(encoder, torch.as_tensor(rgb[current], device=device))
-            elif host_maps is None:
-                features = maps.index_select(0, _to_device(current, device))
-            else:
-                features = _to_device(host_maps, device)
-            fetch_s += time.perf_counter() - before_fetch
-            optimizer.zero_grad(set_to_none=True)
-            loss = model(
-                features,
-                _to_device(x[current], device),
-                _to_device(plans[anchor, k], device),
-                hidden[anchor].to(device, non_blocking=True),
-                _to_device(offset, device),
-                _to_device(tasks[anchor], device),
-                target=_to_device(y[current], device),
-                mask=_to_device(arm_active[current], device),
-            )
-            running_loss += optimizer_step(model, optimizer, loss)
-            n_log += 1
-            if step % log_every == 0 or step == steps:
-                now = time.perf_counter()
-                rec = {"step": step, "loss": round(running_loss / max(n_log, 1), 6),
-                       "window_map_fetch_s": round(fetch_s, 4), "window_s": round(now - window_start, 4)}
-                window_start, fetch_s = now, 0.0
-                with open(out / "a2c2_train_log.jsonl", "a", encoding="utf-8") as lf:
-                    lf.write(json.dumps(rec) + "\n")
-                wb.log(rec, step=step)
-                running_loss = 0.0
-                n_log = 0
-            if step in milestones:
-                j = milestones.index(step)
-                tmp = out / f".checkpoint.{os.getpid()}.{uuid.uuid4().hex}.tmp"
-                torch.save(
-                    dict(
-                        model=model.state_dict(),
-                        seed=42,
-                        final=step == steps,
-                        global_step=step,
-                        total_steps=steps,
-                        manifest_sha256=manifest["manifest_sha256"],
-                        num_inference_timesteps=4,
-                        allow_tf32=False,
-                        grad_clip_norm=GRAD_CLIP_NORM,
-                        smoke_run=args.smoke,
-                        slow_ckpt_sha256=slow_sha,
-                    ),
-                    tmp,
+        _clean_out = _re_sl.sub(r"^\.[0-9a-f]{16,}\.", "", out.name)
+        wb = OptionalWandbRun(
+            project="caf_a2c2",
+            name=f"{Path(args.pack_dir).name}_{_clean_out}",
+            log_dir=out,
+            config={"steps": steps, "lr": 1e-5},
+            enabled=not args.smoke,
+        )
+        log_every = 1 if args.smoke else 500
+        running_loss = 0.0
+        n_log = 0
+        fetch_s = 0.0
+        preview = None
+        if maps is not None and not torch.is_tensor(maps):
+            preview_rng = copy.deepcopy(rng)
+            preview = (anchor_batches(manifest["fit_episode_lengths"], preview_rng, batch_size=64), preview_rng)
+        samples = _training_batches(
+            batches, rng, plans.shape[1], steps, maps,
+            device=device, prefetch_depth=prefetch_depth, preview=preview,
+        )
+        window_start = time.perf_counter()
+        try:
+            for step in range(1, steps + 1):
+                before_fetch = time.perf_counter()
+                anchor, offset, current, k, host_maps = next(samples)
+                if args.smoke:
+                    features = layer4(encoder, torch.as_tensor(rgb[current], device=device))
+                elif host_maps is None:
+                    features = maps.index_select(0, _to_device(current, device))
+                elif torch.is_tensor(host_maps):
+                    features = host_maps.to(device=device, non_blocking=True)
+                else:
+                    features = _to_device(host_maps, device)
+                fetch_s += time.perf_counter() - before_fetch
+                optimizer.zero_grad(set_to_none=True)
+                loss = model(
+                    features,
+                    _to_device(x[current], device),
+                    _to_device(plans[anchor, k], device),
+                    hidden[anchor].to(device, non_blocking=True),
+                    _to_device(offset, device),
+                    _to_device(tasks[anchor], device),
+                    target=_to_device(y[current], device),
+                    mask=_to_device(arm_active[current], device),
                 )
-                tmp.replace(out / ("final.pt" if step == steps else f"peak_{j}.pt"))
-    finally:
-        samples.close()
-        wb.finish()
+                running_loss += optimizer_step(model, optimizer, loss)
+                n_log += 1
+                if step % log_every == 0 or step == steps:
+                    now = time.perf_counter()
+                    rec = {"step": step, "loss": round(running_loss / max(n_log, 1), 6),
+                           "window_map_fetch_s": round(fetch_s, 4), "window_s": round(now - window_start, 4)}
+                    window_start, fetch_s = now, 0.0
+                    with open(out / "a2c2_train_log.jsonl", "a", encoding="utf-8") as lf:
+                        lf.write(json.dumps(rec) + "\n")
+                    wb.log(rec, step=step)
+                    running_loss = 0.0
+                    n_log = 0
+                if step in milestones:
+                    j = milestones.index(step)
+                    tmp = out / f".checkpoint.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+                    torch.save(
+                        dict(
+                            model=model.state_dict(),
+                            seed=42,
+                            final=step == steps,
+                            global_step=step,
+                            total_steps=steps,
+                            manifest_sha256=manifest["manifest_sha256"],
+                            num_inference_timesteps=4,
+                            allow_tf32=False,
+                            grad_clip_norm=GRAD_CLIP_NORM,
+                            smoke_run=args.smoke,
+                            slow_ckpt_sha256=slow_sha,
+                        ),
+                        tmp,
+                    )
+                    tmp.replace(out / ("final.pt" if step == steps else f"peak_{j}.pt"))
+        finally:
+            samples.close()
+            wb.finish()
 
 
 if __name__ == "__main__":

@@ -9,6 +9,9 @@ import random
 import sys
 import time
 import uuid
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 from typing import Dict, Literal, Optional, Sequence, Tuple, Union
 import h5py
@@ -50,6 +53,48 @@ from caf_vla.geometry import (
 )
 
 enforce_strict_fp32_no_tf32()
+
+
+def _mapped_wrist_prefetch_depth() -> int:
+    depth = os.environ.get("CAF_FAST_MMAP_PREFETCH", "2").strip()
+    if depth not in ("0", "1", "2", "3", "4"):
+        raise ValueError("CAF_FAST_MMAP_PREFETCH must be between 0 and 4")
+    return int(depth)
+
+
+def _prefetch_ram_batches(load, indices, batch_size, batches, depth):
+    def batch_at(index):
+        return indices[index * batch_size : (index + 1) * batch_size]
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = deque(pool.submit(load, batch_at(index)) for index in range(min(depth, batches)))
+        try:
+            for index in range(batches):
+                batch = pending.popleft().result()
+                if index + depth < batches:
+                    pending.append(pool.submit(load, batch_at(index + depth)))
+                yield batch
+        finally:
+            for future in pending:
+                future.cancel()
+
+
+def _transfer_mapped_wrist_batch(batch, device):
+    def transfer_wrist(value):
+        if value is not None:
+            return value.to(device=device, dtype=torch.float32, non_blocking=True)
+        return None
+
+    live = batch["vis_tokens"]
+    anchor = batch["vis_anchor_tokens"]
+    moved = {
+        name: value.to(device=device, non_blocking=True) if value is not None else None
+        for name, value in batch.items()
+        if name not in ("vis_tokens", "vis_anchor_tokens")
+    }
+    moved["vis_tokens"] = transfer_wrist(live)
+    moved["vis_anchor_tokens"] = moved["vis_tokens"] if anchor is live else transfer_wrist(anchor)
+    return moved
 
 
 def stage2_schedule(steps_per_epoch, epochs, min_steps, max_steps=None, stop_at_epoch=None):
@@ -849,11 +894,14 @@ def train_fast_compensator(
     steps_per_epoch = len(ds) // batch_size
     assert steps_per_epoch > 0, f"Dataset ({len(ds)}) smaller than batch_size ({batch_size})!"
     loader = None
+    mmap_prefetch = 0
     if preload_ram:
         torch.set_num_threads(min(4, max(1, torch.get_num_threads())))
         ds.preload_caches_to_ram(shared_ds_u16_t=shared_ds_u16_t)
         if device.startswith("cuda"):
             cache_bytes = ds.promote_wrist_cache_to_cuda(torch.device(device))
+            if ds._mapped_wrist is not None:
+                mmap_prefetch = _mapped_wrist_prefetch_depth()
             if cache_bytes:
                 gc.collect()
                 print(
@@ -1187,6 +1235,7 @@ def train_fast_compensator(
         enabled=not smoke,
     )
     reached_max_steps = False
+    ram_batches = None
     try:
         for ep in range(1, eff_stop_epoch + 1):
             if reached_max_steps:
@@ -1195,34 +1244,24 @@ def train_fast_compensator(
             epoch_stats = torch.zeros(9, device=device, dtype=torch.float64)
             n_b = ep_r0_sat_n = 0
             if preload_ram:
-                from concurrent.futures import ThreadPoolExecutor
-
                 ep_idx = np_rng.choice(
                     len(ds), size=steps_per_epoch * batch_size, replace=True, p=sample_probs_np
                 )
-
-                def _prefetched_batches():
-                    with ThreadPoolExecutor(max_workers=1) as ex:
-                        fut = ex.submit(ds.get_batch_from_ram, ep_idx[0:batch_size], device, hk_rng, include_bt=False)
-                        for b in range(steps_per_epoch):
-                            cur = fut.result()
-                            if b + 1 < steps_per_epoch:
-                                fut = ex.submit(
-                                    ds.get_batch_from_ram,
-                                    ep_idx[(b + 1) * batch_size : (b + 2) * batch_size],
-                                    device,
-                                    hk_rng,
-                                    include_bt=False,
-                                )
-                            yield cur
-
-                batch_iter = _prefetched_batches()
+                load_batch = partial(
+                    ds.get_batch_from_ram, device="cpu" if mmap_prefetch else device, rng=hk_rng,
+                    include_bt=False, pin_mapped_wrist=bool(mmap_prefetch),
+                )
+                batch_count = min(steps_per_epoch, total_steps - global_step) if mmap_prefetch else steps_per_epoch
+                ram_batches = _prefetch_ram_batches(load_batch, ep_idx, batch_size, batch_count, mmap_prefetch or 1)
+                batch_iter = ram_batches
             else:
                 assert loader is not None
                 batch_iter = iter(loader)
             batch_wait_sec = 0.0
             batch_wait_start = time.perf_counter()
             for batch in batch_iter:
+                if mmap_prefetch:
+                    batch = _transfer_mapped_wrist_batch(batch, device)
                 batch_wait_sec += time.perf_counter() - batch_wait_start
                 if preload_ram:
                     vis = batch["vis_tokens"]
@@ -1385,6 +1424,9 @@ def train_fast_compensator(
                     reached_max_steps = True
                     break
                 batch_wait_start = time.perf_counter()
+            if ram_batches is not None:
+                ram_batches.close()
+                ram_batches = None
             (
                 ep_loss, ep_res, ep_br, ep_gate, ep_grip, ep_grad_alpha_sum,
                 ep_grad_beta_sum, ep_disp_alpha_sum, ep_r0_sat_sum,
@@ -1484,6 +1526,8 @@ def train_fast_compensator(
             if ep in save_epochs and not reached_max_steps:
                 save_checkpoint(f"fast_ep{ep}_ema.pt", ep)
     finally:
+        if ram_batches is not None:
+            ram_batches.close()
         wb.finish()
     assert global_step == total_steps, f"Incomplete training: {global_step} of {total_steps} steps"
     save_checkpoint(

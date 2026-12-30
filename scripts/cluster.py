@@ -2769,6 +2769,7 @@ class Queue:
                 _release_alloc()
 
         pending = list(items)
+        backfilled = set()
         poll_io_errs = 0
         try:
             while pending and not self.stop.is_set():
@@ -2808,6 +2809,7 @@ class Queue:
                     break
                 launched = False
                 now_mono = time.monotonic()
+                waiting_pair = None
                 for it in pending:
                     if self.stop.is_set():
                         break
@@ -2830,14 +2832,26 @@ class Queue:
                         continue
                     if _lock_is_live(it):
                         continue
+                    if waiting_pair is not None:
+                        if n_free >= 2:
+                            break
+                        if it.width != 1:
+                            continue
                     if it.width > n_free:
+                        if it.stage == "slow_csdw_2" and it.width == 2 and ident not in backfilled:
+                            waiting_pair = ident
+                            continue
                         break
                     with cond:
                         if errors or ident in done_ids or ident in running_ids:
                             continue
+                        if waiting_pair is not None and len(free_slots) >= 2:
+                            break
                         alloc = _alloc_gpus(it.width)
                         if alloc is None:
                             continue
+                        if waiting_pair is not None:
+                            backfilled.add(waiting_pair)
                         running_ids.add(ident)
                         state_epoch += 1
                     t = threading.Thread(target=_run_worker, args=(it, alloc), daemon=False)

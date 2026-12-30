@@ -404,8 +404,9 @@ def _make_fake_run_attempt(root):
 
 
 @pytest.mark.parametrize("fast_env,exp_fast,exp_rc_w", [("1", True, 8), ("0", False, 4)])
-@pytest.mark.parametrize("fresh", [False, True])
-def test_run_experiment_train_only_fast_schedule_and_fallback(tmp_path, monkeypatch, fast_env, exp_fast, exp_rc_w, fresh):
+@pytest.mark.parametrize("fresh,coschedule", [(False, False), (True, False), (True, True)])
+def test_run_experiment_train_only_fast_schedule_and_fallback(tmp_path, monkeypatch, fast_env, exp_fast, exp_rc_w, fresh, coschedule):
+    monkeypatch.setenv("CAF_COSCHEDULE_CSDW", "1" if coschedule else "0")
     monkeypatch.setenv("CAF_FRESH_INPUTS", "1" if fresh else "0")
     monkeypatch.setenv("CAF_FAST_SCHEDULE", fast_env)
     monkeypatch.setattr(pipeline, "require_space", lambda *a, **k: None)
@@ -482,7 +483,9 @@ def test_run_experiment_train_only_fast_schedule_and_fallback(tmp_path, monkeypa
         return orig_mixed(items)
 
     monkeypatch.setattr(q, "run_mixed", _spy_mixed)
-    pipeline.run_experiment(args, recipes, q, sync, tmp_path)
+    released = []
+    pipeline.run_experiment(args, recipes, q, sync, tmp_path, enter_fast=lambda: released.append(len(mixed_calls)))
+    assert released == [2 if exp_fast and coschedule else int(exp_fast)]
 
     assert (q.control / "heads").exists() is not fresh
     man = read_json(root / "train_only_manifest.json")
@@ -502,15 +505,18 @@ def test_run_experiment_train_only_fast_schedule_and_fallback(tmp_path, monkeypa
     assert not (root / "features" / "rc24" / "cmd_42" / "wrist.npy").exists()
     if exp_fast:
         assert cmd_fast_started.is_set() and motion_fast_started.is_set()
-        assert len(mixed_calls) == 3
+        assert len(mixed_calls) == (2 if coschedule else 3)
+        if coschedule:
+            assert mixed_calls[1][0] == ("slow_csdw_8", "rc24_csdw_42", 8)
+            assert man["wave_order"] == "core_stage1_then_stage2_with_csdw"
         assert ("slow_8", "rc24_motion_42", 8) in mixed_calls[0]
         assert ("slow_2", "Stack_D1_motion_42", 2) in mixed_calls[0]
         assert ("kitchen_caches", "motion_42", 1) in mixed_calls[1]
         assert ("benchmark_train", "Stack_D1", 1) in mixed_calls[1]
         assert ("kitchen_train", "a2c2", 1) in mixed_calls[1]
         assert ("kitchen_post_train", "motion_rpred", 1) in mixed_calls[1]
-        assert ("slow_csdw_8", "rc24_csdw_42", 8) in mixed_calls[2]
-        assert ("slow_csdw_2", "Stack_D1_csdw_42", 2) in mixed_calls[2]
+        assert ("slow_csdw_8", "rc24_csdw_42", 8) in mixed_calls[-1]
+        assert ("slow_csdw_2", "Stack_D1_csdw_42", 2) in mixed_calls[-1]
 
         legacy_primary_done = q.control / "kitchen_motion_42_train" / primary_fast_done.name
         legacy_primary_done.parent.mkdir()
@@ -2032,3 +2038,97 @@ def test_r34_codex_r33_blockers_regression(tmp_path, monkeypatch):
     with pytest.raises(FileNotFoundError, match="Missing pack manifest"):
         pipeline.train_slow(r_n, "motion", 42, sync_n, lambda c: pytest.fail("Should not retrain"))
     assert slot_keep.is_dir()
+
+
+def test_resume_prebuilt_requires_saved_input_contract(tmp_path, monkeypatch):
+    monkeypatch.setenv("CAF_RESUME_INPUTS", "1")
+    assert not pipeline._resume_prebuilt_inputs(tmp_path, True)
+    p = tmp_path / "assets_provenance.json"
+    for value in (False, "true", 1, True):
+        p.write_text(json.dumps({"prebuilt_inputs": value}))
+        assert pipeline._resume_prebuilt_inputs(tmp_path, True) == (value is True)
+        assert not pipeline._resume_prebuilt_inputs(tmp_path, False)
+    monkeypatch.delenv("CAF_RESUME_INPUTS")
+    assert not pipeline._resume_prebuilt_inputs(tmp_path, True)
+
+
+def test_csdw_spare_slot_backfilled_once_then_pair_drains(tmp_path, monkeypatch):
+    monkeypatch.setattr(cluster, "slot_env", lambda ids, slot, base=None: {})
+    q = _make_queue(tmp_path, ["0", "1"])
+    filled = threading.Event()
+    ordered = []
+
+    def action(key):
+        def work(run):
+            if key == "head":
+                assert filled.wait(10)
+                time.sleep(0.2)
+            ordered.append(key)
+            if key == "backfill":
+                filled.set()
+            return [_touch_out(tmp_path, f"out/{key}.pt")]
+        return work
+
+    q.run_mixed([
+        MixedJob(stage="kitchen_train", key="head", width=1, action=action("head")),
+        MixedJob(stage="slow_csdw_2", key="pair", width=2, action=action("pair")),
+        MixedJob(stage="kitchen_train", key="backfill", width=1, action=action("backfill")),
+        MixedJob(stage="kitchen_train", key="tail", width=1, action=action("tail")),
+    ])
+    assert ordered == ["backfill", "head", "pair", "tail"]
+
+
+def test_two_nodes_stage2_overlaps_csdw_without_relaunch(tmp_path, monkeypatch):
+    monkeypatch.setattr(cluster, "slot_env", lambda ids, slot, base=None: {})
+    nodes = [_make_queue(tmp_path, list("01234567")) for _ in range(2)]
+    active = threading.Barrier(3, timeout=15)
+    started = threading.Event()
+    calls = []
+    errors = []
+
+    def work(key):
+        def action(run):
+            calls.append(key)
+            if key == "rc":
+                started.set()
+            active.wait()
+            return [_touch_out(tmp_path, f"out/{key}.pt")]
+        return action
+
+    items = pipeline._interleave_csdw(
+        [MixedJob(stage="kitchen_train", key="fast", width=1, action=work("fast"))],
+        [MixedJob(stage="slow_csdw_8", key="rc", width=8, action=work("rc")),
+         MixedJob(stage="slow_csdw_2", key="mg", width=2, action=work("mg"))],
+    )
+
+    def run(node):
+        try:
+            node.run_mixed(items)
+        except BaseException as exc:
+            errors.append(exc)
+
+    workers = [threading.Thread(target=run, args=(node,)) for node in nodes]
+    workers[0].start()
+    assert started.wait(10)
+    workers[1].start()
+    for thread in workers:
+        thread.join(25)
+        assert not thread.is_alive()
+    assert not errors
+    _make_queue(tmp_path, list("01234567"), run_uuid="restart").run_mixed(items)
+    assert sorted(calls) == ["fast", "mg", "rc"]
+
+
+def test_missing_shared_init_protects_unpublished_slots(tmp_path):
+    recipe = pipeline.Recipe(tmp_path, tmp_path / "raw", "Stack_D1", 6000, "7d", 2, "Panda")
+    path = recipe.init_path(42)
+    pipeline._check_missing_initialization(recipe, path)
+    stranded = recipe.slow_dir("motion", 42) / ".unpublished-orphan"
+    stranded.mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="recoverable or unknown"):
+        pipeline._check_missing_initialization(recipe, path)
+    assert stranded.exists() and not path.exists()
+    _touch_out(tmp_path, "slow/Stack_D1/cmd_42/TRAINING_COMPLETE.json")
+    with pytest.raises(FileNotFoundError, match="Missing shared initialization"):
+        pipeline._check_missing_initialization(recipe, path)
+    assert not path.exists()

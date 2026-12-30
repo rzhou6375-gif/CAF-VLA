@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 import h5py
@@ -40,6 +41,33 @@ def _anchor_batch(wrapper, frames, state, encoder, robot, lang, frame_start, cou
         [rollout_seed(base_seed, frame_start + i, k) for k in range(count)] for i in range(len(examples))
     ]
     return wrapper.extract_slow_anchor_bundle(examples, num_rollouts_k=count, rollout_seeds=seeds)
+
+
+def _read_rgb_batch(frames, start, end, wrist_only):
+    rgb = frames[start:end, -1] if wrist_only else frames[start:end]
+    if isinstance(rgb, np.memmap) or not rgb.flags.writeable:
+        return np.array(rgb, copy=True, order="C")
+    return np.ascontiguousarray(rgb)
+
+
+def _rgb_batches(prefetch, frames, frame_start, count, batch_size, *, wrist_only=False):
+    pending = None
+    for start in range(0, count, batch_size):
+        end = min(start + batch_size, count)
+        if pending is None:
+            rgb = _read_rgb_batch(frames, frame_start + start, frame_start + end, wrist_only)
+        else:
+            rgb = pending.result()
+        if end < count:
+            pending = prefetch.submit(
+                _read_rgb_batch, frames, frame_start + end, frame_start + min(end + batch_size, count), wrist_only
+            )
+        yield start, end, rgb
+
+
+def _anchor_chunk_rows(total_rows, *row_widths):
+    bytes_per_row = np.dtype("float32").itemsize * max(row_widths)
+    return max(1, min(total_rows, 32, (512 << 10) // bytes_per_row))
 
 
 @contextmanager
@@ -154,10 +182,9 @@ def build_deepstack_wrist_cache(
     }
     if batch_size <= 0 or total <= 0:
         raise ValueError("Empty or invalid wrist cache request")
-    with _write_wrist(Path(out_h5_path), shape, attrs) as ds:
-        for start in range(0, total, batch_size):
-            end = min(start + batch_size, total)
-            wrist = torch.from_numpy(frames[start:end, -1].copy()).to(device=device, non_blocking=True)
+    with _write_wrist(Path(out_h5_path), shape, attrs) as ds, ThreadPoolExecutor(max_workers=1) as prefetch:
+        for start, end, rgb in _rgb_batches(prefetch, frames, 0, total, batch_size, wrist_only=True):
+            wrist = torch.from_numpy(rgb).to(device=device, non_blocking=True)
             feats = extractor(wrist)
             if feats.shape != (end - start, *shape[1:]):
                 raise ValueError(f"Unexpected wrist feature shape {feats.shape}")
@@ -225,18 +252,20 @@ def build_anchor_cache_and_run_c1_audit(
         _anchor_output(out_p, out_c1_json) as (tmp_p, tmp_report),
         h5py.File(pdir / "fit_256.hdf5", "r") as h5_in,
         h5py.File(tmp_p, "w") as h5_out,
+        ThreadPoolExecutor(max_workers=1) as prefetch,
     ):
+        chunk_rows = _anchor_chunk_rows(total_frames, num_rollouts_k * 16 * 7, d_vlm)
         ds_chunks = h5_out.create_dataset(
             "pred_norm_chunks",
             shape=(total_frames, num_rollouts_k, 16, 7),
             dtype="float32",
-            chunks=(1, num_rollouts_k, 16, 7),
+            chunks=(chunk_rows, num_rollouts_k, 16, 7),
         )
         ds_ct = h5_out.create_dataset(
-            "c_text", shape=(total_frames, d_vlm), dtype="float32", chunks=(1, d_vlm)
+            "c_text", shape=(total_frames, d_vlm), dtype="float32", chunks=(chunk_rows, d_vlm)
         )
         ds_cv = h5_out.create_dataset(
-            "c_vis", shape=(total_frames, d_vlm), dtype="float32", chunks=(1, d_vlm)
+            "c_vis", shape=(total_frames, d_vlm), dtype="float32", chunks=(chunk_rows, d_vlm)
         )
         h5_out.attrs.update(slow_wrapper.checkpoint_identity)
         h5_out.attrs["rng_seed"] = int(rng_seed)
@@ -286,11 +315,10 @@ def build_anchor_cache_and_run_c1_audit(
             fit_ep_count_by_task[task] = t_cnt + 1
             gt_act = grp["actions_cmd_7d" if target_type == "cmd" else "actions_motion_7d"][:, :6] if include_in_c1 else None
             z_ep = grp["z_star"][:] if include_in_c1 else None
-            for s in range(0, n, batch_size):
-                e = min(s + batch_size, n)
+            for s, e, rgb in _rgb_batches(prefetch, frames, frame_start, n, batch_size):
                 bundle = _anchor_batch(
                     slow_wrapper,
-                    frames[frame_start + s : frame_start + e],
+                    rgb,
                     st11[s:e],
                     state_encoder,
                     rname,
@@ -332,11 +360,10 @@ def build_anchor_cache_and_run_c1_audit(
                     z_ep = grp["z_star"][:]
                     n = len(st11)
                     assert n == int(offsets[len(ep_keys) + ep_i + 1]) - frame_start
-                    for s in range(0, n, batch_size):
-                        e = min(s + batch_size, n)
+                    for s, e, rgb in _rgb_batches(prefetch, frames, frame_start, n, batch_size):
                         bundle = _anchor_batch(
                             slow_wrapper,
-                            frames[frame_start + s : frame_start + e],
+                            rgb,
                             st11[s:e],
                             state_encoder,
                             rname,
@@ -563,14 +590,14 @@ def stitch_2fold_oof_plan_with_full_context(
         assert ct_a.shape == ct_b.shape and cv_a.shape == cv_b.shape
         stitched_ct = np.where(mask_2d, ct_b, ct_a).astype(np.float32)
         stitched_cv = np.where(mask_2d, cv_b, cv_a).astype(np.float32)
-        hf_out.create_dataset(
-            "pred_norm_chunks",
-            data=stitched_chunks,
-            dtype="float32",
-            chunks=(1, expected_shape[1], expected_shape[2], expected_shape[3]),
+        chunk_rows = _anchor_chunk_rows(
+            expected_shape[0], int(np.prod(expected_shape[1:])), stitched_ct.shape[1], stitched_cv.shape[1]
         )
-        hf_out.create_dataset("c_text", data=stitched_ct, dtype="float32", chunks=(1, stitched_ct.shape[1]))
-        hf_out.create_dataset("c_vis", data=stitched_cv, dtype="float32", chunks=(1, stitched_cv.shape[1]))
+        hf_out.create_dataset(
+            "pred_norm_chunks", data=stitched_chunks, dtype="float32", chunks=(chunk_rows, *expected_shape[1:])
+        )
+        hf_out.create_dataset("c_text", data=stitched_ct, dtype="float32", chunks=(chunk_rows, stitched_ct.shape[1]))
+        hf_out.create_dataset("c_vis", data=stitched_cv, dtype="float32", chunks=(chunk_rows, stitched_cv.shape[1]))
         for k, v in hf_full.attrs.items():
             hf_out.attrs[k] = v
         hf_out.attrs["oof_2fold_stitched"] = True

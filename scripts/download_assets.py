@@ -38,7 +38,10 @@ def sha256_file(path, *, stop=None):
     digest = hashlib.sha256()
     with p.open("rb") as stream:
         if st.st_size >= _SHA256_MEMO_MIN_BYTES or (
-            p.suffix == ".pt" and os.environ.get("CAF_FRESH_INPUTS") == "1"
+            p.suffix == ".pt" and (
+                os.environ.get("CAF_FRESH_INPUTS") == "1"
+                or (os.environ.get("CAF_RESUME_INPUTS") == "1" and os.environ.get("CAF_FAST_VERIFY", "1") == "1")
+            )
         ):
             opened = _asset_identity(os.fstat(stream.fileno()))
             if opened[:4] != _asset_identity(st)[:4]:
@@ -899,7 +902,9 @@ def check_training_asset_snapshot(snapshot, *, stop):
             raise ValueError(f"Verified training asset changed before launch: {path.name}")
 
 
-def verified_training_assets(data_dir, *, prepare_links, stop, snapshot=None, skip_rua=True, prebuilt_inputs=False):
+def verified_training_assets(
+    data_dir, *, prepare_links, stop, snapshot=None, skip_rua=True, prebuilt_inputs=False, verify_resnet=False,
+):
     from scripts.cluster import _retry_control_io
 
     data = _prepare_data_links(data_dir) if prepare_links else Path(data_dir)
@@ -910,7 +915,9 @@ def verified_training_assets(data_dir, *, prepare_links, stop, snapshot=None, sk
         start = time.monotonic()
         identity = _retry_control_io(lambda: _asset_identity(path.stat()), stop=stop)
         size = identity[2]
-        if not prebuilt_inputs and (not fast_verify or size < _SHA256_MEMO_MIN_BYTES):
+        if (not prebuilt_inputs and (not fast_verify or size < _SHA256_MEMO_MIN_BYTES)) or (
+            verify_resnet and path == data / RESNET
+        ):
             if size >= _SHA256_MEMO_MIN_BYTES:
                 print(f"[PERF] phase=asset_digest_start file={path.name}", flush=True)
             result = _retry_control_io(lambda: sha256_file(path, stop=stop), stop=stop)
@@ -938,6 +945,7 @@ def verified_training_assets(data_dir, *, prepare_links, stop, snapshot=None, sk
             raise ValueError(f"{name} SHA-256 mismatch")
     if prebuilt_inputs:
         prov["prebuilt_inputs"] = True
+        prov.pop("resnet_sha256", None)
         prov["resnet_expected_sha256"] = RESNET_SHA256
     return prov
 

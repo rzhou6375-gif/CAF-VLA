@@ -979,6 +979,7 @@ class Stage2CachedFastDataset(Dataset):
         rng: Optional[np.random.Generator] = None,
         *,
         include_bt: bool = True,
+        pin_mapped_wrist: bool = False,
     ) -> Dict[str, Optional[torch.Tensor]]:
         assert self._ram_loaded and self._ram_chunks is not None
         assert self._ram_ct is not None and self._ram_cv is not None
@@ -1091,6 +1092,8 @@ class Stage2CachedFastDataset(Dataset):
             def _fetch_ds(g_indices: np.ndarray) -> torch.Tensor:
                 if self._mapped_wrist is not None:
                     view = torch.from_numpy(self._mapped_wrist[g_indices])
+                    if pin_mapped_wrist:
+                        return view.view(torch.bfloat16).pin_memory()
                     return view.view(torch.bfloat16).to(device=device, dtype=torch.float32, non_blocking=True)
                 idx_t = torch.from_numpy(g_indices).to(device=self._ram_ds_u16_t.device, non_blocking=True)
                 source = self._ram_ds_u16_t

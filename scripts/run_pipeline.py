@@ -2985,6 +2985,27 @@ def _resolve_train_only_schedule(
     return fast_schedule, rc_job_widths
 
 
+def _check_missing_initialization(recipe, path):
+    from caf_vla.train_stage1_slow import discover_resume_state
+
+    for kind in ("cmd", "motion", "csdw"):
+        folder = recipe.slow_dir(kind, 42)
+        if _control_stat(folder) is None:
+            continue
+        if _control_stat(folder / "TRAINING_COMPLETE.json") or discover_resume_state(folder) is not None:
+            raise FileNotFoundError(f"Missing shared initialization for resume: {path}")
+
+
+def _interleave_csdw(stage2, csdw):
+    items = [j for j in csdw if j.width >= 4]
+    pairs = collections.deque(j for j in csdw if j.width < 4)
+    for start in range(0, len(stage2), 4):
+        items.extend(pairs.popleft() for _ in range(min(2, len(pairs))))
+        items.extend(stage2[start:start + 4])
+    items.extend(pairs)
+    return items
+
+
 def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verified_launch=None, enter_fast=None):
     from functools import partial
 
@@ -3014,6 +3035,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
                     sync.send(audit)
         recipes[rc] = dataclasses.replace(recipes[rc], mode=args.rc_action_mode)
     fresh_fast = os.environ.get("CAF_FRESH_INPUTS") == "1" and _local_fast_train(args)
+    resume_prebuilt = getattr(queue, "env", {}).get("CAF_RESUME_PREBUILT") == "1"
     pack_manifests = {}
     if args.train_only or args.eval_deferred:
         req_files = (
@@ -3029,7 +3051,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
                 "csdw_weights_gamma0p37.npz",
             )
         )
-        if fresh_fast and verified_launch is not None:
+        if (fresh_fast or resume_prebuilt) and verified_launch is not None:
             req_files = ()
         missing_packs = []
         for t_pk, r_pk in recipes.items():
@@ -3059,6 +3081,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
     else:
         queue.run("packs", {t: partial(prepare_pack, r) for t, r in recipes.items()})
     heads = {}
+    resumed_heads = set()
     for t, r in recipes.items():
         manifest = pack_manifests[t] if t in pack_manifests else read_json(r.pack / "manifest.json")
         _validate_pack_12d_stats(r.pack, manifest)
@@ -3073,12 +3096,22 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
         steps = r.steps if r.rc or r.smoke else mg_steps(manifest["num_valid_transitions_by_task"][t])
         recipes[t] = dataclasses.replace(r, steps=steps, robot=manifest["robot_names"][0])
         path = r.init_path(42)
+        if resume_prebuilt:
+            if path in resumed_heads:
+                continue
+            info = _control_stat(path)
+            if info is not None:
+                if not stat.S_ISREG(info.st_mode) or not info.st_size:
+                    raise ValueError(f"Invalid shared initialization: {path}")
+                resumed_heads.add(path)
+                continue
+            _check_missing_initialization(r, path)
         heads[path.stem] = lambda run, c=action_head(r.config, 42, path): run(c)
     if recipes_ready is not None:
         recipes_ready.set()
     if fresh_fast:
         print("[PERF] phase=heads_inline source=slow", flush=True)
-    elif not args.eval_deferred:
+    elif heads and not args.eval_deferred:
         head_start = time.monotonic()
         print(f"[PERF] phase=heads jobs={len(heads)}", flush=True)
         queue.run("heads", heads, outputs=lambda key: [root / "init" / (key + ".pt")])
@@ -3226,7 +3259,53 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
                         width,
                         after=(lambda _: sync.request_sweep(queue, prune)) if sync.primary else None,
                     )
-    if args.train_only and enter_fast is not None:
+    csdw_jobs = [j for j in jobs if j[1] == "csdw"] if args.train_only else []
+
+    def csdw_items():
+        wave2_items = []
+        for task, kind, seed in csdw_jobs:
+            r_job = recipes[task]
+            w_eff = rc_job_widths.get(kind, r_job.width) if r_job.rc else r_job.width
+            if (
+                r_job.ckpt(kind, seed).with_suffix(".archived.json").is_file()
+                and consumers_finished(
+                    r_job,
+                    queue,
+                    args.track_c,
+                    kind,
+                    seed,
+                    args.rc_include_csdw,
+                    data=data,
+                    recipes=recipes,
+                    include_offline_calib=bool(getattr(args, "include_offline_calib_ablation", False)),
+                    portfolio=portfolio,
+                    eval_non_primary_pool=args.eval_non_primary_pool,
+                )
+            ):
+                continue
+            r_eff = dataclasses.replace(r_job, width=w_eff)
+            wave2_items.append(
+                (
+                    -w_eff,
+                    -r_eff.steps,
+                    MixedJob(
+                        stage=f"slow_csdw_{w_eff}",
+                        key=f"{task}_{kind}_{seed}",
+                        action=partial(train_slow, r_eff, kind, seed, sync),
+                        width=w_eff,
+                        after=(lambda _: sync.request_sweep(queue, prune)) if sync.primary else None,
+                    ),
+                )
+            )
+        wave2_items.sort(key=lambda tup: (tup[0], tup[1]))
+        return [tup[2] for tup in wave2_items]
+
+    mixed_csdw = bool(
+        fast_schedule and rc in tasks and csdw_jobs and args.gpus == 16 and len(queue.ids) == 8
+        and (verified_launch.get("coschedule_csdw") is True if verified_launch is not None
+             else os.environ.get("CAF_COSCHEDULE_CSDW") == "1")
+    )
+    if args.train_only and enter_fast is not None and not mixed_csdw:
         enter_fast()
     if args.eval_deferred:
         missing = []
@@ -3449,8 +3528,12 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
                         deps=post_deps,
                     )
                 )
+        if mixed_csdw:
+            stage2_items = _interleave_csdw(stage2_items, csdw_items())
         if stage2_items:
             queue.run_mixed(stage2_items)
+        if mixed_csdw and enter_fast is not None:
+            enter_fast()
         if need_post_stage and sync.primary and hasattr(sync, "send_many"):
             rc_diags = [p for p in (r_rc.out / "qfixed.json", r_rc.out / "diag_parity.json") if p.is_file()]
             if rc_diags:
@@ -3957,46 +4040,11 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
                 inputs_digest={rc: (lambda r_cal=recipes[rc]: _calib_ablation_inputs_digest(root, r_cal))},
             )
     if args.train_only:
-        csdw_jobs = [j for j in jobs if j[1] == "csdw"]
         if fast_schedule:
-            wave2_items = []
-            for task, kind, seed in csdw_jobs:
-                r_job = recipes[task]
-                w_eff = rc_job_widths.get(kind, r_job.width) if r_job.rc else r_job.width
-                if (
-                    r_job.ckpt(kind, seed).with_suffix(".archived.json").is_file()
-                    and consumers_finished(
-                        r_job,
-                        queue,
-                        args.track_c,
-                        kind,
-                        seed,
-                        args.rc_include_csdw,
-                        data=data,
-                        recipes=recipes,
-                        include_offline_calib=bool(getattr(args, "include_offline_calib_ablation", False)),
-                        portfolio=portfolio,
-                        eval_non_primary_pool=args.eval_non_primary_pool,
-                    )
-                ):
-                    continue
-                r_eff = dataclasses.replace(r_job, width=w_eff)
-                wave2_items.append(
-                    (
-                        -w_eff,
-                        -r_eff.steps,
-                        MixedJob(
-                            stage=f"slow_csdw_{w_eff}",
-                            key=f"{task}_{kind}_{seed}",
-                            action=partial(train_slow, r_eff, kind, seed, sync),
-                            width=w_eff,
-                            after=(lambda _: sync.request_sweep(queue, prune)) if sync.primary else None,
-                        ),
-                    )
-                )
-            if wave2_items:
-                wave2_items.sort(key=lambda tup: (tup[0], tup[1]))
-                queue.run_mixed([tup[2] for tup in wave2_items])
+            if not mixed_csdw and csdw_jobs:
+                remaining = csdw_items()
+                if remaining:
+                    queue.run_mixed(remaining)
         else:
             for width in (8, 4, 2):
                 work_csdw = {}
@@ -4047,7 +4095,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
             tr_doc = {
                 "mode": "train_only",
                 "phase": "full_portfolio_train",
-                "wave_order": "core_stage1_then_stage2_then_csdw",
+                "wave_order": "core_stage1_then_stage2_with_csdw" if mixed_csdw else "core_stage1_then_stage2_then_csdw",
                 "fast_schedule": bool(fast_schedule),
                 "rc_slow_width": int(recipes[rc].width) if rc in recipes else None,
                 "rc_job_widths": {k: int(v) for k, v in rc_job_widths.items()} if rc_job_widths else {},
@@ -4930,11 +4978,25 @@ class _AssetStop:
         return self.abort.wait(seconds) or self.is_set()
 
 
-def _verify_local_training_assets(queue, data, contract_path, *, snapshot=None, fresh=False):
+def _resume_prebuilt_inputs(root, local_fast):
+    if not local_fast or os.environ.get("CAF_RESUME_INPUTS") != "1":
+        return False
+    path = root / "assets_provenance.json"
+    if _control_stat(path) is None:
+        return False
+    return _read_control_json(path).get("prebuilt_inputs") is True
+
+
+def _verify_local_training_assets(queue, data, contract_path, *, snapshot=None, fresh=False, resume_record=None):
     result = None
     stop = _AssetStop(queue)
     if fresh and os.environ.get("CAF_FAST_VERIFY", "1").strip() == "1":
-        return verified_training_assets(data, prepare_links=False, stop=stop, snapshot=snapshot, prebuilt_inputs=True)
+        recorded = (resume_record or {}).get("models", {})
+        check_small = any(m.get("small_file_sha256") for m in recorded.values())
+        return verified_training_assets(
+            data, prepare_links=False, stop=stop, snapshot=snapshot, prebuilt_inputs=not check_small,
+            verify_resnet=resume_record is not None,
+        )
 
     def verify(_run):
         nonlocal result
@@ -5010,12 +5072,13 @@ def main(argv=None):
             recipes[rc.task] = rc
         templates = [recipes[MG12[0]], rc]
     fresh = os.environ.get("CAF_FRESH_INPUTS") == "1"
-    n = sum(preflight_cli(r, data) for r in templates) if args.plan or not fresh else 0
     local_fast = _local_fast_train(args)
-    shared_inputs = fresh and local_fast
+    resume_prebuilt = not args.plan and _resume_prebuilt_inputs(root, local_fast)
+    n = sum(preflight_cli(r, data) for r in templates) if args.plan or not (fresh or resume_prebuilt) else 0
+    shared_inputs = (fresh or resume_prebuilt) and local_fast
     shared_helper = shared_inputs and not args.plan and detect_cluster()[0] != 0
     packs_prematerialized = bool(
-        shared_helper or (
+        resume_prebuilt or shared_helper or (
             (args.train_only or args.eval_deferred)
             and _all_packs_prematerialized(recipes, eval_deferred=args.eval_deferred)
         )
@@ -5171,6 +5234,7 @@ def main(argv=None):
                 contract_sha=queue.contract_sha,
                 launch_mode=cur_launch_mode,
                 fast_schedule=launch_fast,
+                coschedule_csdw=launch_fast and os.environ.get("CAF_COSCHEDULE_CSDW") == "1",
                 rc_job_widths={k: int(v) for k, v in launch_rc_widths.items()},
                 selected_candidate=args.candidates,
                 include_offline_calib=bool(args.include_offline_calib_ablation),
@@ -5229,8 +5293,12 @@ def main(argv=None):
                 if sync.enabled:
                     reporter = threading.Thread(target=heartbeat, args=(queue, sync, finished, prune), daemon=True)
                     reporter.start()
+                old_prov = _read_control_json(prov_path) if _control_stat(prov_path) is not None else None
                 if offline_packs:
-                    prov = _verify_local_training_assets(queue, data, contract_path, snapshot=asset_snapshot, fresh=shared_inputs)
+                    prov = _verify_local_training_assets(
+                        queue, data, contract_path, snapshot=asset_snapshot, fresh=shared_inputs,
+                        resume_record=old_prov if resume_prebuilt else None,
+                    )
                 else:
                     queue.run("assets", {"download": lambda run: run(download)}, refresh=True,
                               outputs=lambda _: [contract_path])
@@ -5286,7 +5354,6 @@ def main(argv=None):
                         out_pm[t_pk] = ent
                     return out_pm
 
-                old_prov = _read_control_json(prov_path) if _control_stat(prov_path) is not None else None
                 if prov.get("prebuilt_inputs") or (isinstance(old_prov, dict) and old_prov.get("prebuilt_inputs")):
                     prov["pack_ids"] = _prebuilt_pack_ids(recipes)
                 if (not prov.get("prebuilt_inputs") and packs_prematerialized) or (
@@ -5340,6 +5407,9 @@ def main(argv=None):
             if _read_dict_retry(contract_path, "contract.json") != contract:
                 raise ValueError("Cluster launch contract differs")
             saved_prov = _read_dict_retry(prov_path, "assets_provenance.json")
+            queue.env.pop("CAF_RESUME_PREBUILT", None)
+            if resume_prebuilt and saved_prov.get("prebuilt_inputs") is True:
+                queue.env["CAF_RESUME_PREBUILT"] = "1"
             prov_sha = _contract_provenance_sha(saved_prov)
             if not primary:
                 if shared_inputs:

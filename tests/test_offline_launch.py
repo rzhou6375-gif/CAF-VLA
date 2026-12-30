@@ -144,6 +144,16 @@ def test_fresh_validates_metadata_without_copy_or_large_body_hash(tmp_path, monk
     assert merged["models"]["Qwen/" + assets.QWEN]["small_file_sha256"] == {"config.json": receipt_data["files"]["config.json"]}
     assert pipeline._contract_provenance_sha(merged) == pipeline._contract_provenance_sha(actual)
     assert pipeline._merge_and_check_provenance(merged, checked) == merged
+    for old, filenames in ((actual, [assets.RESNET]), (merged, [assets.RESNET, "config.json"])):
+        small_files.clear()
+        new = pipeline._verify_local_training_assets(queue, data, contract, fresh=True, resume_record=old)
+        assert sorted(small_files) == sorted(filenames)
+        new["pack_ids"] = old["pack_ids"]
+        if "packs_manifest_sha256" in old:
+            new["packs_manifest_sha256"] = old["packs_manifest_sha256"]
+        current = pipeline._merge_and_check_provenance(old, new)
+        assert pipeline._contract_provenance_sha(old) == pipeline._contract_provenance_sha(current)
+        assert not (queue.control / "assets").exists()
     with pytest.raises(ValueError, match="provenance"):
         pipeline._merge_and_check_provenance(merged, dict(checked, packs_manifest_sha256={}))
     assets.check_training_asset_snapshot(snapshot, stop=queue.stop)
@@ -151,6 +161,10 @@ def test_fresh_validates_metadata_without_copy_or_large_body_hash(tmp_path, monk
     with pytest.raises(ValueError, match="asset changed"):
         assets.check_training_asset_snapshot(snapshot, stop=queue.stop)
     large.write_bytes(b"w" * 128)
+    (data / assets.RESNET).write_bytes(b"broken")
+    with pytest.raises(ValueError, match="ResNet"):
+        pipeline._verify_local_training_assets(queue, data, contract, fresh=True, resume_record=actual)
+    (data / assets.RESNET).write_bytes(b"resnet")
     with shard.open("ab") as out:
         out.write(b"x")
     with pytest.raises(ValueError, match="header"):
