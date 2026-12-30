@@ -819,6 +819,15 @@ def _require_deferred_files(commands, task):
         raise FileNotFoundError(f"Deferred evaluation for {task} has missing/invalid artifacts: {missing}")
 
 
+def _motion_train_keys(portfolio):
+    primary = primary_candidate_for(portfolio)
+    return (
+        *(f"cand_{name}" for name in portfolio),
+        f"cand_{primary}_s43", f"cand_{primary}_s44",
+        "no_wrist", "ungated", "zero_ctx", "grip_head", "caf_stale_trained", "tr16", "single_qr1", "live_kv",
+    )
+
+
 def _dormant_main_stems(portfolio, eval_non_primary_pool="dev50"):
     portfolio = _norm_portfolio(portfolio)
     if str(eval_non_primary_pool) != "dev50" or len(portfolio) <= 1:
@@ -5864,19 +5873,7 @@ def main(argv=None):
                                                     ("job", kp_k),
                                                 ],
                                             )
-                                            for kp_k in (
-                                                *(f"cand_{cname}" for cname in portfolio_fin),
-                                                f"cand_{primary_fin}_s43",
-                                                f"cand_{primary_fin}_s44",
-                                                "no_wrist",
-                                                "ungated",
-                                                "zero_ctx",
-                                                "grip_head",
-                                                "caf_stale_trained",
-                                                "tr16",
-                                                "single_qr1",
-                                                "live_kv",
-                                            )
+                                            for kp_k in _motion_train_keys(portfolio_fin)
                                         },
                                     ),
                                     (

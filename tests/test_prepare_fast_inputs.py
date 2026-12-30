@@ -415,3 +415,54 @@ def test_fast_wrist_and_anchor_overlap(offline, monkeypatch):
     monkeypatch.setattr(prep, "stage_ckpt_for_load", stage)
     prep.prepare(root, TAG)
     assert set(seen) == {motion, anchor}
+
+
+@pytest.mark.parametrize("pending", ["diag_parity", "no_wrist", "diag_qfixed", "motion_rpred", "none"])
+def test_prepare_skips_finished_rc24_bulk_features(offline, monkeypatch, pending):
+    root, _, wrist = offline
+    run = wrist.parents[3]
+    queue = run / "cluster_queue"
+    (queue / "benchmark_train").mkdir(parents=True)
+    for kind in ("cmd", "motion"):
+        folder = wrist.parent.parent / f"{kind}_42"
+        folder.mkdir(exist_ok=True)
+        publish(folder / "wrist.npy", kind)
+        (folder / "anchor.h5").write_bytes(b"anchor")
+    for stage, keys in [
+        ("kitchen_cmd_train", ("cmd_fresh", "cmd_stale_trained", "a2c2")),
+        ("kitchen_motion_42_train", prep._motion_train_keys(prep.parse_candidates_spec("all"))),
+        ("kitchen_post_train", ("motion_rpred", "diag_parity", "diag_qfixed")),
+    ]:
+        (queue / stage).mkdir()
+        for job in keys:
+            if job != pending:
+                (queue / stage / f"{job}.done").write_text(json.dumps({
+                    "outputs": {"contract.json": (run / "contract.json").stat().st_size}
+                }))
+    monkeypatch.setattr(os, "preadv", None, raising=False)
+    monkeypatch.setattr(prep, "_has_room", lambda n: True)
+    monkeypatch.setattr(prep, "pin_prepared_wrist", lambda p: None)
+    staged = []
+    monkeypatch.setattr(prep, "stage_ckpt_for_load", lambda p, **kw: staged.append(p) or p)
+    prep.prepare(root, TAG)
+    assert [p for p in staged if p.name == "wrist.npy"] == ([wrist] if pending in ("diag_qfixed", "motion_rpred") else [])
+    assert [p for p in staged if p.name == "anchor.h5"] == ([wrist.parent / "anchor.h5"] if pending != "none" else [])
+
+
+@pytest.mark.parametrize("state", ["entry", "rejected", "ready"])
+def test_no_recopy_when_local_adoption_would_fail(offline, monkeypatch, state):
+    root, _, wrist = offline
+    src = wrist.parent / "anchor.h5"
+    src.write_bytes(b"anchor")
+    local = ckpt_io._local_cache_root()
+    (local / "meta").mkdir(parents=True)
+    _, key, entry = lf._feature_entry(ckpt_io, local, src.resolve(), ckpt_io._stat_sig(src))
+    if state == "entry":
+        entry.mkdir(parents=True)
+    else:
+        (local / "meta" / f"{key}.{state}.json").write_text("{}")
+    monkeypatch.setattr(ckpt_io, "pin_prepared_feature", lambda p: None)
+    monkeypatch.setattr(ckpt_io, "resolve_nastk_bin", lambda: "nastk")
+    monkeypatch.setattr(ckpt_io, "_copy_one_file", lambda *a, **kw: pytest.fail("unusable local copy"))
+    cmd = SimpleNamespace(module="caf_vla.train_stage2_fast", args=["--anchor_cache_h5", str(src)])
+    lf.stage_group_inputs(cmd, root, set(), threading.Event())

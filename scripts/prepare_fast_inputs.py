@@ -13,7 +13,8 @@ from caf_vla.local_features import _available_bytes, _local_disk, wrist_capacity
 from caf_vla.local_features import cmd_wrist_finished
 from scripts.download_assets import QWEN, RESNET, VLACT
 from scripts.prepare_slow_backbone import verified_bundle
-from scripts.run_pipeline import MG12, _fast_resume_hint
+from scripts.cluster import verify_job_outputs
+from scripts.run_pipeline import MG12, _fast_resume_hint, _motion_train_keys, parse_candidates_spec
 
 
 def prepare(root, tag):
@@ -47,16 +48,42 @@ def prepare(root, tag):
         list(pool.map(stage, weights))
         stage(data / RESNET)
         if in_fast:
-            wrist = pool.submit(_prepare_wrist, run, in_fast, stage)
-            _prepare_features(run, stage)
+            anchors, wrists = _rc_inputs(run, contract)
+            wrist = pool.submit(_prepare_wrist, run, in_fast, stage, wrists)
+            _prepare_features(run, stage, anchors)
             wrist.result()
         else:
             _prepare_wrist(run, in_fast, stage)
 
 
-def _prepare_features(run, stage):
+def _rc_inputs(run, contract):
+    control = run / "cluster_queue"
+    anchors, wrists = set(), set()
+
+    def done(job, *stages):
+        return any(verify_job_outputs(control / stage / f"{job}.done", sizes_only=True) for stage in stages)
+
+    if not cmd_wrist_finished(run):
+        wrists.add("cmd")
+    if "cmd" in wrists or not done("a2c2", "kitchen_train", "kitchen_cmd_train"):
+        anchors.add("cmd")
+    try:
+        portfolio = parse_candidates_spec(contract.get("candidates", "all"))
+    except (ValueError, AttributeError):
+        return anchors | {"motion"}, wrists | {"motion"}
+    if (any(not done(job, "kitchen_train", "kitchen_motion_42_train")
+            for job in _motion_train_keys(portfolio) if job != "no_wrist")
+            or not done("motion_rpred", "kitchen_post_train") or not done("diag_qfixed", "kitchen_post_train")):
+        wrists.add("motion")
+    if ("motion" in wrists or not done("no_wrist", "kitchen_train", "kitchen_motion_42_train")
+            or not done("diag_parity", "kitchen_post_train")):
+        anchors.add("motion")
+    return anchors, wrists
+
+
+def _prepare_features(run, stage, anchors):
     rc = run / "features" / "rc24"
-    paths = [rc / kind / "anchor.h5" for kind in ("motion_42", "cmd_42")]
+    paths = [rc / f"{kind}_42" / "anchor.h5" for kind in ("motion", "cmd") if kind in anchors]
     paths.extend(run / "packs" / task / "fit_256.hdf5" for task in ("rc24", *MG12))
     pending = []
     for task in MG12:
@@ -98,12 +125,17 @@ def _has_room(size):
         os.close(directory_fd)
 
 
-def _prepare_wrist(run, in_fast, stage):
+def _prepare_wrist(run, in_fast, stage, wrists=None):
+    if wrists is not None and not wrists:
+        print("[PREPARE] No pending RC24 bulk wrist reads.", flush=True)
+        return
     rc = run / "features" / "rc24"
     for kind in ("cmd", "motion"):
+        if wrists is not None and kind not in wrists:
+            continue
         wrist = rc / f"{kind}_42" / "wrist.npy"
         marker = wrist.with_suffix(".json")
-        if not wrist.is_file() or not marker.is_file() or (kind == "cmd" and cmd_wrist_finished(run)):
+        if not wrist.is_file() or not marker.is_file() or (wrists is None and kind == "cmd" and cmd_wrist_finished(run)):
             continue
         try:
             meta = json.loads(marker.read_text(encoding="utf-8"))

@@ -362,6 +362,11 @@ class MimicGenStage1Dataset(Dataset):
         self.state_norm = self.state_encoder.legacy_state11_norm
         self.b1 = NominalMapB1.from_dict(stats["b1"])
         self.h5_path = str(self.pack_dir / f"{split}_256.hdf5")
+        if split == "fit" and (_prebuilt_training_inputs() or (
+            os.environ.get("CAF_RESUME_PREBUILT") == "1"
+            and os.environ.get("CAF_RESUME_INPUTS") == "1"
+        )):
+            self.h5_path = str(prepared_fast_input(self.h5_path))
         self._h5: Optional[h5py.File] = None
         self._h5_pid: Optional[int] = None
         self._lowdim_cache: Optional[Dict[str, Dict[str, np.ndarray]]] = None
@@ -409,7 +414,7 @@ class MimicGenStage1Dataset(Dataset):
             self.csdw_weights = load_csdw_weights(
                 path, self.manifest["manifest_sha256"], g_idx,
                 trajectory_sha256=(self.manifest["trajectory_sha256"] if _prebuilt_training_inputs()
-                                   else verified_trajectory_sha256(self.pack_dir, self.manifest)),
+                                   else verified_trajectory_sha256(Path(self.h5_path).parent, self.manifest)),
             )
 
     def __getstate__(self) -> dict:
@@ -886,6 +891,7 @@ class Stage2CachedFastDataset(Dataset):
     def preload_caches_to_ram(
         self, shared_ds_u16_t: Optional[torch.Tensor] = None, *,
         preloaded_plan_chunks: Optional[Tuple[Tuple[int, ...], np.ndarray]] = None,
+        zero_vlm_ctx: bool = False,
     ) -> None:
         if self._ram_loaded:
             return
@@ -898,8 +904,11 @@ class Stage2CachedFastDataset(Dataset):
                 if source != _anchor_identity(ha) or chunks.shape != plans.shape or chunks.dtype != plans.dtype:
                     raise ValueError("Preloaded plan chunks do not match the anchor cache")
             self._ram_chunks = chunks
-            self._ram_ct = ha["c_text"][:]
-            self._ram_cv = ha["c_vis"][:]
+            if zero_vlm_ctx:
+                self._ram_ct = self._ram_cv = np.broadcast_to(np.float32(0), ha["c_text"].shape)
+            else:
+                self._ram_ct = ha["c_text"][:]
+                self._ram_cv = ha["c_vis"][:]
         if not self.use_wrist_vis and shared_ds_u16_t is None:
             self._ram_ds_u16_t = None
         elif shared_ds_u16_t is not None:
@@ -933,7 +942,9 @@ class Stage2CachedFastDataset(Dataset):
         elif Path(self.deepstack_cache_path).suffix == ".npy":
             ds_bytes = int(np.prod(self._expected_ds_shape)) * 2
             wrist_input = self.deepstack_cache_path
-            if ds_bytes <= 40 << 30:
+            if ds_bytes <= 40 << 30 or not (
+                os.environ.get("CAF_PREPARED_WRIST") or os.environ.get("CAF_WRIST_BACKING")
+            ):
                 wrist_input = prepared_fast_input(wrist_input)
             within_cg = True
             for cg_p in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
@@ -1206,12 +1217,10 @@ class Stage2CachedFastDataset(Dataset):
 
             def _fetch_ds(g_indices: np.ndarray) -> torch.Tensor:
                 if self._mapped_wrist is not None:
-                    if pin_mapped_wrist:
-                        return _gather_wrist_rows(
-                            self._mapped_wrist, g_indices, pinned=True, cache=getattr(self, "_wrist_rows", None)
-                        )
-                    view = torch.from_numpy(self._mapped_wrist[g_indices])
-                    return view.view(torch.bfloat16).to(device=device, dtype=torch.float32, non_blocking=True)
+                    view = _gather_wrist_rows(
+                        self._mapped_wrist, g_indices, pinned=pin_mapped_wrist, cache=getattr(self, "_wrist_rows", None)
+                    )
+                    return view if pin_mapped_wrist else view.to(device=device, dtype=torch.float32, non_blocking=True)
                 idx_t = torch.from_numpy(g_indices).to(device=self._ram_ds_u16_t.device, non_blocking=True)
                 source = self._ram_ds_u16_t
                 if source.dtype == torch.uint16:

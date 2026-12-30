@@ -171,6 +171,12 @@ def test_fast_wrist_batch_uses_once_per_source_row(tmp_path, monkeypatch, readou
             return source[index]
 
     ds._mapped_wrist = CountingRows()
+    warm = ds.get_batch_from_ram(rows, "cpu", np.random.default_rng(110), include_bt=False)
+    assert reads == sorted(set(sel))
+    for field in ("vis_tokens", "vis_anchor_tokens"):
+        if expected[field] is not None:
+            assert torch.equal(warm[field], expected[field])
+    reads.clear()
     gather = data_pack._gather_wrist_rows
 
     def cpu_only(arr, idx, *, pinned, cache=None):

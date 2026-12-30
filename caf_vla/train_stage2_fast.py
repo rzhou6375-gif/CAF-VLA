@@ -996,7 +996,7 @@ def train_fast_compensator(
     if preload_ram:
         torch.set_num_threads(min(4, max(1, torch.get_num_threads())))
         ds.preload_caches_to_ram(
-            shared_ds_u16_t=shared_ds_u16_t, preloaded_plan_chunks=preloaded_plan_chunks
+            shared_ds_u16_t=shared_ds_u16_t, preloaded_plan_chunks=preloaded_plan_chunks, zero_vlm_ctx=zero_vlm_ctx
         )
         del preloaded_plan_chunks
         print(f"[PERF] phase=fast_ram_ready elapsed_s={time.perf_counter() - loading_start:.2f}", flush=True)
@@ -1338,7 +1338,12 @@ def train_fast_compensator(
         config={"tier": tier, "mode": mode, "seed": seed, "total_steps": total_steps, "lr": lr},
         enabled=not smoke,
     )
-    ctx_tables = resident_context(device, ds._ram_ct, ds._ram_cv) if preload_ram and not smoke else None
+    zero_ctx = None
+    ctx_tables = None
+    if preload_ram and zero_vlm_ctx:
+        zero_ctx = torch.zeros((batch_size, ds._ram_ct.shape[1]), device=device, dtype=torch.float32)
+    elif preload_ram and not smoke:
+        ctx_tables = resident_context(device, ds._ram_ct, ds._ram_cv)
     reached_max_steps = False
     zero_pad_n = None
     ram_batches = None
@@ -1356,7 +1361,7 @@ def train_fast_compensator(
                 load_batch = partial(
                     ds.get_batch_from_ram, device="cpu" if mmap_prefetch else device, rng=hk_rng,
                     include_bt=False, pin_mapped_wrist=bool(mmap_prefetch), host_steps=True,
-                    defer_context=ctx_tables is not None,
+                    defer_context=ctx_tables is not None or zero_ctx is not None,
                 )
                 batch_count = min(steps_per_epoch, total_steps - global_step) if mmap_prefetch else steps_per_epoch
                 ram_batches = _prefetch_ram_batches(load_batch, ep_idx, batch_size, batch_count, mmap_prefetch or 1)
@@ -1373,7 +1378,9 @@ def train_fast_compensator(
                 if preload_ram:
                     vis = batch["vis_tokens"]
                     vis_a = batch["vis_anchor_tokens"]
-                    if ctx_tables is not None:
+                    if zero_ctx is not None:
+                        ct = cv = zero_ctx
+                    elif ctx_tables is not None:
                         ct, cv = context_rows(ctx_tables, batch["_context_rows"])
                     else:
                         ct, cv = batch["c_text"], batch["c_vis"]

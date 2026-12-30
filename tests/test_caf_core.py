@@ -826,6 +826,22 @@ def test_full_pack_kinematics_and_official_scores(tmp_path, monkeypatch):
         prebuilt = data_pack.MimicGenStage1Dataset(tmp_path, use_csdw_weights=True)
         np.testing.assert_array_equal(prebuilt.csdw_weights, ds.csdw_weights)
         assert prebuilt.index_map == ds.index_map and prebuilt.normalizer_sha256 == ds.normalizer_sha256
+    with monkeypatch.context() as fast:
+        fast.setenv("CAF_LOCAL_FAST_TRAIN", "1")
+        fast.setenv("CAF_FRESH_INPUTS", "0")
+        fast.setenv("CAF_RESUME_INPUTS", "1")
+        fast.setenv("CAF_RESUME_PREBUILT", "1")
+        local_fit = tmp_path / "prepared" / "fit_256.hdf5"
+        local_fit.parent.mkdir()
+        local_fit.write_bytes((tmp_path / "fit_256.hdf5").read_bytes())
+        fast.setattr(data_pack, "prepared_fast_input", lambda _: local_fit)
+        resumed = data_pack.MimicGenStage1Dataset(tmp_path, use_csdw_weights=True)
+        assert resumed.h5_path == str(local_fit) and resumed.index_map == ds.index_map
+        np.testing.assert_array_equal(resumed.csdw_weights, ds.csdw_weights)
+        with h5py.File(local_fit, "r+") as handle:
+            handle["episodes"][keys[0]]["eef_pos"][0, 0] += 1
+        with pytest.raises(ValueError, match="trajectory SHA"):
+            data_pack.MimicGenStage1Dataset(tmp_path, use_csdw_weights=True)
     with pytest.raises(ValueError, match="SHA"):
         baselines.load_csdw_weights(
             tmp_path / "csdw_weights_gamma0p37.npz", "wrong", len(ds),

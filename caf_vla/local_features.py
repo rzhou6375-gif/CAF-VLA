@@ -97,6 +97,11 @@ def stage_group_inputs(cmd, root, seen, stop):
             if not tool:
                 continue
             local = io._local_cache_root()
+            real = path.resolve(strict=True)
+            _, key, entry = _feature_entry(io, local, real, sig)
+            if (entry.exists() or (local / "meta" / f"{key}.ready.json").exists()
+                    or (local / "meta" / f"{key}.rejected.json").exists()):
+                continue
             local.mkdir(parents=True, exist_ok=True)
             fd = os.open(local, os.O_RDONLY | os.O_DIRECTORY)
             try:
@@ -106,13 +111,19 @@ def stage_group_inputs(cmd, root, seen, stop):
                 os.close(fd)
             with tempfile.TemporaryDirectory(dir=local, prefix="feature-", ignore_cleanup_errors=True) as scratch:
                 dest = Path(scratch) / path.name
-                io._copy_one_file(path.resolve(), dest, sig, tool, stop=stop, default_timeout_s=45)
+                io._copy_one_file(real, dest, sig, tool, stop=stop, default_timeout_s=45)
                 if adopt_feature_file(path, dest, sig):
                     pin(path)
         except InterruptedError:
             raise
         except (OSError, ValueError, RuntimeError):
             continue
+
+
+def _feature_entry(io, root, real, sig):
+    rows = io._source_manifest([(real.name, real, *sig)])
+    key = io._source_cache_key(real, False, rows)
+    return rows, key, io._cache_entry(root, real, key)
 
 
 def adopt_feature_file(source, local, published):
@@ -127,9 +138,7 @@ def adopt_feature_file(source, local, published):
             or published[2] > 40 << 30 or io._stat_sig(source) != published):
         return False
     real = source.resolve(strict=True)
-    rows = io._source_manifest([(source.name, real, *published)])
-    key = io._source_cache_key(real, False, rows)
-    entry = io._cache_entry(root, real, key)
+    rows, key, entry = _feature_entry(io, root, real, published)
     meta = root / "meta"
     locks = root / ".locks"
     for folder in (meta, locks, entry.parent):
