@@ -590,6 +590,23 @@ def _calibrate_tau0_raw_from_cal(
     return tau_by_rob
 
 
+def _apply_history_noise(cond, normalizer, dm_hist_noise_std, zero_pad_n):
+    cond = cond.clone()
+    hist_4x6 = cond[:, 9:33].view(-1, 4, 6)
+    if zero_pad_n is None:
+        zero_pad_n = torch.as_tensor(
+            normalizer.normalize(np.zeros((1, 1, 6), dtype=np.float32)),
+            device=cond.device,
+            dtype=hist_4x6.dtype,
+        )
+    valid_hist = ((hist_4x6 - zero_pad_n).abs().sum(dim=-1, keepdim=True) > 1e-06).to(
+        hist_4x6.dtype
+    )
+    hist_4x6 = hist_4x6 + torch.randn_like(hist_4x6) * float(dm_hist_noise_std) * valid_hist
+    cond[:, 9:33] = hist_4x6.view(-1, 24)
+    return cond, zero_pad_n
+
+
 def apply_training_plan_noise(
     cond: torch.Tensor,
     pchunk: Optional[torch.Tensor],
@@ -1297,6 +1314,7 @@ def train_fast_compensator(
     )
     ctx_tables = resident_context(device, ds._ram_ct, ds._ram_cv) if preload_ram and not smoke else None
     reached_max_steps = False
+    zero_pad_n = None
     ram_batches = None
     try:
         for ep in range(1, eff_stop_epoch + 1):
@@ -1376,18 +1394,9 @@ def train_fast_compensator(
                         use_plan_kv=bool(use_plan_kv or use_motion_shortfall),
                     )
                 if float(dm_hist_noise_std) > 0.0:
-                    cond = cond.clone()
-                    hist_4x6 = cond[:, 9:33].view(-1, 4, 6)
-                    zero_pad_n = torch.as_tensor(
-                        ds.dm_hist_norm.normalize(np.zeros((1, 1, 6), dtype=np.float32)),
-                        device=cond.device,
-                        dtype=hist_4x6.dtype,
+                    cond, zero_pad_n = _apply_history_noise(
+                        cond, ds.dm_hist_norm, dm_hist_noise_std, zero_pad_n
                     )
-                    valid_hist = ((hist_4x6 - zero_pad_n).abs().sum(dim=-1, keepdim=True) > 1e-06).to(
-                        hist_4x6.dtype
-                    )
-                    hist_4x6 = hist_4x6 + torch.randn_like(hist_4x6) * float(dm_hist_noise_std) * valid_hist
-                    cond[:, 9:33] = hist_4x6.view(-1, 24)
                 optimizer.zero_grad(set_to_none=True)
                 out = model(
                     vis,

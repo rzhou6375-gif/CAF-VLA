@@ -55,8 +55,14 @@ def imagenet_normalize(images):
     return ((pixels - mean) / std).movedim(-1, -3)
 
 
-def time_feature(h):
-    if torch.any((h < 0) | (h >= CHUNK_SIZE)):
+def _training_offset(offset, device):
+    if np.any((offset < 0) | (offset >= CHUNK_SIZE)):
+        raise ValueError("Offset outside command chunk")
+    return _to_device(offset, device)
+
+
+def time_feature(h, *, _checked=False):
+    if not _checked and torch.any((h < 0) | (h >= CHUNK_SIZE)):
         raise ValueError("Offset outside command chunk")
     phase = h.float() * (2 * math.pi / (CHUNK_SIZE - 1))
     return torch.stack((phase.sin(), phase.cos()), -1)
@@ -199,10 +205,11 @@ def _fill_feature_maps(encoder, rgb, device, batch_size, cache, storage):
             cache[start : start + len(pixels)] = features if on_device else features.cpu().numpy()
     if not on_device:
         cache.flush()
-    for i in {0, len(rgb) // 2, len(rgb) - 1}:
-        online = layer4(encoder, torch.tensor(rgb[i : i + 1], device=device))
-        actual = cache[i : i + 1].cpu() if on_device else torch.tensor(cache[i : i + 1])
-        torch.testing.assert_close(online.cpu(), actual, atol=1e-4, rtol=1e-4)
+    if not _preverified_resnet():
+        for i in {0, len(rgb) // 2, len(rgb) - 1}:
+            online = layer4(encoder, torch.tensor(rgb[i : i + 1], device=device))
+            actual = cache[i : i + 1].cpu() if on_device else torch.tensor(cache[i : i + 1])
+            torch.testing.assert_close(online.cpu(), actual, atol=1e-4, rtol=1e-4)
     print(f"[PERF] phase=a2c2_maps resident={int(on_device)} storage={storage} bytes={math.prod(cache.shape) * 4} "
           f"elapsed_s={time.perf_counter() - started:.2f}", flush=True)
 
@@ -300,12 +307,12 @@ class ResidualTransformer(nn.Module):
         self.register_buffer("xy", spatial, persistent=False)
         self.register_buffer("pos", positions(5 + CHUNK_SIZE, 512), persistent=False)
 
-    def forward(self, maps, state, chunk, hidden, h, task):
+    def forward(self, maps, state, chunk, hidden, h, task, *, _checked=False):
         if chunk.shape[1:] != (CHUNK_SIZE, 7) or maps.shape[2:] != (512, 8, 8):
             raise ValueError("Invalid layer4 map or action chunk")
         assert self.vlm_hidden_proj is not None
         b, v = maps.shape[:2]
-        phase = time_feature(h)
+        phase = time_feature(h, _checked=_checked)
         tokens = [self.cls_token.expand(b, -1, -1)]
         for proj, feature in (
             (self.time_proj, phase),
@@ -348,12 +355,12 @@ class A2C2Adapter(nn.Module):
     def denormalize_action(self, value):
         return value * (self.action_std + 1e-8) + self.action_mean
 
-    def forward(self, maps, state, raw, hidden, h, task, target=None, mask=None):
+    def forward(self, maps, state, raw, hidden, h, task, target=None, mask=None, *, _checked=False):
         with torch.autocast(state.device.type, enabled=False):
             x = (state - self.state_mean) / (self.state_std + 1e-8)
             chunk = self.normalize_action(raw)
             base = chunk[torch.arange(len(h), device=h.device), h]
-            residual = self.model(maps, x, chunk, hidden, h, task)
+            residual = self.model(maps, x, chunk, hidden, h, task, _checked=_checked)
             if target is not None:
                 err = (residual - (self.normalize_action(target) - base)).square().mean(dim=-1)
                 if mask is not None:
@@ -587,10 +594,11 @@ def main():
                     _to_device(plans[anchor, k], device),
                     (context_rows(ctx_tables, torch.from_numpy(anchor))[0] if ctx_tables is not None
                      else hidden[anchor].to(device, non_blocking=True)),
-                    _to_device(offset, device),
+                    _training_offset(offset, device),
                     _to_device(tasks[anchor], device),
                     target=_to_device(y[current], device),
                     mask=_to_device(arm_active[current], device),
+                    _checked=True,
                 )
                 running_loss += optimizer_step(model, optimizer, loss)
                 if step == 1:

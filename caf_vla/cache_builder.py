@@ -175,7 +175,7 @@ def build_deepstack_wrist_cache(
         "deepstack_idx": int(extractor.deepstack_idx),
         "visual_tap": str(extractor.visual_tap),
         "token_layout": str(extractor.token_layout),
-        **visual_metadata(extractor, slow_ckpt_sha256, out_h5_path, anchor=False),
+        **visual_metadata(extractor, slow_ckpt_sha256, os.environ.get("CAF_FEATURE_ORIGIN", out_h5_path), anchor=False),
         "slow_ckpt_sha256": str(slow_ckpt_sha256),
         "storage_dtype": "bfloat16_as_uint16",
         "allow_tf32": False,
@@ -277,7 +277,8 @@ def build_anchor_cache_and_run_c1_audit(
         h5_out.attrs["target_type"] = target_type
         h5_out.attrs["slow_ckpt_sha256"] = slow_ckpt_sha256
         h5_out.attrs["visual_tap"] = str(slow_wrapper.deepstack.visual_tap)
-        h5_out.attrs.update(visual_metadata(slow_wrapper.deepstack, slow_ckpt_sha256, out_p, anchor=True))
+        origin = os.environ.get("CAF_FEATURE_ORIGIN", out_p)
+        h5_out.attrs.update(visual_metadata(slow_wrapper.deepstack, slow_ckpt_sha256, origin, anchor=True))
         am_ref = slow_wrapper.base.action_model
         h5_out.attrs["num_inference_timesteps"] = int(am_ref.num_inference_timesteps)
         h5_out.attrs["action_param_dtype"] = str(next(am_ref.parameters()).dtype)

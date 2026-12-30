@@ -738,7 +738,10 @@ class Stage2CachedFastDataset(Dataset):
                 assert (
                     anc_norm_sha == self.normalizer_sha256
                 ), f"Normalizer SHA mismatch! anchor_cache ({anc_norm_sha[:12]}) != {self.fit_stats_file} ({self.normalizer_sha256[:12]})!"
-            self.num_rollouts_k = int(ha["pred_norm_chunks"].shape[1])
+            chunk_shape = ha["pred_norm_chunks"].shape
+            text_shape = ha["c_text"].shape
+            vis_shape = ha["c_vis"].shape
+            self.num_rollouts_k = int(chunk_shape[1])
             self.slow_ckpt_sha256 = str(ha.attrs.get("slow_ckpt_sha256", ""))
             self.anchor_visual_source = cache_visual_source(ha.attrs)
             self.anchor_visual_prefix_sha256 = str(ha.attrs.get("visual_prefix_sha256", ""))
@@ -799,6 +802,7 @@ class Stage2CachedFastDataset(Dataset):
                     self.visual_source_v1, self.deepstack_visual_sha256,
                 ):
                     raise ValueError("Visual prefix mismatch between anchor and wrist caches")
+            self._expected_ds_shape = tuple(hd["deepstack_wrist"].shape)
         self.ep_keys: List[str] = list(self.manifest["fit_episode_keys"])
         self.ep_tasks: List[str] = list(self.manifest["fit_episode_tasks"])
         self.ep_lengths: List[int] = list(self.manifest["fit_episode_lengths"])
@@ -842,21 +846,18 @@ class Stage2CachedFastDataset(Dataset):
                 self.task_to_indices.setdefault(task, []).append(a_idx)
             ep_start_g += n_valid
         n_anchors = len(self.anchors)
-        with h5py.File(self.anchor_cache_path, "r") as ha_chk:
-            assert ha_chk["pred_norm_chunks"].shape == (
-                n_anchors,
-                self.num_rollouts_k,
-                self.action_horizon,
-                7,
-            ), f"Anchor chunk shape mismatch: {ha_chk['pred_norm_chunks'].shape} vs {(n_anchors, self.num_rollouts_k, self.action_horizon, 7)}"
-            assert ha_chk["c_text"].shape[0] == n_anchors and ha_chk["c_vis"].shape == ha_chk["c_text"].shape
-        with open_wrist_cache(self.deepstack_cache_path) as hd_chk:
-            self._expected_ds_shape = tuple(hd_chk["deepstack_wrist"].shape)
-            assert (
-                self._expected_ds_shape[0] == n_anchors
-            ), f"DeepStack cache row mismatch: {self._expected_ds_shape[0]} vs {n_anchors} anchors!"
-            self.num_vis_tokens = int(self._expected_ds_shape[1])
-            self.vis_dim = int(self._expected_ds_shape[2])
+        assert chunk_shape == (
+            n_anchors,
+            self.num_rollouts_k,
+            self.action_horizon,
+            7,
+        ), f"Anchor chunk shape mismatch: {chunk_shape} vs {(n_anchors, self.num_rollouts_k, self.action_horizon, 7)}"
+        assert text_shape[0] == n_anchors and vis_shape == text_shape
+        assert (
+            self._expected_ds_shape[0] == n_anchors
+        ), f"DeepStack cache row mismatch: {self._expected_ds_shape[0]} vs {n_anchors} anchors!"
+        self.num_vis_tokens = int(self._expected_ds_shape[1])
+        self.vis_dim = int(self._expected_ds_shape[2])
         self._h5_anc: Optional[h5py.File] = None
         self._h5_ds: Optional[h5py.File] = None
         self._ram_loaded: bool = False

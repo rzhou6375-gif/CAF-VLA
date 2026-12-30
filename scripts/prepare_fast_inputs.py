@@ -10,6 +10,7 @@ from pathlib import Path
 
 from caf_vla.ckpt_io import CkptStageError, _local_cache_root, is_nas_path, pin_prepared_wrist, stage_ckpt_for_load
 from caf_vla.local_features import _available_bytes, _local_disk, wrist_capacity
+from caf_vla.local_features import cmd_wrist_finished
 from scripts.download_assets import QWEN, RESNET, VLACT
 from scripts.prepare_slow_backbone import verified_bundle
 from scripts.run_pipeline import MG12, _fast_resume_hint
@@ -44,10 +45,13 @@ def prepare(root, tag):
         weights.append(data / VLACT)
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(stage, weights))
-    stage(data / RESNET)
-    _prepare_wrist(run, in_fast, stage)
-    if in_fast:
-        _prepare_features(run, stage)
+        stage(data / RESNET)
+        if in_fast:
+            wrist = pool.submit(_prepare_wrist, run, in_fast, stage)
+            _prepare_features(run, stage)
+            wrist.result()
+        else:
+            _prepare_wrist(run, in_fast, stage)
 
 
 def _prepare_features(run, stage):
@@ -95,14 +99,24 @@ def _has_room(size):
 
 
 def _prepare_wrist(run, in_fast, stage):
-    wrist = run / "features" / "rc24" / "motion_42" / "wrist.npy"
-    if not wrist.is_file() or not wrist.with_suffix(".json").is_file():
-        print("[PREPARE] No published motion wrist cache yet. Training will handle it.", flush=True)
+    rc = run / "features" / "rc24"
+    for kind in ("cmd", "motion"):
+        wrist = rc / f"{kind}_42" / "wrist.npy"
+        marker = wrist.with_suffix(".json")
+        if not wrist.is_file() or not marker.is_file() or (kind == "cmd" and cmd_wrist_finished(run)):
+            continue
+        try:
+            meta = json.loads(marker.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            continue
+        if not isinstance(meta, dict) or meta.get("complete") is not True or meta.get("target_type") != kind:
+            continue
+        size = wrist.stat().st_size
+        if size:
+            break
+    else:
+        print("[PREPARE] No published RC24 wrist cache yet. Training will handle it.", flush=True)
         return
-    meta = json.loads(wrist.with_suffix(".json").read_text(encoding="utf-8"))
-    if meta.get("complete") is not True or meta.get("target_type") != "motion":
-        raise ValueError("Missing completed motion wrist metadata")
-    size = wrist.stat().st_size
     if (not hasattr(os, "preadv") or not is_nas_path(wrist) or not size
             or wrist_capacity(size, os.environ) < size):
         print("[PREPARE] Wrist outside full local staging settings. Training will handle it.", flush=True)

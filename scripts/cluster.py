@@ -2309,6 +2309,58 @@ def _publication_fence(leases, cancel_path, stop):
         yield
 
 
+def _feature_scratch(cmd, target, env):
+    if (env.get("CAF_LOCAL_FAST_TRAIN") != "1" or cmd.module != "caf_vla.cache_builder"
+            or target.name not in ("anchor.h5", "wrist.npy") or "--out_c1_json" in cmd.args
+            or "--pack_dir" not in cmd.args or "--smoke" in cmd.args
+            or (target.name == "wrist.npy" and target.parent.parent.name == "rc24")
+            or not hasattr(os, "O_DIRECTORY")):
+        return None
+    from caf_vla.ckpt_io import _local_cache_root, is_nas_path
+    from caf_vla.local_features import _available_bytes, _local_disk
+
+    try:
+        if not is_nas_path(target.parent):
+            return None
+        pack = ROOT / cmd.args[cmd.args.index("--pack_dir") + 1]
+        rows = sum(read_json(pack / "manifest.json")["fit_episode_lengths"])
+        estimate = rows * (524288 if target.suffix == ".npy" else 65536) + (8 << 20)
+        if rows <= 0 or estimate > 40 << 30:
+            return None
+        root = _local_cache_root()
+        root.mkdir(parents=True, exist_ok=True)
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            if not _local_disk(fd) or _available_bytes(fd) < (80 << 30) + 8 * estimate:
+                return None
+        finally:
+            os.close(fd)
+        return tempfile.TemporaryDirectory(dir=root, prefix="feature-", ignore_cleanup_errors=True)
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, IndexError):
+        return None
+
+
+def _upload_feature(local, temp, stop):
+    from caf_vla import ckpt_io
+
+    temp.parent.mkdir(parents=True, exist_ok=True)
+    sig = ckpt_io._stat_sig(local)
+    tool = ckpt_io.resolve_nastk_bin()
+    if tool:
+        try:
+            ckpt_io._copy_one_file(local, temp, sig, tool, stop=stop)
+            return
+        except ckpt_io._NastkTransferError:
+            pass
+    with local.open("rb") as src, temp.open("xb") as dst:
+        while block := src.read(16 << 20):
+            if stop.is_set():
+                raise InterruptedError(temp.name)
+            dst.write(block)
+    if temp.stat().st_size != sig[2]:
+        raise OSError("Short feature upload")
+
+
 def _run_attempt(cmd, env, log, stop, lease):
     dispatch_stop = stop
     stop = current_stop_event() or stop
@@ -2349,7 +2401,14 @@ def _run_attempt(cmd, env, log, stop, lease):
         pairs.append((temp.with_suffix(suffix), target.with_suffix(suffix)))
     if flag == "--out_pt":
         pairs.append((temp.with_suffix(".meta.json"), target.with_suffix(".meta.json")))
+    scratch = _feature_scratch(cmd, target, env) if flag == "--out_h5" else None
+    published = None
     try:
+        if scratch is not None:
+            from caf_vla import ckpt_io
+            local = Path(scratch.name) / target.name
+            args[pos] = str(local)
+            env = dict(env, CAF_FEATURE_ORIGIN=str(temp))
         if flag == "--out_pt" and target.exists():
             try:
                 os.link(target, temp)
@@ -2360,6 +2419,13 @@ def _run_attempt(cmd, env, log, stop, lease):
         run_streaming(replace(cmd, args=tuple(args)), env, log, dispatch_stop)
         if stop.is_set():
             raise InterruptedError(cmd.module)
+        if scratch is not None:
+            from_sidecar = local.with_suffix(suffix)
+            if (not from_sidecar.is_file() or not from_sidecar.stat().st_size
+                    or not local.is_file() or not local.stat().st_size):
+                raise RuntimeError("Incomplete local feature output")
+            _upload_feature(local, temp, stop)
+            shutil.copyfile(from_sidecar, pairs[1][0])
         if calibration:
             report = read_json(temp)
             report["space_calib_json"] = str(original)
@@ -2379,9 +2445,21 @@ def _run_attempt(cmd, env, log, stop, lease):
             traces.rmdir()
         with _publication_fence((lease, aux), cancel_path, stop):
             for src, dst in pairs:
-                if src.is_file():
+                if scratch is not None or src.is_file():
                     os.replace(src, dst)
+            if scratch is not None:
+                with contextlib.suppress(OSError):
+                    published = ckpt_io._stat_sig(target)
+        if published is not None:
+            try:
+                from caf_vla.local_features import adopt_feature_file
+                adopt_feature_file(target, local, published)
+            except (OSError, RuntimeError, ValueError) as exc:
+                with contextlib.suppress(OSError, ValueError):
+                    print(f"[PERF] phase=feature_cache_miss reason={type(exc).__name__}", flush=True)
     finally:
+        if scratch is not None:
+            scratch.cleanup()
         if flag == "--out_h5":
             temp.with_suffix(temp.suffix + ".tmp").unlink(missing_ok=True)
             for orphan in temp.parent.glob(f".{temp.name}.*"):
@@ -2769,9 +2847,28 @@ class Queue:
                     scope = _job_lease.set(acquired)
                     s_scope = _job_stop_event.set(self.interrupt)
                     try:
-                        result = it.action(lambda cmd: _run_attempt(
-                            cmd, wrist_pool.for_command(cmd, env, ROOT), log, self.stop, acquired
-                        ))
+                        group = it.stage == "benchmark_train" and reuse_fast and _checkpoint_staging_enabled(env)
+                        if group:
+                            from caf_vla.ckpt_io import launch_checkpoint_pin
+                            from caf_vla.local_features import stage_group_inputs
+                            seen = set()
+                        active_anchor = None
+
+                        def dispatch(cmd):
+                            nonlocal active_anchor
+                            if group and "--anchor_cache_h5" in cmd.args and "--reference_fast" not in cmd.args:
+                                anchor = cmd.args[cmd.args.index("--anchor_cache_h5") + 1]
+                                if active_anchor != anchor:
+                                    pins.close()
+                                    pins.enter_context(launch_checkpoint_pin())
+                                    seen.clear()
+                                    active_anchor = anchor
+                                stage_group_inputs(cmd, ROOT, seen, self.stop)
+                            with wrist_pool.use(cmd, env, ROOT) as launch_env:
+                                return _run_attempt(cmd, launch_env, log, self.stop, acquired)
+
+                        with contextlib.ExitStack() as pins:
+                            result = it.action(dispatch)
                     finally:
                         _job_stop_event.reset(s_scope)
                         _job_lease.reset(scope)

@@ -3588,6 +3588,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
                 )
         if resume_prebuilt and not mixed_csdw:
             priority = {("kitchen_train", f"cand_{primary_cand}"), ("kitchen_train", "a2c2"),
+                        ("kitchen_train", "cmd_fresh"), ("kitchen_train", "cmd_stale_trained"),
                         ("kitchen_post_train", "motion_rpred")}
             stage2_items.sort(key=lambda it: 0 if it.stage == "kitchen_caches" else
                               1 if (it.stage, it.key) in priority else 2)

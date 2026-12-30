@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 from types import SimpleNamespace
 
 import numpy as np
@@ -43,9 +44,9 @@ def offline(tmp_path, monkeypatch):
     return root, data, wrist
 
 
-def publish(path):
+def publish(path, kind="motion"):
     np.save(path, np.arange(96, dtype=np.uint16).reshape(6, 2, 8))
-    path.with_suffix(".json").write_text(json.dumps({"complete": True, "target_type": "motion"}))
+    path.with_suffix(".json").write_text(json.dumps({"complete": True, "target_type": kind}))
 
 
 def launch(path):
@@ -354,3 +355,63 @@ def test_local_pin_contention_does_not_restage_or_rescan_source(offline, monkeyp
     monkeypatch.setattr(ckpt_io, "_copy_one_file", lambda *a, **k: pytest.fail("duplicate copy"))
     assert ckpt_io.prepared_fast_input(source) == local
     assert len(attempts) == 8 and calls == [source]
+
+
+@pytest.mark.parametrize("state", ["pending", "one", "both", "partial", "missing", "wrong", "broken", "empty"])
+def test_rc24_wrist_priority(offline, monkeypatch, state):
+    root, data, motion = offline
+    run = motion.parents[3]
+    queue = run / "cluster_queue"
+    (queue / "benchmark_train").mkdir(parents=True)
+    cmd = motion.parent.parent / "cmd_42" / "wrist.npy"
+    cmd.parent.mkdir()
+    publish(motion)
+    publish(cmd, "cmd")
+    if state == "partial":
+        cmd.with_suffix(".json").write_text('{"complete": false, "target_type": "cmd"}')
+    if state == "missing":
+        cmd.with_suffix(".json").unlink()
+    if state == "wrong":
+        publish(cmd)
+    if state == "empty":
+        cmd.write_bytes(b"")
+    for stage, job in (("kitchen_train", "cmd_fresh"), ("kitchen_cmd_train", "cmd_stale_trained")):
+        marker = queue / stage / f"{job}.done"
+        marker.parent.mkdir()
+        if state == "both" or (state == "one" and job == "cmd_fresh"):
+            marker.write_text(json.dumps({"outputs": {"contract.json": (run / "contract.json").stat().st_size}}))
+        if state == "broken":
+            marker.write_text("{")
+    monkeypatch.setattr(os, "preadv", None, raising=False)
+    monkeypatch.setattr(prep, "_has_room", lambda size: True)
+    monkeypatch.setattr(prep, "pin_prepared_wrist", lambda p: None)
+    staged = []
+    monkeypatch.setattr(prep, "stage_ckpt_for_load", lambda p, **kw: staged.append(p) or p)
+    prep.prepare(root, TAG)
+    expected = cmd if state in ("pending", "one", "broken") else motion
+    assert [p for p in staged if p.name == "wrist.npy"] == [expected]
+    assert data / prep.VLACT not in staged
+
+
+def test_fast_wrist_and_anchor_overlap(offline, monkeypatch):
+    root, _, motion = offline
+    run = motion.parents[3]
+    (run / "cluster_queue" / "benchmark_train").mkdir(parents=True)
+    publish(motion)
+    anchor = motion.parent / "anchor.h5"
+    anchor.write_bytes(b"anchor")
+    barrier = threading.Barrier(2, timeout=5)
+    seen = []
+
+    def stage(path, **kwargs):
+        if path in (motion, anchor):
+            seen.append(path)
+            barrier.wait()
+        return path
+
+    monkeypatch.setattr(os, "preadv", None, raising=False)
+    monkeypatch.setattr(prep, "_has_room", lambda size: True)
+    monkeypatch.setattr(prep, "pin_prepared_wrist", lambda p: None)
+    monkeypatch.setattr(prep, "stage_ckpt_for_load", stage)
+    prep.prepare(root, TAG)
+    assert set(seen) == {motion, anchor}
