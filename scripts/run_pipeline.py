@@ -32,6 +32,7 @@ from scripts.cluster import (
     MixedJob,
     Queue,
     _aux_job_lease,
+    _checkpoint_staging_enabled,
     _job_lease,
     _is_transient_control_io,
     _lease_guard,
@@ -2308,8 +2309,20 @@ def heartbeat(queue, sync, event, prune):
         event.wait(900)
 
 
+def _fast_resume_hint(control, tasks):
+    try:
+        if (control / "benchmark_train").is_dir():
+            return True
+        done = {p.name for width in (2, 4, 8) for p in (control / f"slow_{width}").glob("*.done")}
+    except OSError:
+        return False
+    return bool(tasks) and all(
+        f"{t}_{kind}_{seed}.done" in done for t, kind, seed in slow_schedule(tasks, False) if kind != "csdw"
+    )
+
+
 @contextlib.contextmanager
-def _local_slow_models(queue, provenance):
+def _local_slow_models(queue, provenance, *, tasks=()):
     from contextvars import copy_context
     from caf_vla.ckpt_io import is_nas_path, temporary_checkpoint_inputs, wave_input_key
 
@@ -2320,7 +2333,7 @@ def _local_slow_models(queue, provenance):
     try:
         if temporary:
             wave.run(inputs.enter_context, temporary_checkpoint_inputs())
-        child = _prepare_local_models(queue, provenance, wave)
+        child = _prepare_local_models(queue, provenance, wave, tasks)
         queue.env = child
 
         def enter_fast():
@@ -2339,9 +2352,9 @@ def _local_slow_models(queue, provenance):
         wave.run(inputs.close)
 
 
-def _prepare_local_models(queue, provenance, wave):
+def _prepare_local_models(queue, provenance, wave, tasks):
     from concurrent.futures import ThreadPoolExecutor, as_completed
-    from caf_vla.ckpt_io import is_nas_path, stage_ckpt_for_load
+    from caf_vla.ckpt_io import is_nas_path, stage_ckpt_for_load, wave_input_key
     from scripts.prepare_slow_backbone import verified_bundle
 
     original = queue.env
@@ -2357,22 +2370,31 @@ def _prepare_local_models(queue, provenance, wave):
             and (original.get("CAF_FRESH_INPUTS") == "1" or original.get("CAF_RESUME_INPUTS") == "1")
             and qwen.name == QWEN and vlact == qwen.parent / VLACT):
         bundle = verified_bundle(qwen.parent)
+    deferred_key = None
     if bundle is not None:
         path, cert = bundle
         local = {"CAF_BASE_VLM": prepare(path)}
         sizes = {name: meta[0] for name, meta in cert["files"].items()}
     else:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            pending = {pool.submit(prepare, qwen): "CAF_BASE_VLM",
-                       pool.submit(wave.run, prepare, vlact): "CAF_VLACT_CKPT"}
-            try:
-                local = {pending[f]: f.result() for f in as_completed(pending)}
-            except BaseException:
-                queue.stop.set()
-                raise
+        if (original.get("CAF_RESUME_PREBUILT") == "1"
+                and _checkpoint_staging_enabled(original)
+                and is_nas_path(vlact) and _fast_resume_hint(queue.control, tasks)):
+            deferred_key = wave_input_key(vlact, vlact.resolve())
+        if deferred_key:
+            print("[PERF] phase=vlact_deferred reason=resume_stage2", flush=True)
+            local = {"CAF_BASE_VLM": prepare(qwen)}
+        else:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                pending = {pool.submit(prepare, qwen): "CAF_BASE_VLM",
+                           pool.submit(wave.run, prepare, vlact): "CAF_VLACT_CKPT"}
+                try:
+                    local = {pending[f]: f.result() for f in as_completed(pending)}
+                except BaseException:
+                    queue.stop.set()
+                    raise
         sizes = provenance.get("models", {}).get("Qwen/" + QWEN, {}).get("file_sizes", {})
         vlact_size = provenance.get("weight_file_sizes", {}).get(VLACT)
-        if vlact_size is not None and Path(local["CAF_VLACT_CKPT"]).stat().st_size != vlact_size:
+        if vlact_size is not None and Path(local.get("CAF_VLACT_CKPT", vlact)).stat().st_size != vlact_size:
             raise ValueError("Local VLAct size differs from primary")
     for name, size in sizes.items():
         if (Path(local["CAF_BASE_VLM"]) / name).stat().st_size != size:
@@ -2384,7 +2406,10 @@ def _prepare_local_models(queue, provenance, wave):
     direct = [path for path in local.values() if is_nas_path(path)]
     if direct:
         child["CAF_DIRECT_INPUTS"] = json.dumps(direct)
-    child.pop("CAF_RELOAD_VLACT", None)
+    if deferred_key:
+        child["CAF_RELOAD_VLACT"] = deferred_key
+    else:
+        child.pop("CAF_RELOAD_VLACT", None)
     print(f"[PERF] phase=local_models_ready prepared={int(bundle is not None)} qwen={local['CAF_BASE_VLM']}", flush=True)
     return child
 
@@ -5629,7 +5654,7 @@ def main(argv=None):
             if offline_packs and not shared_inputs:
                 check_training_asset_snapshot(asset_snapshot, stop=_AssetStop(queue))
             stage_models = _stage_slow_models(args, queue, local_fast)
-            with (_local_slow_models(queue, saved_prov) if stage_models else contextlib.nullcontext()) as enter_fast:
+            with (_local_slow_models(queue, saved_prov, tasks=recipes) if stage_models else contextlib.nullcontext()) as enter_fast:
                 run_experiment(args, recipes, queue, sync, data, recipes_ready=recipes_ready,
                                verified_launch=verified_launch, enter_fast=enter_fast)
             post_cancel_st = _check_cancel_with_grace(unknown_grace_s)

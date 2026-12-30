@@ -1665,11 +1665,16 @@ def _command_options(args):
             yield flag, token
 
 
-def _prepare_command_checkpoints(command, env, cancelled, stack):
+def _checkpoint_staging_enabled(env):
     require_nastk = env.get("CAF_REQUIRE_NASTK", "0").strip() == "1"
     stage_mode = env.get("CAF_STAGE_CKPT", "auto" if require_nastk else "0").strip().lower()
-    if stage_mode in ("0", "off", "false", "no"):
+    return stage_mode not in ("0", "off", "false", "no")
+
+
+def _prepare_command_checkpoints(command, env, cancelled, stack):
+    if not _checkpoint_staging_enabled(env):
         return env
+    require_nastk = env.get("CAF_REQUIRE_NASTK", "0").strip() == "1"
     options = tuple(_command_options(command.args))
     if command.module.endswith(".spindle") and ("--offline_pack_only", "") in options:
         return env
@@ -1680,6 +1685,11 @@ def _prepare_command_checkpoints(command, env, cancelled, stack):
 
     from caf_vla import ckpt_io
 
+    temporary = env.get("CAF_LOCAL_FAST_TRAIN") == "1" and command.module in (
+        "caf_vla.cache_builder", "caf_vla.train_stage2_fast", "caf_vla.a2c2_adapter",
+        "scripts.diag_parity", "scripts.fit_qfixed",
+    )
+    stack.enter_context(ckpt_io.temporary_checkpoint_inputs() if temporary else ckpt_io.launch_checkpoint_pin())
     fallback = []
     if (command.module == "caf_vla.train_stage1_slow" and env.get("CAF_RELOAD_VLACT")
             and not env.get("CAF_VERIFIED_BACKBONE") and env.get("CAF_SOURCE_VLACT")):
@@ -1692,11 +1702,6 @@ def _prepare_command_checkpoints(command, env, cancelled, stack):
         if ckpt_io.is_nas_path(local):
             fallback.append(str(local))
         env = dict(env, CAF_VLACT_CKPT=str(local))
-    temporary = env.get("CAF_LOCAL_FAST_TRAIN") == "1" and command.module in (
-        "caf_vla.cache_builder", "caf_vla.train_stage2_fast", "caf_vla.a2c2_adapter",
-        "scripts.diag_parity", "scripts.fit_qfixed",
-    )
-    stack.enter_context(ckpt_io.temporary_checkpoint_inputs() if temporary else ckpt_io.launch_checkpoint_pin())
     if temporary and command.module == "caf_vla.a2c2_adapter" and env.get("CAF_RESNET18_CKPT"):
         options += (("--ckpt_path", env["CAF_RESNET18_CKPT"]),)
     prepared = {}

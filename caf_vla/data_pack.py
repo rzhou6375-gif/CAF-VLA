@@ -554,6 +554,11 @@ def validate_c1_provenance(num_views, has_holdout, evaluated, reason):
 _WRIST_PROMOTION_CHUNK_BYTES = 64 * 1024**2
 
 
+def _anchor_identity(handle):
+    st = os.fstat(handle.id.get_vfd_handle()) if handle.driver == "sec2" else os.stat(handle.filename)
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+
 class Stage2CachedFastDataset(Dataset):
 
     def __init__(
@@ -793,11 +798,21 @@ class Stage2CachedFastDataset(Dataset):
         self._b1_A_by_tid: Optional[np.ndarray] = None
         self._b1_b_by_tid: Optional[np.ndarray] = None
 
-    def preload_caches_to_ram(self, shared_ds_u16_t: Optional[torch.Tensor] = None) -> None:
+    def preload_caches_to_ram(
+        self, shared_ds_u16_t: Optional[torch.Tensor] = None, *,
+        preloaded_plan_chunks: Optional[Tuple[Tuple[int, ...], np.ndarray]] = None,
+    ) -> None:
         if self._ram_loaded:
             return
         with h5py.File(self.anchor_cache_path, "r") as ha:
-            self._ram_chunks = ha["pred_norm_chunks"][:]
+            plans = ha["pred_norm_chunks"]
+            if preloaded_plan_chunks is None:
+                chunks = plans[:]
+            else:
+                source, chunks = preloaded_plan_chunks
+                if source != _anchor_identity(ha) or chunks.shape != plans.shape or chunks.dtype != plans.dtype:
+                    raise ValueError("Preloaded plan chunks do not match the anchor cache")
+            self._ram_chunks = chunks
             self._ram_ct = ha["c_text"][:]
             self._ram_cv = ha["c_vis"][:]
         if not self.use_wrist_vis and shared_ds_u16_t is None:

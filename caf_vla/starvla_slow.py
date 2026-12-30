@@ -5,7 +5,7 @@ import os
 import pickle
 from functools import lru_cache
 from PIL import Image
-from caf_vla.ckpt_io import stage_ckpt_for_load
+from caf_vla.ckpt_io import is_nas_path, stage_ckpt_for_load
 import hashlib
 from collections import Counter
 from typing import Dict, List, Literal, Optional, Tuple
@@ -208,10 +208,10 @@ def _compute_file_sha256(path: str, chunk_mb: int = 8) -> str:
     return h.hexdigest()
 
 
-def _load_vlact_weights(path):
-    if os.environ.get("CAF_LOCAL_FAST_TRAIN") == "1":
+def _load_cpu_weights(path, *, weights_only, phase, allow_nas_mmap=False):
+    if os.environ.get("CAF_LOCAL_FAST_TRAIN") == "1" and (allow_nas_mmap or not is_nas_path(path)):
         try:
-            return torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+            return torch.load(path, map_location="cpu", weights_only=weights_only, mmap=True)
         except OSError as exc:
             if exc.errno not in {errno.ENOSYS, errno.EOPNOTSUPP, errno.ENODEV, errno.EINVAL}:
                 raise
@@ -219,8 +219,12 @@ def _load_vlact_weights(path):
             reason = str(exc).lower()
             if "mmap" not in reason and "unable to map" not in reason:
                 raise
-        print("[PERF] phase=vlact_mmap_unavailable", flush=True)
-    return torch.load(path, map_location="cpu", weights_only=True)
+        print(f"[PERF] phase={phase}_mmap_unavailable", flush=True)
+    return torch.load(path, map_location="cpu", weights_only=weights_only)
+
+
+def _load_vlact_weights(path):
+    return _load_cpu_weights(path, weights_only=True, phase="vlact", allow_nas_mmap=True)
 
 
 def load_vlact_shared_backbone(

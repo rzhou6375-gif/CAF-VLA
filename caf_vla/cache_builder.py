@@ -16,7 +16,7 @@ from caf_vla.precision import enforce_strict_fp32_no_tf32
 from caf_vla.ckpt_io import _pid_is_alive, stage_ckpt_for_load
 from caf_vla.data_pack import resolve_robot_by_task, resolve_stats_path, load_rgb_frames, read_manifest
 from caf_vla.geometry import resolve_stats_bundle
-from caf_vla.starvla_slow import QwenGR00TCAFSlow, get_vlm_hidden_size, resolve_vision_train_mode
+from caf_vla.starvla_slow import QwenGR00TCAFSlow, _load_cpu_weights, get_vlm_hidden_size, resolve_vision_train_mode
 from caf_vla.train_stage2_fast import evaluate_c1_insample_collapse
 from scripts.cluster import job_fence, slow_checkpoint_sha
 
@@ -721,7 +721,7 @@ def load_slow_wrapper_from_ckpt(
     )
     if bool(cfg.get("eval", {}).get("action_expert_fp32", False)):
         raise ValueError("Raw BF16 action weights are required")
-    raw = torch.load(source, map_location="cpu", weights_only=False)
+    raw = _load_cpu_weights(source, weights_only=False, phase="slow_export")
     identity = validate_slow_checkpoint(
         raw,
         expected_seed=expected_seed,
@@ -735,6 +735,8 @@ def load_slow_wrapper_from_ckpt(
     )
     qwen_groot = build_framework(cfg)
     qwen_groot.load_state_dict(raw["model_state_dict"], strict=True)
+    fold_ids = raw.get("fold_train_episode_ids")
+    del raw
     qwen_groot = qwen_groot.to(device=device, dtype=torch.bfloat16)
     if int(qwen_groot.action_model.num_inference_timesteps) != int(
         cfg.framework.action_model.num_inference_timesteps
@@ -756,7 +758,7 @@ def load_slow_wrapper_from_ckpt(
         visual_tap=resolved_tap,
     ).to(device)
     wrapper.checkpoint_identity = identity
-    wrapper.fold_train_episode_ids = raw.get("fold_train_episode_ids")
+    wrapper.fold_train_episode_ids = fold_ids
     wrapper.eval()
     enforce_strict_fp32_no_tf32()
     return wrapper

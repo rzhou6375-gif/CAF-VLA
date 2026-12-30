@@ -28,6 +28,7 @@ from caf_vla.precision import enforce_strict_fp32_no_tf32, peak10_milestones
 from caf_vla.ckpt_io import stage_ckpt_for_load
 from caf_vla.data_pack import (
     Stage2CachedFastDataset,
+    _anchor_identity,
     validate_c1_provenance,
     build_power_law_sample_weights,
     resolve_b1_by_task,
@@ -270,6 +271,8 @@ def collect_training_measure_calibration_residuals(
     fit_stats_file: str = "fit_stats.json",
     sampling_alpha: float = 0.0,
     return_full_metadata: bool = False,
+    *,
+    preload_plan_chunks: bool = False,
 ):
     pdir = Path(pack_dir)
     manifest = json.loads((pdir / "manifest.json").read_text(encoding="utf-8"))
@@ -311,6 +314,8 @@ def collect_training_measure_calibration_residuals(
     anc_tids_arr = np.asarray(anc_tids, dtype=np.int64)
     anc_rids_arr = np.asarray(anc_rids, dtype=np.int64)
     probs = build_power_law_sample_weights(task_to_idx, len(anc_arr), sampling_alpha=sampling_alpha)
+    del anchors, anc_tids, anc_rids, task_to_idx
+    reuse_plans = preload_plan_chunks and return_full_metadata and residual_target_mode != "r_gt"
     u_list, b1_gt_list, z_list, rid_list, arm_list = ([], [], [], [], [])
     is_12d = int(manifest.get("action_dim", 7)) == 12
     with h5py.File(pdir / "fit_256.hdf5", "r") as hp:
@@ -318,14 +323,16 @@ def collect_training_measure_calibration_residuals(
             nv = max(0, int(T) - 1)
             grp = hp["episodes"][ek]
             u_ep = grp["actions_cmd_7d"][:, :6].astype(np.float32)
-            dm_ep = grp["actions_motion_7d"][:, :6].astype(np.float32)
+            dm_source = grp["actions_motion_7d"]
             z_ep = grp["z_star"][:].astype(np.float32)
             assert (
-                len(u_ep) == len(dm_ep) == len(z_ep) == nv
-            ), f"Calibration episode {ep_i} ({ek}) length mismatch: expected {nv}, got u={len(u_ep)}, dm={len(dm_ep)}, z={len(z_ep)}"
+                len(u_ep) == len(dm_source) == len(z_ep) == nv
+            ), f"Calibration episode {ep_i} ({ek}) length mismatch: expected {nv}, got u={len(u_ep)}, dm={len(dm_source)}, z={len(z_ep)}"
             rid = resolve_robot_id(robot_by_task.get(task, "Panda"), robot_names=robot_names)
             u_list.append(u_ep)
-            b1_gt_list.append(b1_by_task.get(task, b1).predict_np(dm_ep))
+            if not reuse_plans:
+                dm_ep = dm_source[:, :6].astype(np.float32)
+                b1_gt_list.append(b1_by_task.get(task, b1).predict_np(dm_ep))
             z_list.append(z_ep)
             rid_list.append(np.full((nv,), rid, dtype=np.int64))
             if is_12d:
@@ -347,10 +354,11 @@ def collect_training_measure_calibration_residuals(
             else:
                 arm_list.append(np.ones((nv,), dtype=bool))
     flat_u = np.concatenate(u_list, axis=0)
-    flat_b1_gt = np.concatenate(b1_gt_list, axis=0)
+    flat_b1_gt = np.concatenate(b1_gt_list, axis=0) if not reuse_plans else None
     flat_z = np.concatenate(z_list, axis=0)
     flat_rid = np.concatenate(rid_list, axis=0)
     flat_arm_active = np.concatenate(arm_list, axis=0)
+    del u_list, b1_gt_list, z_list, rid_list, arm_list
     with h5py.File(anchor_cache_h5, "r") as ha:
         assert bool(ha.attrs.get("complete", False)) is True, "Incomplete anchor_cache_h5 in calibration!"
         assert (
@@ -368,8 +376,13 @@ def collect_training_measure_calibration_residuals(
         assert ha["pred_norm_chunks"].shape[0] == len(
             anc_arr
         ), f"Calibration anchor row mismatch: cache={ha['pred_norm_chunks'].shape[0]} vs manifest={len(anc_arr)}"
-        K = int(ha["pred_norm_chunks"].shape[1])
-        chunks_all = ha["pred_norm_chunks"][:, :, :, :6] if residual_target_mode != "r_gt" else None
+        plans = ha["pred_norm_chunks"]
+        K = int(plans.shape[1])
+        chunks_all = None
+        if residual_target_mode != "r_gt":
+            if reuse_plans:
+                plan_source = _anchor_identity(ha)
+            chunks_all = plans[:] if reuse_plans else plans[..., :6]
     if return_full_metadata and residual_target_mode == "r_gt":
         w_trans = compute_exact_target_frame_weights(
             anc_arr=anc_arr,
@@ -414,7 +427,7 @@ def collect_training_measure_calibration_residuals(
         r_cal = u_sel - flat_b1_gt[g_t]
     else:
         assert chunks_all is not None
-        p_sel = chunks_all[g_t0, k, h, :].astype(np.float32)
+        p_sel = chunks_all[g_t0, k, h, :6].astype(np.float32, copy=False)
         if residual_target_mode == "cmd_pred":
             b_sel = u_norm.unnormalize(p_sel)
         else:
@@ -432,7 +445,7 @@ def collect_training_measure_calibration_residuals(
         z_sel = z_sel[arm_sel]
         rid_sel = rid_sel[arm_sel]
     if return_full_metadata:
-        return {
+        metadata = {
             "residuals": r_cal.astype(np.float32),
             "z_star": z_sel.astype(np.float32),
             "robot_ids": rid_sel,
@@ -441,6 +454,9 @@ def collect_training_measure_calibration_residuals(
             "stats_schema_version": int(sb["schema_version"]),
             "exact_analytical": False,
         }
+        if reuse_plans:
+            metadata["preloaded_plan_chunks"] = (plan_source, chunks_all)
+        return metadata
     return (r_cal.astype(np.float32), z_sel.astype(np.float32))
 
 
@@ -761,7 +777,9 @@ def train_fast_compensator(
         fit_stats_file=fit_stats_file,
         sampling_alpha=sampling_alpha,
         return_full_metadata=True,
+        preload_plan_chunks=preload_ram,
     )
+    preloaded_plan_chunks = cal.pop("preloaded_plan_chunks", None)
     ref_meta_info: Optional[dict] = None
     ref_ckpt_obj: Optional[dict] = None
     if reference_fast is not None:
@@ -897,7 +915,10 @@ def train_fast_compensator(
     mmap_prefetch = 0
     if preload_ram:
         torch.set_num_threads(min(4, max(1, torch.get_num_threads())))
-        ds.preload_caches_to_ram(shared_ds_u16_t=shared_ds_u16_t)
+        ds.preload_caches_to_ram(
+            shared_ds_u16_t=shared_ds_u16_t, preloaded_plan_chunks=preloaded_plan_chunks
+        )
+        del preloaded_plan_chunks
         if device.startswith("cuda"):
             cache_bytes = ds.promote_wrist_cache_to_cuda(torch.device(device))
             if ds._mapped_wrist is not None:

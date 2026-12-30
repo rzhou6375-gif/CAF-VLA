@@ -392,3 +392,40 @@ def test_fresh_shared_head_uses_published_identity_no_tensor_digest(tmp_path, mo
         train._load_initial_head(source, model, expected, None, False, local=mine, action_config=dict(cfg, hidden_size=41))
     with pytest.raises(RuntimeError, match="seed/config"):
         train._load_initial_head(source, model, expected, "strict", False, local=mine)
+
+
+@pytest.mark.parametrize("storage", ["staged", "nas", "strict", "legacy", "unsupported", "io_error"])
+def test_slow_export_mmap_is_local_and_exact(tmp_path, monkeypatch, storage):
+    import errno
+
+    monkeypatch.setenv("CAF_LOCAL_FAST_TRAIN", "0" if storage == "strict" else "1")
+    monkeypatch.setattr(starvla_slow, "is_nas_path", lambda path: storage == "nas")
+    path = tmp_path / "export.pt"
+    model = torch.nn.Linear(6, 4).to(dtype=torch.bfloat16)
+    torch.save({"model_state_dict": model.state_dict(), "fold_train_episode_ids": [1, 2]}, path,
+               _use_new_zipfile_serialization=storage != "legacy")
+    calls = []
+    original = torch.load
+
+    def observe(p, **kwargs):
+        assert kwargs["map_location"] == "cpu" and kwargs["weights_only"] is False
+        calls.append(kwargs.get("mmap", False))
+        if calls[-1] and storage in ("unsupported", "io_error"):
+            raise OSError(errno.EINVAL if storage == "unsupported" else errno.EIO, "io")
+        return original(p, **kwargs)
+
+    monkeypatch.setattr(torch, "load", observe)
+    if storage == "io_error":
+        with pytest.raises(OSError, match="io"):
+            starvla_slow._load_cpu_weights(path, weights_only=False, phase="slow_export")
+        assert calls == [True]
+        return
+    raw = starvla_slow._load_cpu_weights(path, weights_only=False, phase="slow_export")
+    clone = torch.nn.Linear(6, 4).to(dtype=torch.bfloat16)
+    clone.load_state_dict(raw["model_state_dict"], strict=True)
+    assert raw["fold_train_episode_ids"] == [1, 2]
+    del raw
+    for actual, expected in zip(clone.parameters(), model.parameters()):
+        assert torch.equal(actual, expected)
+    assert calls == ([False] if storage in ("nas", "strict") else
+                     [True, False] if storage in ("legacy", "unsupported") else [True])

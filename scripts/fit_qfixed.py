@@ -22,6 +22,29 @@ from caf_vla.fast_compensator import FastCompensator, FastCompensatorConfig
 from caf_vla.geometry import PerRobotResidualScale6D, residual_scale_from_dict
 
 
+def _qfixed_wrist_pair(ds, obs_rows, anchor_rows, device):
+    def read_wrist(rows):
+        if ds._mapped_wrist is not None:
+            selected = torch.from_numpy(ds._mapped_wrist[rows])
+            if selected.dtype == torch.uint16:
+                selected = selected.view(torch.bfloat16)
+        else:
+            source = ds._ram_ds_u16_t
+            if source.dtype == torch.uint16:
+                source = source.view(torch.bfloat16)
+            selected = torch.index_select(source, 0, torch.from_numpy(rows).to(source.device))
+        return selected.to(device).float()
+
+    live = read_wrist(obs_rows)
+    if ds.feedback_mode == "stale":
+        return live, live
+    lookup = np.searchsorted(obs_rows, anchor_rows)
+    if np.any(lookup == len(obs_rows)) or not np.array_equal(obs_rows[lookup], anchor_rows):
+        return live, read_wrist(anchor_rows)
+    indices = torch.from_numpy(lookup).to(device=device, non_blocking=True)
+    return live, torch.index_select(live, 0, indices)
+
+
 def main() -> None:
     enforce_strict_fp32_no_tf32()
     ap = argparse.ArgumentParser()
@@ -150,22 +173,7 @@ def main() -> None:
                 ridx_t = torch.from_numpy(rids_np).to(device)
                 vis_t = vis_a_t = None
                 if cfg.use_wrist_vis:
-
-                    def _f(gi):
-                        if ds._mapped_wrist is not None:
-                            sel = torch.from_numpy(ds._mapped_wrist[gi])
-                        else:
-                            sel = torch.index_select(
-                                ds._ram_ds_u16_t, 0, torch.from_numpy(gi).to(ds._ram_ds_u16_t.device)
-                            )
-                        return (
-                            sel.view(torch.bfloat16).to(device).float()
-                            if sel.dtype == torch.uint16
-                            else sel.to(device).float()
-                        )
-
-                    vis_t = _f(gobs_b)
-                    vis_a_t = vis_t if ds.feedback_mode == "stale" else _f(gt0_b)
+                    vis_t, vis_a_t = _qfixed_wrist_pair(ds, gobs_b, gt0_b, device)
                 out = model(
                     vis_t,
                     ct_t,

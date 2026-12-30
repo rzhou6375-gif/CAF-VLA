@@ -523,3 +523,99 @@ def test_slow_fast_csdw_local_weights(cache_setup, monkeypatch, case):
                 assert str(vlact) in json.loads(env["CAF_DIRECT_INPUTS"])
     assert queue.env is original
     assert vlact.read_bytes() == b"one"
+
+
+@pytest.mark.parametrize("case", ["resume", "earlier", "complete", "missing_slow", "unset", "io_hint", "fallback", "mutation", "symlink", "required"])
+def test_stage2_defers_vlact_until_first_slow_consumer(cache_setup, tmp_path, monkeypatch, case):
+    from contextlib import ExitStack
+    from scripts import run_pipeline as pipeline
+
+    nas = cache_setup.nas
+    qwen = nas / "qwen"
+    qwen.mkdir()
+    (qwen / "config.json").write_bytes(b"{}")
+    (qwen / "a.safetensors").write_bytes(b"qwen")
+    vlact = nas / "VLAct.pt"
+    if case == "symlink":
+        try:
+            vlact.symlink_to(nas / "actual.pt")
+        except OSError:
+            pytest.skip("symlinks unavailable")
+    vlact.write_bytes(b"one")
+    env = dict(cache_setup.env, CAF_BASE_VLM=str(qwen), CAF_VLACT_CKPT=str(vlact),
+               CAF_RESUME_INPUTS="1", CAF_RESUME_PREBUILT="1")
+    ctrl = tmp_path / "control"
+    monkeypatch.setattr(ckpt_io.shutil, "disk_usage", lambda p: SimpleNamespace(free=50 << 30))
+    tasks = (*pipeline.MG12, "rc24")
+    if case in ("earlier", "complete"):
+        for name, kind, seed in pipeline.slow_schedule(tasks, False):
+            if kind == "csdw" or (case == "earlier" and (name, kind) == ("rc24", "cmd")):
+                continue
+            folder = ctrl / ("slow_8" if name == "rc24" else "slow_2")
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / f"{name}_{kind}_{seed}.done").write_bytes(b"{}")
+    else:
+        (ctrl / "benchmark_train").mkdir(parents=True)
+    queue = SimpleNamespace(env=env, control=ctrl, stop=threading.Event())
+    calls = []
+
+    def copy(command, timeout, stop):
+        tool, operation, src, dest = command
+        assert tool == "nastk" and operation == "cp"
+        assert Path(src).is_absolute() and Path(dest).is_absolute() and dest.endswith(os.sep)
+        calls.append(Path(src).name)
+        (Path(dest) / Path(src).name).write_bytes(Path(src).read_bytes())
+        return 0
+
+    if case == "unset":
+        env.pop("CAF_STAGE_CKPT")
+    if case == "io_hint":
+        import errno
+        is_dir = Path.is_dir
+
+        def unstable(path):
+            if path == ctrl / "benchmark_train":
+                raise OSError(errno.EIO, "hint read failed")
+            return is_dir(path)
+
+        monkeypatch.setattr(Path, "is_dir", unstable)
+    if case == "required":
+        env["CAF_REQUIRE_NASTK"] = "1"
+        monkeypatch.setenv("CAF_REQUIRE_NASTK", "1")
+    monkeypatch.setattr(ckpt_io, "resolve_nastk_bin", lambda: "nastk")
+    monkeypatch.setattr(ckpt_io, "_run_nastk_copy", copy)
+    slow = child_command("caf_vla.train_stage1_slow", ())
+    fast = child_command("caf_vla.train_stage2_fast", ())
+    with pipeline._local_slow_models(queue, {"weight_file_sizes": {pipeline.VLACT: 3}}, tasks=tasks) as enter_fast:
+        if case in ("earlier", "io_hint", "unset"):
+            assert "VLAct.pt" in calls and "CAF_RELOAD_VLACT" not in queue.env
+            return
+        if case != "missing_slow":
+            enter_fast()
+            with ExitStack() as stack:
+                child = cluster._prepare_command_checkpoints(fast, queue.env, queue.stop, stack)
+                assert not ckpt_io.is_nas_path(child["CAF_BASE_VLM"])
+        assert sorted(calls) == (["a.safetensors", "config.json"] if case == "required" else ["a.safetensors"])
+        if case == "mutation":
+            changed = nas / "changed.pt"
+            changed.write_bytes(b"two")
+            os.replace(changed, vlact)
+            with ExitStack() as stack, pytest.raises(RuntimeError, match="VLAct source changed"):
+                cluster._prepare_command_checkpoints(slow, queue.env, queue.stop, stack)
+            assert "VLAct.pt" not in calls
+            return
+        if case == "fallback":
+            monkeypatch.setenv("CAF_LOCAL_CKPT_MAX_GB", "0.000000001")
+        for attempt in range(2):
+            with ExitStack() as stack:
+                child = cluster._prepare_command_checkpoints(slow, queue.env, queue.stop, stack)
+                local = Path(child["CAF_VLACT_CKPT"])
+                assert local.read_bytes() == b"one"
+                if case == "fallback":
+                    assert local == vlact and str(local) in json.loads(child["CAF_DIRECT_INPUTS"])
+                    continue
+                assert not ckpt_io.is_nas_path(local)
+                assert launch_pin(cache_setup.cache, local).is_file()
+                assert calls.count(vlact.resolve().name) == 1
+            assert not launch_pin(cache_setup.cache, local).exists()
+    assert queue.env is env
