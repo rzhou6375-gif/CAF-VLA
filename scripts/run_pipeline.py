@@ -142,7 +142,7 @@ def parse_candidates_spec(spec, single_candidate=None):
 def _norm_portfolio(portfolio):
     if isinstance(portfolio, str):
         return parse_candidates_spec(portfolio)
-    items = tuple(portfolio)
+    items = tuple(dict.fromkeys(portfolio))
     if not items or any(name not in CANDIDATES for name in items):
         raise ValueError(f"Unsupported candidate list: {portfolio!r}")
     return items
@@ -1171,6 +1171,23 @@ class CompletedCommands:
         if self.ready(cmd):
             return
         self.execute(cmd)
+        self._record(cmd)
+
+    def fast_variants(self, commands):
+        variants = getattr(self.execute, "fast_variants", None)
+        if variants is None:
+            for cmd in commands:
+                self(cmd)
+            return
+        pending = []
+        for cmd in commands:
+            check_cli(cmd)
+            if not self.ready(cmd):
+                pending.append(cmd)
+        if pending:
+            variants(pending, self._record)
+
+    def _record(self, cmd):
         record = self.snapshot(cmd)
         if not record:
             raise RuntimeError(f"Missing artifacts from {cmd.module}")
@@ -1764,8 +1781,8 @@ def benchmark_train(r, portfolio, include_csdw, track, sync, run):
     ]
     if not all(run.ready(cmd) for cmd in (*motion_cmds, *post_cmds)):
         _run_feature_pair(r, "motion", run)
+    run.fast_variants(motion_cmds)
     for cmd in motion_cmds:
-        run(cmd)
         outs.extend(command_artifacts(cmd, r.robot))
     with temporary_checkpoint_inputs():
         for cmd in post_cmds:
@@ -3514,6 +3531,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
             need_m42_stage or (not _stage_jobs_verified_fast("kitchen_post_train", post_jobs, post_in_digests))
         )
 
+        pack_fast = args.train_only and not mixed_csdw
         stage2_items = []
         if need_m42_stage or need_post_stage:
             stage2_items.append(
@@ -3552,6 +3570,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
                     MixedJob(
                         stage="kitchen_train",
                         key=k_c,
+                        share_fast_gpu=pack_fast and k_c in ("cmd_fresh", "cmd_stale_trained"),
                         action=cmd_train_jobs[k_c],
                         width=1,
                         inputs_digest=cmd_in_digests[k_c],
@@ -3565,6 +3584,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
                     MixedJob(
                         stage="kitchen_train",
                         key=k_m,
+                        share_fast_gpu=pack_fast,
                         action=fn_m,
                         width=1,
                         inputs_digest=m42_in_digests[k_m],
@@ -3580,6 +3600,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
                     MixedJob(
                         stage="kitchen_post_train",
                         key=k_p,
+                        share_fast_gpu=pack_fast and k_p == "motion_rpred",
                         action=fn_p,
                         width=1,
                         inputs_digest=post_in_digests[k_p],

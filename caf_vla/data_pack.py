@@ -1059,8 +1059,13 @@ class Stage2CachedFastDataset(Dataset):
             cache_bytes = ram.numel() * ram.element_size()
         else:
             return 0
-        free_vram, _ = torch.cuda.mem_get_info(device)
-        if cache_bytes > 40 * 1024**3 or free_vram < cache_bytes + 16 * 1024**3:
+        shared = os.environ.get("CAF_GPU_SHARED") == "1"
+        if cache_bytes > (16 if shared else 40) * 1024**3:
+            return 0
+        free_vram, total_vram = torch.cuda.mem_get_info(device)
+        if shared and total_vram < 70 * 1024**3:
+            return 0
+        if free_vram < cache_bytes + (36 if shared else 16) * 1024**3:
             return 0
         try:
             if mapped is not None:

@@ -387,6 +387,12 @@ class _CondResBlock(nn.Module):
         return x + self.drop(self.fc2(self.drop(F.silu(self.fc1(self.norm(x))))))
 
 
+def _live_mask(num_queries, device=None):
+    mask = torch.ones((1, num_queries, 1), device=device, dtype=torch.float32)
+    mask[:, 1:2, :] = 0.0
+    return mask
+
+
 class AdaLNZeroDecoderBlock(nn.Module):
 
     def __init__(
@@ -502,6 +508,7 @@ class AdaLNZeroDecoderBlock(nn.Module):
         disable_plan_kv_delta: bool = False,
         override_paired_gain: Optional[float] = None,
         override_plan_gain: Optional[float] = None,
+        role_live_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         s1, sc1, g1, s2, sc2, g2, s3, sc3, g3 = self.adaln_proj(cond_emb).chunk(9, dim=-1)
         q_sa = self._modulate(self.norm1(q), s1, sc1)
@@ -529,9 +536,9 @@ class AdaLNZeroDecoderBlock(nn.Module):
                     alpha = torch.sigmoid(self.paired_gain_bias.view(1, 1, -1) + dyn_delta)
                 else:
                     alpha = torch.sigmoid(self.paired_gain_logit).view(1, 1, -1)
-                role_live_mask = torch.ones((1, q_ca.shape[1], 1), device=q_ca.device, dtype=ca_anc.dtype)
-                if q_ca.shape[1] > 1:
-                    role_live_mask[:, 1, :] = 0.0
+                if role_live_mask is None:
+                    role_live_mask = _live_mask(q_ca.shape[1], ca_anc.device)
+                role_live_mask = role_live_mask.to(dtype=ca_anc.dtype)
                 delta_ca = ca_now - ca_anc
                 if self.soft_rms_delta_ca:
                     rms = torch.sqrt(delta_ca.pow(2).mean(dim=-1, keepdim=True) + self.soft_rms_eps**2)
@@ -733,6 +740,7 @@ class FastCompensator(nn.Module):
         want_r0_sa_isolation = self.visual_readout_mode == "regime_split_gated"
         is_regime_split = self.use_wrist_vis and want_r0_sa_isolation
         is_paired = self.use_wrist_vis and self.visual_readout_mode in ("riper_paired", "regime_split_gated")
+        self.register_buffer("role_live_mask", _live_mask(num_queries) if is_regime_split else None, persistent=False)
         if cfg.role_attn_mask or want_r0_sa_isolation:
             rm = torch.zeros((num_queries, num_queries), dtype=torch.bool)
             if cfg.role_attn_mask:
@@ -1086,12 +1094,16 @@ class FastCompensator(nn.Module):
             anc_parts.append(ctx_tokens)
             kv_anc = torch.cat(anc_parts, dim=1)
         q = self.readout_queries.expand(B, -1, -1)
+        sa_mask = self.role_sa_mask
+        if self.training and sa_mask is not None and sa_mask.dtype == torch.bool and not torch.is_autocast_enabled():
+            sa_mask = torch.zeros_like(sa_mask, dtype=q.dtype).masked_fill_(sa_mask, float("-inf"))
         for blk in self.blocks:
             q = blk(
                 q,
                 cond_emb=cond_emb,
                 kv=kv,
-                sa_attn_mask=self.role_sa_mask,
+                sa_attn_mask=sa_mask,
+                role_live_mask=self.role_live_mask,
                 kv_anchor=kv_anc,
                 kv_plan_local=kv_plan_local,
                 plan_key_padding_mask=plan_kpm,
@@ -1257,6 +1269,8 @@ def compute_stage2_fast_loss(
     lambda_g: float = 0.0,
     lambda_z_weight: float = 0.0,
     training_step: Optional[tuple[int, int]] = None,
+    *,
+    _training_checks: Optional[list[torch.Tensor]] = None,
 ) -> Dict[str, torch.Tensor]:
     B = r_target_std.shape[0]
     assert r_target_std.shape == (B, 6), f"Bad r_target_std shape: {tuple(r_target_std.shape)}"
@@ -1345,16 +1359,11 @@ def compute_stage2_fast_loss(
         total = total + float(lambda_g) * loss_grip
     if training_step is not None:
         checks.append(torch.isfinite(total.detach()))
-    valid = torch.stack(checks).tolist()
-    if training_step is not None:
-        finite_loss = valid.pop()
-    assert valid[0], "Invalid w_valid values!"
-    assert valid[1], "Non-finite r_target_std on valid samples!"
-    assert valid[2], "Non-finite z_star on valid samples!"
-    assert len(valid) == 3 or valid[3], "Non-finite g_valid!"
-    if training_step is not None and not finite_loss:
-        ep, step = training_step
-        raise FloatingPointError(f"Non-finite Stage-2 loss at ep={ep} step={step}")
+    if _training_checks is None:
+        _validate_fast_loss(torch.stack(checks).tolist(), training_step)
+    else:
+        assert training_step is not None
+        _training_checks.extend(checks)
     return {
         "loss": total,
         "loss_res": loss_res,
@@ -1364,15 +1373,30 @@ def compute_stage2_fast_loss(
     }
 
 
+def _validate_fast_loss(valid, training_step):
+    if training_step is not None:
+        finite_loss = valid.pop()
+    assert valid[0], "Invalid w_valid values!"
+    assert valid[1], "Non-finite r_target_std on valid samples!"
+    assert valid[2], "Non-finite z_star on valid samples!"
+    assert len(valid) == 3 or valid[3], "Non-finite g_valid!"
+    if training_step is not None and not finite_loss:
+        ep, step = training_step
+        raise FloatingPointError(f"Non-finite Stage-2 loss at ep={ep} step={step}")
+
+
 class ModelEMA:
 
-    def __init__(self, model: nn.Module, decay: float = 0.999, use_warmup: bool = False) -> None:
+    def __init__(self, model: nn.Module, decay: float = 0.999, use_warmup: bool = False, *, fixed_fast=False) -> None:
         self.decay = float(decay)
         self.use_warmup = bool(use_warmup)
         self.update_count: int = 0
         self.shadow = copy.deepcopy(model).eval()
         for p in self.shadow.parameters():
             p.requires_grad_(False)
+        self._fixed = None
+        if fixed_fast:
+            self._fixed = ([p.detach() for p in self.shadow.parameters()], [p.detach() for p in model.parameters()])
 
     @torch.no_grad()
     def update(self, model: nn.Module) -> None:
@@ -1382,6 +1406,11 @@ class ModelEMA:
             if self.use_warmup
             else self.decay
         )
+        if self._fixed is not None:
+            shadow, source = self._fixed
+            torch._foreach_mul_(shadow, d)
+            torch._foreach_add_(shadow, source, alpha=1.0 - d)
+            return
         s_params = [p.data for p in self.shadow.parameters()]
         m_params = [p.data for p in model.parameters()]
         if s_params:

@@ -12,6 +12,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
 from enum import Enum
+from functools import lru_cache
 from pathlib import Path
 
 import h5py
@@ -47,11 +48,16 @@ NORMALIZATION = {
 }
 
 
+@lru_cache(maxsize=8)
+def _imagenet_stats(pid, device):
+    return torch.tensor([IMAGENET_STATS["mean"], IMAGENET_STATS["std"]], device=device, dtype=torch.float32).unbind()
+
+
 def imagenet_normalize(images):
     if images.dtype != torch.uint8 or images.shape[-1] != 3:
         raise ValueError("Expected raw uint8 RGB")
     pixels = images.float() / 255.0
-    mean, std = (pixels.new_tensor(IMAGENET_STATS[k]) for k in ("mean", "std"))
+    mean, std = _imagenet_stats(os.getpid(), pixels.device)
     return ((pixels - mean) / std).movedim(-1, -3)
 
 
@@ -182,25 +188,54 @@ def _training_feature_maps(encoder, rgb, path, device, batch_size=32):
         shared._mmap.close()
 
 
-def _rgb_batches(rgb, batch_size):
-    def read(start):
-        return np.array(rgb[start : start + batch_size], copy=True, order="C")
+def _rgb_slots(rgb, batch_size, device):
+    if torch.device(device).type != "cuda" or not len(rgb):
+        return []
+    shape = (min(batch_size, len(rgb)), *rgb.shape[1:])
+    try:
+        return [torch.empty(shape, dtype=torch.uint8, device="cpu", pin_memory=True)
+                for _ in range(min(2, math.ceil(len(rgb) / batch_size)))]
+    except (MemoryError, RuntimeError):
+        return []
+
+
+def _rgb_batches(rgb, batch_size, device="cpu"):
+    slots = _rgb_slots(rgb, batch_size, device)
+    ready = [None] * len(slots)
+
+    def read(start, slot, event):
+        frames = rgb[start : start + batch_size]
+        if slot is None:
+            return torch.from_numpy(np.array(frames, copy=True, order="C"))
+        if event is not None:
+            event.synchronize()
+        batch = slot[:len(frames)]
+        np.copyto(batch.numpy(), frames, casting="no")
+        return batch
+
+    def submit(start):
+        if not slots:
+            return pool.submit(read, start, None, None)
+        index = (start // batch_size) % len(slots)
+        return pool.submit(read, start, slots[index], ready[index])
 
     with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(read, 0)
+        future = submit(0)
         for start in range(0, len(rgb), batch_size):
-            pixels = future.result()
+            host = future.result()
             if start + batch_size < len(rgb):
-                future = pool.submit(read, start + batch_size)
+                future = submit(start + batch_size)
+            pixels = host.to(device=device, non_blocking=True)
+            if slots and start + 2 * batch_size < len(rgb):
+                ready[(start // batch_size) % len(slots)] = torch.cuda.current_stream(device).record_event()
             yield start, pixels
 
 
 def _fill_feature_maps(encoder, rgb, device, batch_size, cache, storage):
     on_device = torch.is_tensor(cache)
     started = time.perf_counter()
-    with closing(_rgb_batches(rgb, batch_size)) as batches:
-        for start, host_pixels in batches:
-            pixels = _to_device(host_pixels, device)
+    with closing(_rgb_batches(rgb, batch_size, device)) as batches:
+        for start, pixels in batches:
             features = layer4(encoder, pixels)
             cache[start : start + len(pixels)] = features if on_device else features.cpu().numpy()
     if not on_device:
@@ -427,11 +462,17 @@ def anchor_batches(episode_lengths, rng, batch_size=64):
 
 
 def optimizer_step(model, optimizer, loss, grad_clip_norm=GRAD_CLIP_NORM):
-    loss_val = float(loss.detach().item())
-    if not math.isfinite(loss_val):
-        raise FloatingPointError("Non-finite A2C2 loss")
-    loss.backward()
-    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip_norm, error_if_nonfinite=True)
+    try:
+        loss.backward()
+        norm = torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip_norm, error_if_nonfinite=False)
+        loss_val, norm_val = torch.stack([loss.detach(), norm]).tolist()
+        if not math.isfinite(loss_val):
+            raise FloatingPointError("Non-finite A2C2 loss")
+        if not math.isfinite(norm_val):
+            raise RuntimeError("A2C2 gradient norm is non-finite")
+    except Exception:
+        optimizer.zero_grad(set_to_none=True)
+        raise
     optimizer.step()
     return loss_val
 

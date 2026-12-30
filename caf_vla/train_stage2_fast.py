@@ -45,6 +45,7 @@ from caf_vla.fast_compensator import (
     FastCompensator,
     FastCompensatorConfig,
     ModelEMA,
+    _validate_fast_loss,
     compute_stage2_fast_loss,
 )
 from caf_vla.geometry import (
@@ -590,6 +591,31 @@ def _calibrate_tau0_raw_from_cal(
     return tau_by_rob
 
 
+def _backward_fast(model, optimizer, loss, checks, training_step):
+    try:
+        loss.backward()
+        norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=False)
+        valid = torch.stack([*checks, torch.isfinite(norm)]).tolist()
+        finite_grad = valid.pop()
+        _validate_fast_loss(valid, training_step)
+        if not finite_grad:
+            raise RuntimeError("Stage-2 gradient norm is non-finite")
+    except Exception:
+        optimizer.zero_grad(set_to_none=True)
+        raise
+
+
+def _add_grad_stats(stats, paired_params, plan_params):
+    paired = [p.grad for p in paired_params if p.grad is not None]
+    plan = [p.grad for p in plan_params if p.grad is not None]
+    if paired or plan:
+        norms = torch._foreach_norm(paired + plan, 2.0)
+        if paired:
+            stats[5] += torch.stack(norms[:len(paired)]).mean()
+        if plan:
+            stats[6] += torch.stack(norms[len(paired):]).mean()
+
+
 def _apply_history_noise(cond, normalizer, dm_hist_noise_std, zero_pad_n):
     cond = cond.clone()
     hist_4x6 = cond[:, 9:33].view(-1, 4, 6)
@@ -968,7 +994,8 @@ def train_fast_compensator(
     loader = None
     mmap_prefetch = 0
     if preload_ram:
-        torch.set_num_threads(min(4, max(1, torch.get_num_threads())))
+        thread_cap = 2 if os.environ.get("CAF_GPU_SHARED") == "1" else 4
+        torch.set_num_threads(min(thread_cap, max(1, torch.get_num_threads())))
         ds.preload_caches_to_ram(
             shared_ds_u16_t=shared_ds_u16_t, preloaded_plan_chunks=preloaded_plan_chunks
         )
@@ -1203,7 +1230,7 @@ def train_fast_compensator(
         return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog))
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
-    ema = ModelEMA(model, decay=ema_decay, use_warmup=ema_warmup)
+    ema = ModelEMA(model, decay=ema_decay, use_warmup=ema_warmup, fixed_fast=True)
     global_step = 0
     t0 = time.perf_counter()
     eff_stop_epoch = math.ceil(total_steps / steps_per_epoch)
@@ -1409,6 +1436,8 @@ def train_fast_compensator(
                     robot_idx=ridx,
                     obs_step_h=obs_sh,
                 )
+                checks = []
+                training_step = (ep, global_step)
                 losses = compute_stage2_fast_loss(
                     out,
                     r_tar,
@@ -1421,19 +1450,14 @@ def train_fast_compensator(
                     g_valid=g_v,
                     lambda_g=lambda_g,
                     lambda_z_weight=lambda_z_weight,
-                    training_step=(ep, global_step),
+                    training_step=training_step,
+                    _training_checks=checks,
                 )
-                losses["loss"].backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+                _backward_fast(model, optimizer, losses["loss"], checks, training_step)
                 _prev_alpha = None
                 if _use_diag_cache:
                     if _diag_has_blocks:
-                        _ga = [p.grad.detach().norm() for p in _diag_paired_params if p.grad is not None]
-                        _gb = [p.grad.detach().norm() for p in _diag_plan_params if p.grad is not None]
-                        if _ga:
-                            epoch_stats[5] += torch.stack(_ga).mean()
-                        if _gb:
-                            epoch_stats[6] += torch.stack(_gb).mean()
+                        _add_grad_stats(epoch_stats, _diag_paired_params, _diag_plan_params)
                         if _diag_alpha_params:
                             _prev_alpha = torch.stack([p.detach() for p in _diag_alpha_params])
                 elif hasattr(model, "blocks") and len(model.blocks) > 0:

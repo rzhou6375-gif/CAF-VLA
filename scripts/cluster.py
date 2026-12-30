@@ -22,7 +22,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, replace
 from email.utils import parsedate_to_datetime
 from functools import lru_cache
@@ -2484,6 +2484,41 @@ class MixedJob:
     refresh: bool = False
     inputs_digest: object = None
     deps: tuple[tuple[str, str], ...] = ()
+    share_fast_gpu: bool = False
+
+
+def _run_fast_variants(commands, record, dispatch, prepare, partner_env, env, log, stop, lease):
+    sample = next((c for c in commands if "--no_wrist_vis" not in c.args), None)
+    parallel = False
+    if len(commands) > 1 and sample is not None:
+        wrist = ROOT / sample.args[sample.args.index("--deepstack_cache_h5") + 1]
+        try:
+            parallel = wrist.suffix == ".npy" and 0 < wrist.stat().st_size <= (16 << 30)
+        except OSError:
+            pass
+    if not parallel:
+        for cmd in commands:
+            dispatch(cmd)
+            record(cmd)
+        return
+
+    prepare(sample)
+    first = dict(env, CAF_GPU_SHARED="1")
+    second = dict(partner_env(), CAF_GPU_SHARED="1", CAF_JOB_LEASE=env["CAF_JOB_LEASE"])
+    other_log = log.with_suffix(".fast2.log")
+
+    def run(cmd, launch_env, logfile):
+        _run_attempt(cmd, launch_env, logfile, stop, lease)
+        record(cmd)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        for i in range(0, len(commands), 2):
+            other = None
+            if i + 1 < len(commands):
+                other = pool.submit(copy_context().run, run, commands[i + 1], second, other_log)
+            run(commands[i], first, log)
+            if other is not None:
+                other.result()
 
 
 class Queue:
@@ -2709,6 +2744,12 @@ class Queue:
         generation = self.run_uuid or uuid.uuid4().hex
         cond = threading.Condition()
         free_slots = list(range(n_local))
+        packing = (
+            self.env.get("CAF_FAST_PER_GPU") == "2"
+            and all(it.width == 1 for it in items)
+            and any(it.share_fast_gpu for it in items)
+        )
+        shared_slots = {}
         done_ids = set()
         running_ids = set()
         claim_backoff = {}
@@ -2782,14 +2823,38 @@ class Queue:
             del free_slots[:width]
             return block
 
-        def _run_worker(it, alloc):
+        def _reserve(it, drain_gpu):
+            if packing and it.share_fast_gpu:
+                if free_slots:
+                    gpu = free_slots.pop(0)
+                    shared_slots[gpu] = {gpu}
+                    return [gpu], gpu
+                for gpu, slots in shared_slots.items():
+                    if gpu != drain_gpu and len(slots) == 1:
+                        slot = gpu if gpu not in slots else gpu + n_local
+                        slots.add(slot)
+                        return [gpu], slot
+                return None
+            block = _alloc_gpus(it.width)
+            return (block, block[0]) if block else None
+
+        def _return_slots(alloc, slot_id):
+            gpu = alloc[0]
+            if gpu in shared_slots:
+                shared_slots[gpu].remove(slot_id)
+                if shared_slots[gpu]:
+                    return
+                del shared_slots[gpu]
+            free_slots.extend(alloc)
+            free_slots.sort()
+
+        def _run_worker(it, alloc, slot_id):
             nonlocal state_epoch
             ident = (it.stage, it.key)
             folder = self.control / it.stage
             done = folder / f"{it.key}.done"
             lock = folder / f"{it.key}.lock"
             gpu_ids = [self.ids[i] for i in alloc]
-            slot_id = alloc[0]
             alloc_released = False
             reused = _resumed_weights.set({} if reuse_fast else None)
 
@@ -2797,8 +2862,7 @@ class Queue:
                 nonlocal alloc_released, state_epoch
                 with cond:
                     if not alloc_released:
-                        free_slots.extend(alloc)
-                        free_slots.sort()
+                        _return_slots(alloc, slot_id)
                         running_ids.discard(ident)
                         alloc_released = True
                         state_epoch += 1
@@ -2842,6 +2906,8 @@ class Queue:
                         done.unlink(missing_ok=True)
                     inputs_sha = _digest_for(it)
                     env = slot_env(gpu_ids, slot_id, self.env)
+                    if packing and it.share_fast_gpu:
+                        env["CAF_GPU_SHARED"] = "1"
                     env["CAF_JOB_LEASE"] = acquired.identity()
                     log = self.root / "logs" / it.stage / f"{it.key}.log"
                     scope = _job_lease.set(acquired)
@@ -2854,7 +2920,7 @@ class Queue:
                             seen = set()
                         active_anchor = None
 
-                        def dispatch(cmd):
+                        def prepare(cmd):
                             nonlocal active_anchor
                             if group and "--anchor_cache_h5" in cmd.args and "--reference_fast" not in cmd.args:
                                 anchor = cmd.args[cmd.args.index("--anchor_cache_h5") + 1]
@@ -2864,9 +2930,20 @@ class Queue:
                                     seen.clear()
                                     active_anchor = anchor
                                 stage_group_inputs(cmd, ROOT, seen, self.stop)
+
+                        def dispatch(cmd):
+                            prepare(cmd)
                             with wrist_pool.use(cmd, env, ROOT) as launch_env:
                                 return _run_attempt(cmd, launch_env, log, self.stop, acquired)
 
+                        if group and self.env.get("CAF_FAST_PER_GPU") == "2" and all(x.width == 1 for x in items):
+                            def fast_variants(commands, record):
+                                _run_fast_variants(
+                                    commands, record, dispatch, prepare,
+                                    lambda: slot_env(gpu_ids, slot_id + n_local, self.env), env, log, self.stop, acquired,
+                                )
+
+                            dispatch.fast_variants = fast_variants
                         with contextlib.ExitStack() as pins:
                             result = it.action(dispatch)
                     finally:
@@ -2954,6 +3031,7 @@ class Queue:
                 launched = False
                 now_mono = time.monotonic()
                 waiting_pair = None
+                drain_gpu = None
                 for it in pending:
                     if self.stop.is_set():
                         break
@@ -2964,7 +3042,9 @@ class Queue:
                         if now_mono < claim_backoff.get(ident, 0.0):
                             continue
                         n_free = len(free_slots)
-                    if n_free == 0:
+                        if packing and len(running_ids) >= 16:
+                            break
+                    if n_free == 0 and not packing:
                         break
                     try:
                         if not _deps_ready(it):
@@ -2981,7 +3061,12 @@ class Queue:
                             break
                         if it.width != 1:
                             continue
-                    if it.width > n_free:
+                    if packing and not it.share_fast_gpu and n_free == 0:
+                        with cond:
+                            if drain_gpu is None:
+                                drain_gpu = next((gpu for gpu, slots in shared_slots.items() if len(slots) == 1), None)
+                        continue
+                    if it.width > n_free and not packing:
                         if it.stage == "slow_csdw_2" and it.width == 2 and ident not in backfilled:
                             waiting_pair = ident
                             continue
@@ -2991,20 +3076,20 @@ class Queue:
                             continue
                         if waiting_pair is not None and len(free_slots) >= 2:
                             break
-                        alloc = _alloc_gpus(it.width)
-                        if alloc is None:
+                        reservation = _reserve(it, drain_gpu)
+                        if reservation is None:
                             continue
+                        alloc, slot_id = reservation
                         if waiting_pair is not None:
                             backfilled.add(waiting_pair)
                         running_ids.add(ident)
                         state_epoch += 1
-                    t = threading.Thread(target=_run_worker, args=(it, alloc), daemon=False)
+                    t = threading.Thread(target=_run_worker, args=(it, alloc, slot_id), daemon=False)
                     try:
                         t.start()
                     except BaseException:
                         with cond:
-                            free_slots.extend(alloc)
-                            free_slots.sort()
+                            _return_slots(alloc, slot_id)
                             running_ids.discard(ident)
                             state_epoch += 1
                             cond.notify_all()
