@@ -63,11 +63,19 @@ def _file_id(fd):
     return [st.st_dev, st.st_ino, st.st_size]
 
 
+def wrist_capacity(size, env):
+    if size <= _WRIST_MIN or env.get("CAF_FAST_MMAP_PREFETCH", "2").strip() == "0":
+        return 0
+    limit = int(env.get("CAF_WRIST_LOCAL_GIB", "0"))
+    return min(size + (4 << 20), min(176, max(0, limit)) << 30)
+
+
 class WristPool:
     def __init__(self):
         self._guard = threading.Lock()
         self._backing = None
         self._spec = None
+        self._prepared = None
         self._attempted = False
 
     def for_command(self, cmd, env, root):
@@ -88,16 +96,24 @@ class WristPool:
                 if not is_nas_path(path):
                     return env
                 source = _source_id(path)
-                if source[2] <= _WRIST_MIN:
-                    return env
-                capacity = min(source[2] + (4 << 20), min(176, int(limit)) << 30)
+                capacity = wrist_capacity(source[2], env)
                 if capacity <= 0:
                     return env
             except (OSError, ValueError):
                 return env
             with self._guard:
                 if not self._attempted:
-                    self._backing = _reserve_local_features(capacity, headroom=80 << 30)
+                    if capacity >= source[2]:
+                        from caf_vla.ckpt_io import CkptStageError, pin_prepared_wrist
+                        with suppress(OSError, ValueError, CkptStageError):
+                            self._prepared = pin_prepared_wrist(path)
+                            if self._prepared is not None:
+                                self._spec = json.dumps([str(self._prepared), source, _source_id(self._prepared)])
+                    if self._spec is None:
+                        if self._prepared is not None:
+                            self.close()
+                            self._prepared = None
+                        self._backing = _reserve_local_features(capacity, headroom=80 << 30)
                     if self._backing is not None:
                         try:
                             fd = self._backing.fileno()
@@ -106,10 +122,18 @@ class WristPool:
                             self.close()
                     self._attempted = True
                     with suppress(OSError, ValueError):
-                        print(f"[PERF] phase=wrist_reservation bytes={capacity if self._spec else 0}", flush=True)
+                        if self._prepared is not None:
+                            print(f"[PERF] phase=wrist_prepared_hit bytes={source[2]}", flush=True)
+                        else:
+                            print(f"[PERF] phase=wrist_reservation bytes={capacity if self._spec else 0}", flush=True)
+        if self._prepared is not None:
+            return dict(env, CAF_PREPARED_WRIST=self._spec)
         return dict(env, CAF_WRIST_BACKING=self._spec) if self._spec else env
 
     def close(self):
+        if self._prepared is not None:
+            from caf_vla.ckpt_io import unpin_ckpt_for_pid
+            unpin_ckpt_for_pid(self._prepared)
         if self._backing is not None:
             with suppress(OSError):
                 self._backing.close()
@@ -177,6 +201,14 @@ def mapped_wrist(path):
     spec = os.environ.get(_WRIST_ENV)
     before = None
     path = Path(path)
+    prepared = os.environ.get("CAF_PREPARED_WRIST")
+    if prepared:
+        with suppress(OSError, ValueError, TypeError, EOFError):
+            local, source, snapshot = json.loads(prepared)
+            if _source_id(path) == source and _source_id(Path(local)) == snapshot:
+                array = np.load(local, mmap_mode="r", allow_pickle=False)
+                if _source_id(Path(local)) == snapshot and _source_id(path) == source:
+                    return array, None
     if spec:
         with suppress(OSError):
             before = _source_id(path)

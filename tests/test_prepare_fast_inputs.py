@@ -1,0 +1,194 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from caf_vla import ckpt_io, local_features as lf
+from scripts import prepare_fast_inputs as prep
+
+
+TAG = "h100_f8d9769377a6404e8dabfe747e2d59c5_w8p8_retry1"
+
+
+@pytest.fixture
+def offline(tmp_path, monkeypatch):
+    nas = tmp_path / "nas"
+    root = nas / "work_h100"
+    data = root / "baselines_data"
+    run = nas / f"work_h100_{TAG}" / "baselines_work" / TAG
+    (run / "packs").mkdir(parents=True)
+    for f in [data / prep.QWEN / "model.safetensors", data / prep.VLACT, data / prep.RESNET]:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"input")
+    (run / "contract.json").write_text(json.dumps({"data_dir": str(data.resolve())}))
+    wrist = run / "features" / "rc24" / "motion_42" / "wrist.npy"
+    wrist.parent.mkdir(parents=True)
+    monkeypatch.setenv("WORK_ROOT", str(root))
+    monkeypatch.delenv("BASELINE_DATA_DIR", raising=False)
+    monkeypatch.setenv("CAF_NAS_PREFIXES", str(nas))
+    monkeypatch.setenv("CAF_LOCAL_CKPT_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("CAF_LOCAL_FAST_TRAIN", "1")
+    monkeypatch.setenv("CAF_WRIST_LOCAL_GIB", "164")
+    monkeypatch.setenv("CAF_STAGE_CKPT", "auto")
+    monkeypatch.setattr(ckpt_io, "resolve_nastk_bin", lambda: None)
+    monkeypatch.setattr(ckpt_io.shutil, "disk_usage", lambda _: SimpleNamespace(free=450 << 30))
+    monkeypatch.setattr(lf, "_WRIST_MIN", 1)
+    monkeypatch.setattr(prep, "_local_disk", lambda fd: True)
+    monkeypatch.setattr(prep, "_available_bytes", lambda fd: 450 << 30)
+    return root, data, wrist
+
+
+def publish(path):
+    np.save(path, np.arange(96, dtype=np.uint16).reshape(6, 2, 8))
+    path.with_suffix(".json").write_text(json.dumps({"complete": True, "target_type": "motion"}))
+
+
+def launch(path):
+    cmd = SimpleNamespace(module="caf_vla.train_stage2_fast",
+                          args=("--preload_ram", "--deepstack_cache_h5", str(path)))
+    pool = lf.WristPool()
+    return pool, pool.for_command(cmd, dict(os.environ), path.parent)
+
+
+def test_unpublished_wrist_keeps_models_and_no_fake_cache(offline, monkeypatch):
+    root, data, path = offline
+    prep.prepare(root, TAG)
+    assert not path.exists()
+    monkeypatch.setattr(ckpt_io, "_copy_one_file", lambda *a, **k: pytest.fail("second weight copy"))
+    for name in [prep.QWEN, prep.VLACT, prep.RESNET]:
+        assert not ckpt_io.is_nas_path(ckpt_io.stage_ckpt_for_load(data / name))
+
+
+def test_bundle_takes_priority(offline, monkeypatch):
+    root, data, path = offline
+    bundle = data / "prepared_slow_v1" / prep.QWEN
+    bundle.mkdir(parents=True)
+    (bundle / "model.safetensors").write_bytes(b"merged")
+    monkeypatch.setattr(prep, "verified_bundle", lambda _: (bundle, {}))
+    prep.prepare(root, TAG)
+    cached = ckpt_io.stage_ckpt_for_load(bundle)
+    assert (cached / "model.safetensors").read_bytes() == b"merged"
+    assert not list(cached.parent.parent.glob("steps*"))
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux local file handoff")
+@pytest.mark.parametrize("changed", ["none", "input", "local", "missing", "busy"])
+def test_wrist_lifetime_and_never_recopy_in_training(offline, monkeypatch, changed):
+    root, data, path = offline
+    publish(path)
+    prep.prepare(root, TAG)
+    local = ckpt_io.stage_ckpt_for_load(path)
+    ckpt_io.unpin_ckpt_for_pid(local)
+    monkeypatch.setattr(ckpt_io, "_copy_one_file", lambda *a, **k: pytest.fail("unexpected copy"))
+    prep.prepare(root, TAG)
+    ckpt_io.unpin_ckpt_for_pid(local)
+    if changed in ("input", "local"):
+        other = root / "other.npy"
+        np.save(other, np.zeros((6, 2, 8), dtype=np.uint16))
+        other.replace(path if changed == "input" else local)
+    if changed == "missing":
+        local.unlink()
+    if changed == "busy":
+        from contextlib import contextmanager
+
+        @contextmanager
+        def busy(lock, *, nonblocking):
+            assert nonblocking
+            yield False
+        monkeypatch.setattr(ckpt_io, "_key_lock", busy)
+    monkeypatch.setattr(lf, "_reserve_local_features", lambda *a, **kw: None)
+    pool, env = launch(path)
+    try:
+        if changed != "none":
+            assert "CAF_PREPARED_WRIST" not in env
+            return
+        assert lf._WRIST_ENV not in env
+        monkeypatch.setenv("CAF_PREPARED_WRIST", env["CAF_PREPARED_WRIST"])
+        array, rows = lf.mapped_wrist(path)
+        assert rows is None and array.mode == "r" and Path(array.filename) == local
+        np.testing.assert_array_equal(array, np.load(path))
+        assert list((ckpt_io._local_cache_root() / "meta").glob(f"*.pid.{os.getpid()}"))
+        replacement = root / "replacement.npy"
+        np.save(replacement, np.zeros_like(array))
+        replacement.replace(path)
+        current, _ = lf.mapped_wrist(path)
+        assert Path(current.filename) == path and not current.any()
+    finally:
+        pool.close()
+    assert not ckpt_io.unpin_ckpt_for_pid(local)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux separate CLI")
+def test_two_process_handoff(offline, monkeypatch):
+    root, data, path = offline
+    publish(path)
+    project = Path(__file__).resolve().parents[1]
+    setup = """
+import runpy
+from caf_vla import ckpt_io, local_features
+ckpt_io.resolve_nastk_bin = lambda: None
+local_features._local_disk = lambda fd: True
+local_features._available_bytes = lambda fd: 450 << 30
+local_features._WRIST_MIN = 1
+runpy.run_module("scripts.prepare_fast_inputs", run_name="__main__")
+"""
+    subprocess.run([sys.executable, "-B", "-c", setup, "--resume-run", TAG],
+                   cwd=project, check=True, timeout=30)
+    monkeypatch.setattr(ckpt_io, "_copy_one_file", lambda *a, **kw: pytest.fail("weight restaging"))
+    assert not ckpt_io.is_nas_path(ckpt_io.stage_ckpt_for_load(data / prep.QWEN))
+    monkeypatch.setattr(lf, "_reserve_local_features", lambda *a, **kw: pytest.fail("double reservation"))
+    pool, env = launch(path)
+    code = """
+import sys
+from pathlib import Path
+import numpy as np
+from caf_vla.local_features import mapped_wrist
+source = Path(sys.argv[1])
+arr, rows = mapped_wrist(source)
+assert rows is None and Path(arr.filename) != source and arr.mode == "r"
+np.testing.assert_array_equal(arr, np.load(source))
+"""
+    try:
+        subprocess.run([sys.executable, "-B", "-c", code, str(path)],
+                       cwd=project, env=env, check=True, timeout=30)
+    finally:
+        pool.close()
+
+@pytest.mark.parametrize("why", ["disabled", "small_limit", "low_space", "off", "pending"])
+def test_skips_unusable_full_copy(offline, monkeypatch, why):
+    root, data, path = offline
+    publish(path)
+    if why == "pending":
+        monkeypatch.setenv("CAF_STAGE_RESUME", "1")
+    else:
+        (path.parents[3] / "cluster_queue" / "benchmark_train").mkdir(parents=True)
+    if why == "off":
+        monkeypatch.setenv("CAF_FAST_MMAP_PREFETCH", "0")
+    if why == "disabled":
+        monkeypatch.setenv("CAF_WRIST_LOCAL_GIB", "0")
+    if why == "small_limit":
+        monkeypatch.setattr(prep, "wrist_capacity", lambda size, env: size - 1)
+    if why == "low_space":
+        monkeypatch.setattr(prep, "_available_bytes", lambda fd: 30 << 30)
+    staged = []
+    monkeypatch.setattr(prep, "stage_ckpt_for_load", lambda p, **kw: staged.append(p))
+    prep.prepare(root, TAG)
+    assert path not in staged
+    assert (data / prep.VLACT in staged) == (why == "pending")
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux wrist staging")
+def test_prepare_can_rebuild_a_missing_copy(offline):
+    root, data, source = offline
+    publish(source)
+    prep.prepare(root, TAG)
+    local = ckpt_io.pin_prepared_wrist(source)
+    assert local and ckpt_io.unpin_ckpt_for_pid(local)
+    local.unlink()
+    prep.prepare(root, TAG)
+    assert local.read_bytes() == source.read_bytes()

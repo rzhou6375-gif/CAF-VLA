@@ -832,6 +832,7 @@ def _stage(
     is_dir, files = _collect_files(src_in)
     prepare_resume = prepare_resume and is_dir and src_real.name.startswith(".resume-")
     prepared_vlm = is_dir and src_real.parent.name == "prepared_slow_v1" and src_real.name == "Qwen3-VL-4B-Instruct"
+    snapshot_required = prepare_resume or prepared_vlm or (not is_dir and src_in.name == "wrist.npy")
     on_nas = (
         is_nas_path(src_in)
         or is_nas_path(src_real)
@@ -902,7 +903,7 @@ def _stage(
                         for r in manifest_rows
                     )
                 )
-                if files_ok and (prepare_resume or prepared_vlm):
+                if files_ok and snapshot_required:
                     snapshot = ready_doc.get("staged_files")
                     files_ok = isinstance(snapshot, dict) and snapshot == _snapshot_staged_resume(target_dir, manifest_rows)
             except (CkptStageError, OSError, ValueError, TypeError, AttributeError):
@@ -1063,7 +1064,7 @@ def _stage(
                 "files": manifest_rows,
                 "staged_ts": time.time(),
             }
-            if prepare_resume or prepared_vlm:
+            if snapshot_required:
                 ready_doc["staged_files"] = _snapshot_staged_resume(target_dir, manifest_rows)
             _check_stop(stop)
             if temporary is not None:
@@ -1266,6 +1267,31 @@ def reject_staged_resume(path: Path, source: Path) -> None:
             raise CkptStageError(f"Local resume entry does not match source: {path}")
         if not rejected_already:
             os.replace(ready, rejected)
+
+
+def pin_prepared_wrist(source):
+    root = _local_cache_root()
+    source = Path(source)
+    if source.name != "wrist.npy" or not (root / "meta").is_dir():
+        return None
+    _, files = _collect_files(source)
+    real = source.resolve(strict=True)
+    manifest = _source_manifest(files)
+    key = _source_cache_key(real, False, manifest)
+    entry = _cache_entry(root, real, key)
+    meta = root / "meta"
+    ready = meta / f"{key}.ready.json"
+    if not ready.is_file() or ready.is_symlink():
+        return None
+    with _key_lock(root / ".locks" / f"{key}.lock", nonblocking=True) as acquired:
+        if not acquired or (meta / f"{key}.rejected.json").exists():
+            return None
+        doc = json.loads(ready.read_text(encoding="utf-8"))
+        if (not isinstance(doc, dict) or doc.get("key") != key or doc.get("files") != manifest
+                or doc.get("staged_files") != _snapshot_staged_resume(entry, manifest)):
+            return None
+        _pin_entry_for_pid(meta, key)
+        return entry / source.name
 
 
 def unpin_ckpt_for_pid(path: Union[str, Path]) -> bool:
