@@ -837,6 +837,24 @@ def failure_archive(directory, published_only=False):
     return target
 
 
+def matches_resume_data(saved, data, run):
+    if saved == str(data):
+        return True
+    target = re.fullmatch(r"/mnt/bn/bi-nas/([^/]+)/Data/Research/ZHOURU1/work_h100/baselines_data", str(data))
+    if not target or target[1] in (".", ".."):
+        return False
+    original = f"/mnt/bn/pistis/{target[1]}/DATASET/ZHOURU1/work_h100/baselines_data"
+    expected = data.parent.with_name(f"work_h100_{run.name}") / "baselines_work" / run.name
+    return saved == original and run == expected
+
+
+def _relocated_output(path):
+    root = os.environ.get("_CAF_RELOCATED_RUN")
+    return bool(root and os.environ.get("CAF_FAST_VERIFY", "1") == "1"
+                and os.environ.get("CAF_RESUME_INPUTS") == "1"
+                and Path(path).is_relative_to(root))
+
+
 def slow_checkpoint_sha(path, record=None):
     path = Path(path)
     if os.environ.get("CAF_FAST_VERIFY", "1") == "1" and path.suffix == ".pt":
@@ -851,7 +869,7 @@ def slow_checkpoint_sha(path, record=None):
             st = path.stat()
             if (record.get("final_ckpt_name") == path.name
                     and record.get("final_ckpt_size") == st.st_size > 0
-                    and record.get("final_ckpt_mtime_ns") == st.st_mtime_ns
+                    and (record.get("final_ckpt_mtime_ns") == st.st_mtime_ns or _relocated_output(path))
                     and isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest)):
                 return digest
     return sha256_file(path)
@@ -2187,13 +2205,18 @@ def output_sizes(root, paths):
 
 
 def _result_digest(path):
+    if path.suffix != ".pt":
+        return sha256_file(path)
+    from caf_vla.ckpt_io import _stat_sig, saved_result_sha
+
     previous = _resumed_weights.get()
-    if previous and path in previous:
-        signature, digest = previous[path]
-        st = path.stat()
-        if signature == (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns):
-            return digest
-    return sha256_file(path)
+    signature = _stat_sig(path)
+    if previous and path in previous and previous[path][0] == signature:
+        return previous[path][1]
+    digest = saved_result_sha(path, signature) or sha256_file(path)
+    if previous is not None:
+        previous[path] = (signature, digest)
+    return digest
 
 
 def output_shas(root, paths):
@@ -2235,9 +2258,9 @@ def verify_job_outputs(done, expected_contract=None, inputs_sha=None, *, raise_o
                     return False
                 if (published is not None and rel.startswith("results/") and rel.endswith(".pt")
                         and re.fullmatch("[a-f0-9]{64}", expected_sha)
-                        and max((st := (root / rel).stat()).st_mtime_ns, st.st_ctime_ns) <= published):
+                        and (_relocated_output(root) or max((st := (root / rel).stat()).st_mtime_ns, st.st_ctime_ns) <= published)):
                     continue
-                actual_sha = slow_checkpoint_sha(root / rel) if rel.startswith("slow/") else sha256_file(root / rel)
+                actual_sha = slow_checkpoint_sha(root / rel) if rel.startswith("slow/") else _result_digest(root / rel)
                 if actual_sha != expected_sha:
                     return False
                 if rel.startswith("slow/") and rel.endswith(".pt"):
@@ -2759,7 +2782,7 @@ class Queue:
 
         def _ext_dep_done(st, k):
             done = self.control / st / f"{k}.done"
-            return done.is_file() and verify_job_outputs(done, self.contract_sha, raise_on_io=True)
+            return done.is_file() and verify_job_outputs(done, self.contract_sha, raise_on_io=True, reuse_fast=reuse_fast)
 
         def _deps_ready(it):
             with cond:
@@ -2773,7 +2796,9 @@ class Queue:
             return True
 
         reuse_fast = (self.env.get("CAF_LOCAL_FAST_TRAIN") == "1"
-                      and self.env.get("CAF_RESUME_PREBUILT") == "1")
+                      and self.env.get("CAF_FAST_VERIFY", "1") == "1"
+                      and (self.env.get("CAF_RESUME_PREBUILT") == "1"
+                           or self.env.get("CAF_FRESH_INPUTS") == "1"))
 
         def _check_completed(it):
             done = self.control / it.stage / f"{it.key}.done"

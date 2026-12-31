@@ -94,13 +94,18 @@ def directory(data):
     return data / "prepared_slow_v1" / QWEN
 
 
-def verified_bundle(data):
+def verified_bundle(data, *, relocated=False):
     out = directory(data)
     try:
         receipt = _read_json(out / "READY.json")
     except FileNotFoundError:
         return None
     cert = _read_json(CERT)
+    if relocated and receipt["certificate"] == cert:
+        if (all((out / name).stat().st_size == row[0] for name, row in cert["files"].items())
+                and (data / VLACT).stat().st_size == cert["vlact_bytes"]):
+            return out, cert
+        raise ValueError("Incomplete relocated Slow backbone")
     if (receipt["certificate"] != cert or _stats(out, cert["files"]) != receipt["outputs"]
             or _stats(data, [VLACT, *(f"{QWEN}/{name}" for name in cert["files"])]) != receipt["sources"]):
         raise ValueError("The prepared Slow backbone or its source has changed")

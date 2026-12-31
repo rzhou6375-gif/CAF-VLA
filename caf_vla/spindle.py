@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import argparse
 import gc
+import io
 import json
 import os
-import uuid
 from collections import defaultdict, deque
 from pathlib import Path
 
@@ -13,7 +13,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from caf_vla.ckpt_io import stage_ckpt_for_load
+from caf_vla.ckpt_io import save_result_checkpoint, stage_ckpt_for_load
 from caf_vla.geometry import so3_log_torch
 from caf_vla.precision import enforce_strict_fp32_no_tf32
 
@@ -151,7 +151,8 @@ class Spindle(nn.Module):
 
     @classmethod
     def load(cls, path, robot, slow_sha, device, *, forbid_smoke=True, expected_mode=None):
-        payload = torch.load(stage_ckpt_for_load(path), map_location="cpu", weights_only=True)
+        source = path if isinstance(path, io.BytesIO) else stage_ckpt_for_load(path)
+        payload = torch.load(source, map_location="cpu", weights_only=True)
         if payload.get("smoke_run") is not (not forbid_smoke):
             raise PermissionError("Smoke identity mismatch for SPINDLE calibration")
         if payload["robot"] != robot or slow_sha not in payload["slow_hashes"] or not payload["final"]:
@@ -356,7 +357,7 @@ def main():
                     previous = (pack, ckpt)
                     stats = json.loads(resolve_stats_path(pack, args.fit_stats_file).read_text())
                     sb = resolve_stats_bundle(stats, expected_manifest_sha256=manifest["manifest_sha256"])
-                    digest = slow_checkpoint_sha(stage_ckpt_for_load(ckpt))
+                    digest = slow_checkpoint_sha(ckpt)
                     if digest not in hashes:
                         hashes.append(digest)
                     wrapper = load_slow_wrapper_from_ckpt(
@@ -418,8 +419,7 @@ def main():
             model = train_spindle(episodes, dev, smoke=args.smoke)
             calib_mode = "online_split_a"
         path = args.output_dir / f"{robot}.pt"
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
-        torch.save(
+        save_result_checkpoint(
             dict(
                 model=model.state_dict(),
                 final=True,
@@ -430,9 +430,8 @@ def main():
                 calibration_split="A" if robot == "PandaOmron" else "mg",
                 smoke_run=args.smoke,
             ),
-            tmp,
+            path,
         )
-        tmp.replace(path)
 
 
 if __name__ == "__main__":

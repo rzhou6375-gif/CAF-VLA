@@ -38,6 +38,9 @@ from scripts.cluster import (
     _lease_guard,
     _owns_inode,
     _resolve_results_repo,
+    _relocated_output,
+    matches_resume_data,
+    _result_digest,
     _resumed_weights,
     _retry_control_io,
     check_cli,
@@ -723,7 +726,7 @@ def _companion_paths(kind, folder):
 
 def _fast_ckpt_sha256(path):
     p = Path(path)
-    return slow_checkpoint_sha(p) if p.parent.name == "checkpoints" else sha256_file(p)
+    return slow_checkpoint_sha(p) if p.parent.name == "checkpoints" else _result_digest(p)
 
 
 def _weight_sha_or_archived(path):
@@ -1122,17 +1125,22 @@ class CompletedCommands:
             if not info.st_size:
                 return None
             rk = self._rel_key(path)
+            if reuse is not None and path.suffix in (".npy", ".h5") and _relocated_output(path):
+                prior = reuse[0].get(rk)
+                if isinstance(prior, list) and len(prior) == 2 and prior[0] == info.st_size and type(prior[1]) is int:
+                    result[rk] = prior
+                    continue
             if reuse is not None and path.suffix == ".pt":
                 saved, published, pending = reuse
                 prior = saved.get(rk)
                 if (isinstance(prior, list) and len(prior) == 2 and prior[0] == info.st_size
                         and isinstance(prior[1], str) and re.fullmatch("[a-f0-9]{64}", prior[1])
-                        and max(info.st_mtime_ns, info.st_ctime_ns) <= published):
+                        and (_relocated_output(path) or max(info.st_mtime_ns, info.st_ctime_ns) <= published)):
                     pending[path] = ((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns), prior[1])
                     result[rk] = prior
                     continue
             if path.suffix in (".json", ".jsonl", ".pt"):
-                result[rk] = [info.st_size, sha256_file(path)]
+                result[rk] = [info.st_size, _fast_ckpt_sha256(path)]
             else:
                 result[rk] = [info.st_size, info.st_mtime_ns]
         for path in inputs_list:
@@ -1157,9 +1165,14 @@ class CompletedCommands:
 
     def ready(self, cmd):
         stamp = self.stamp(cmd)
-        if cmd.module not in ("caf_vla.train_stage2_fast", "caf_vla.a2c2_adapter"):
+        moved = _relocated_output(self.root)
+        if cmd.module not in ("caf_vla.train_stage2_fast", "caf_vla.a2c2_adapter") and not (
+            moved and cmd.module == "caf_vla.cache_builder"
+        ):
             return stamp.is_file() and (record := self.snapshot(cmd)) is not None and record == read_json(stamp)
         previous = _resumed_weights.get()
+        if previous is None and moved:
+            previous = {}
         try:
             saved = read_json(stamp)
             if not isinstance(saved, dict):
@@ -1176,9 +1189,9 @@ class CompletedCommands:
         return True
 
     def __call__(self, cmd):
-        check_cli(cmd)
         if self.ready(cmd):
             return
+        check_cli(cmd)
         self.execute(cmd)
         self._record(cmd)
 
@@ -1190,8 +1203,8 @@ class CompletedCommands:
             return
         pending = []
         for cmd in commands:
-            check_cli(cmd)
             if not self.ready(cmd):
+                check_cli(cmd)
                 pending.append(cmd)
         if pending:
             variants(pending, self._record)
@@ -1732,10 +1745,13 @@ def benchmark_train(r, portfolio, include_csdw, track, sync, run):
     a2_cmd = r.a2c2(peak=True)
     cmd_fresh_train = r.fast(primary_cand, 42, r.out / "cmd_fresh", kind="cmd")
     cmd_stale_train = r.fast(primary_cand, 42, r.out / "cmd_stale_trained", kind="cmd", feedback_mode="stale")
-    if not (run.ready(a2_cmd) and run.ready(cmd_fresh_train) and run.ready(cmd_stale_train)):
-        _run_feature_pair(r, "cmd", run, wrist=not (run.ready(cmd_fresh_train) and run.ready(cmd_stale_train)))
-    run(a2_cmd)
-    run.fast_variants((cmd_fresh_train, cmd_stale_train))
+    need_a2 = not run.ready(a2_cmd)
+    pending_cmd = [cmd for cmd in (cmd_fresh_train, cmd_stale_train) if not run.ready(cmd)]
+    if need_a2 or pending_cmd:
+        _run_feature_pair(r, "cmd", run, wrist=bool(pending_cmd))
+    if need_a2:
+        run(a2_cmd)
+    run.fast_variants(pending_cmd)
     sync.archive(r.out / "a2c2")
     sync.archive(r.out / "cmd_fresh")
     sync.archive(r.out / "cmd_stale_trained")
@@ -2161,7 +2177,7 @@ def summarize(
             validate_trials(row, names, pool, kind, exp_model_seed, name, winner=primary_cand, eval_seed=ev_seed)
             if expected_ckpt is not None and expected_ckpt.is_file():
                 row_sha = str(row.get("fast_ckpt_sha256") or "")
-                if not re.fullmatch("[a-f0-9]{64}", row_sha) or row_sha != sha256_file(expected_ckpt):
+                if not re.fullmatch("[a-f0-9]{64}", row_sha) or row_sha != _fast_ckpt_sha256(expected_ckpt):
                     raise ValueError(f"Fast checkpoint SHA mismatch for {task}/{name}")
             method = tables.setdefault(suite, {}).setdefault(name, {})
             for episode in row["episodes"]:
@@ -2197,7 +2213,7 @@ def summarize(
                 validate_trials(row, names, dev_pool, "caf_vla", 42, name, winner=primary_cand, eval_seed=42)
                 if expected_ckpt.is_file():
                     row_sha = str(row.get("fast_ckpt_sha256") or "")
-                    if not re.fullmatch("[a-f0-9]{64}", row_sha) or row_sha != sha256_file(expected_ckpt):
+                    if not re.fullmatch("[a-f0-9]{64}", row_sha) or row_sha != _fast_ckpt_sha256(expected_ckpt):
                         raise ValueError(f"Fast checkpoint SHA mismatch for {task}/dev_cand/{name}")
                 d_method = dev_tables.setdefault(suite, {}).setdefault(cname, {})
                 for episode in row["episodes"]:
@@ -2420,7 +2436,8 @@ def _prepare_local_models(queue, provenance, wave, tasks):
     if (original.get("CAF_LOCAL_FAST_TRAIN") == "1"
             and (original.get("CAF_FRESH_INPUTS") == "1" or original.get("CAF_RESUME_INPUTS") == "1")
             and qwen.name == QWEN and vlact == qwen.parent / VLACT):
-        bundle = verified_bundle(qwen.parent)
+        bundle = (verified_bundle(qwen.parent, relocated=True) if original.get("_CAF_RELOCATED_RUN")
+                  else verified_bundle(qwen.parent))
     defer = (original.get("CAF_RESUME_PREBUILT") == "1"
              and original.get("CAF_LOCAL_FAST_TRAIN") == "1"
              and _checkpoint_staging_enabled(original) and _fast_resume_hint(queue.control, tasks))
@@ -5142,6 +5159,7 @@ def _join_with_asset_prefetch(queue, data, rank, total_nodes, *, prefetch, **kwa
 
 
 def main(argv=None):
+    os.environ.pop("_CAF_RELOCATED_RUN", None)
     args = parse_args(argv)
     fast_assets = args.offline_assets and os.environ.get("CAF_FAST_VERIFY", "1").strip() == "1"
     verification_options = {"fast_verify": True} if fast_assets else {}
@@ -5291,6 +5309,11 @@ def main(argv=None):
                 )
                 raise ValueError(msg)
         contract = saved_c
+        if (resume_prebuilt and fast_assets and str(data) != saved_c.get("data_dir")
+                and matches_resume_data(saved_c.get("data_dir"), data, root)):
+            os.environ["_CAF_RELOCATED_RUN"] = str(root)
+            queue.env["_CAF_RELOCATED_RUN"] = str(root)
+            print("[RESUME] Reusing original completion records after storage migration", flush=True)
     base_contract_sha = hashlib.sha256(json.dumps(contract, sort_keys=True).encode()).hexdigest()
     queue.contract_sha = base_contract_sha
     control = queue.control

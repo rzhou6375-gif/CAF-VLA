@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
+import io
 import json
 import math
 import os
@@ -21,7 +22,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from caf_vla.ckpt_io import prepared_fast_input, stage_ckpt_for_load
+from caf_vla.ckpt_io import save_result_checkpoint, prepared_fast_input, stage_ckpt_for_load
 from caf_vla.local_features import _reserve_local_features
 from caf_vla.data_pack import context_rows, resident_context, read_manifest, MIMICGEN_CLEAN_INSTRUCTIONS, load_rgb_frames, resolve_stats_path
 from caf_vla.geometry import resolve_stats_bundle
@@ -96,9 +97,13 @@ def frozen_encoder(device):
     weight = ResNet18_Weights.IMAGENET1K_V1
     asset = Path("DATA") / Path(weight.url).name
     local = stage_ckpt_for_load(os.environ.get("CAF_RESNET18_CKPT") or asset)
-    if not _preverified_resnet() and not hashlib.sha256(local.read_bytes()).hexdigest().startswith("f37072fd"):
-        raise ValueError("Expected ResNet18 IMAGENET1K_V1")
-    state = torch.load(local, map_location="cpu", weights_only=True)
+    source = local
+    if not _preverified_resnet():
+        data = local.read_bytes()
+        if not hashlib.sha256(data).hexdigest().startswith("f37072fd"):
+            raise ValueError("Expected ResNet18 IMAGENET1K_V1")
+        source = io.BytesIO(data)
+    state = torch.load(source, map_location="cpu", weights_only=True)
     backbone = resnet18(weights=None, norm_layer=FrozenBatchNorm2d)
     backbone.load_state_dict(state)
     encoder = IntermediateLayerGetter(backbone, return_layers={"layer4": "features"})
@@ -422,7 +427,8 @@ class A2C2Adapter(nn.Module):
     @classmethod
     def load(cls, path, manifest_sha, slow_sha, device, *, num_inference_timesteps,
              forbid_smoke=True, require_final=True):
-        record = torch.load(stage_ckpt_for_load(path), map_location="cpu", weights_only=True)
+        source = path if isinstance(path, io.BytesIO) else stage_ckpt_for_load(path)
+        record = torch.load(source, map_location="cpu", weights_only=True)
         if record.get("smoke_run") is not (not forbid_smoke):
             raise PermissionError("A2C2 smoke identity mismatch")
         if require_final and (
@@ -657,8 +663,7 @@ def main():
                     n_log = 0
                 if step in milestones:
                     j = milestones.index(step)
-                    tmp = out / f".checkpoint.{os.getpid()}.{uuid.uuid4().hex}.tmp"
-                    torch.save(
+                    save_result_checkpoint(
                         dict(
                             model=model.state_dict(),
                             seed=42,
@@ -672,9 +677,8 @@ def main():
                             smoke_run=args.smoke,
                             slow_ckpt_sha256=slow_sha,
                         ),
-                        tmp,
+                        out / ("final.pt" if step == steps else f"peak_{j}.pt"),
                     )
-                    tmp.replace(out / ("final.pt" if step == steps else f"peak_{j}.pt"))
         finally:
             samples.close()
             wb.finish()

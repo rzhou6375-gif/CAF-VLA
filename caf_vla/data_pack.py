@@ -285,6 +285,19 @@ def _prebuilt_training_inputs():
             and os.environ.get("CAF_FRESH_INPUTS") == "1")
 
 
+def _csdw_trajectory_digest(fit_path, manifest):
+    from caf_vla.build_pack import verified_trajectory_sha256
+
+    if _prebuilt_training_inputs():
+        return manifest["trajectory_sha256"]
+    if (os.environ.get("CAF_LOCAL_FAST_TRAIN") == "1"
+            and os.environ.get("CAF_RESUME_PREBUILT") == "1"
+            and os.environ.get("CAF_RESUME_INPUTS") == "1"
+            and torch.distributed.is_initialized() and torch.distributed.get_rank() != 0):
+        return manifest["trajectory_sha256"]
+    return verified_trajectory_sha256(fit_path.parent, manifest)
+
+
 def read_manifest(pack_dir):
     manifest = json.loads((Path(pack_dir) / "manifest.json").read_text(encoding="utf-8"))
     if not _prebuilt_training_inputs() and (
@@ -371,7 +384,6 @@ class MimicGenStage1Dataset(Dataset):
         self._h5_pid: Optional[int] = None
         self._lowdim_cache: Optional[Dict[str, Dict[str, np.ndarray]]] = None
         self._lowdim_cache_key: Optional[tuple] = None
-        self._lowdim_cache_pid: Optional[int] = None
         self._enable_lowdim_cache: bool = (
             os.environ.get("CAF_SLOW_LOWDIM_CACHE", "0").strip().lower() in ("1", "true", "yes", "on")
         )
@@ -406,21 +418,19 @@ class MimicGenStage1Dataset(Dataset):
         if self.use_csdw_weights:
             assert self.target_type == "cmd", "CSDW baseline strictly applies to target_type='cmd'!"
             from caf_vla.baselines import load_csdw_weights
-            from caf_vla.build_pack import verified_trajectory_sha256
 
             if self.split != "fit":
                 raise ValueError("CSDW is restricted to fit episodes")
             path = csdw_weights_path or self.pack_dir / "csdw_weights_gamma0p37.npz"
             self.csdw_weights = load_csdw_weights(
                 path, self.manifest["manifest_sha256"], g_idx,
-                trajectory_sha256=(self.manifest["trajectory_sha256"] if _prebuilt_training_inputs()
-                                   else verified_trajectory_sha256(Path(self.h5_path).parent, self.manifest)),
+                trajectory_sha256=_csdw_trajectory_digest(Path(self.h5_path), self.manifest),
             )
 
     def __getstate__(self) -> dict:
         state = self.__dict__.copy()
         state["_h5"] = state["_h5_pid"] = state["_rgb"] = state["_rgb_offsets"] = None
-        state["_lowdim_cache"] = state["_lowdim_cache_key"] = state["_lowdim_cache_pid"] = None
+        state["_lowdim_cache"] = state["_lowdim_cache_key"] = None
         return state
 
     def _ensure_open(self) -> h5py.File:
@@ -428,20 +438,20 @@ class MimicGenStage1Dataset(Dataset):
         if self._h5 is None or self._h5_pid != cur_pid:
             self._h5 = h5py.File(self.h5_path, "r")
             self._h5_pid = cur_pid
-            self._lowdim_cache = None
-            self._lowdim_cache_key = None
-            self._lowdim_cache_pid = None
         return self._h5
 
+    def preload_worker_columns(self):
+        if self._enable_lowdim_cache:
+            with h5py.File(self.h5_path, "r") as handle:
+                self._ensure_lowdim_cache(handle)
+
     def _ensure_lowdim_cache(self, h5: h5py.File) -> Dict[str, Dict[str, np.ndarray]]:
-        cur_pid = os.getpid()
         try:
             vfd = h5.id.get_vfd_handle()
             st = os.fstat(int(vfd)) if isinstance(vfd, int) and vfd >= 0 else os.stat(self.h5_path)
         except (OSError, TypeError, ValueError, AttributeError):
             st = os.stat(self.h5_path)
         cache_key = (
-            id(h5),
             self.h5_path,
             self.target_type,
             int(self.action_dim),
@@ -454,7 +464,6 @@ class MimicGenStage1Dataset(Dataset):
         )
         if (
             self._lowdim_cache is not None
-            and self._lowdim_cache_pid == cur_pid
             and self._lowdim_cache_key == cache_key
         ):
             return self._lowdim_cache
@@ -468,13 +477,12 @@ class MimicGenStage1Dataset(Dataset):
             g_ep = eps_grp[ep_key]
             ep_arrays: Dict[str, np.ndarray] = {}
             for field in fields:
-                arr = np.array(g_ep[field][:], copy=True)
+                arr = g_ep[field][:]
                 arr.setflags(write=False)
                 ep_arrays[field] = arr
             built[ep_key] = ep_arrays
         self._lowdim_cache = built
         self._lowdim_cache_key = cache_key
-        self._lowdim_cache_pid = cur_pid
         return built
 
     def build_task_balanced_sample_weights(
@@ -641,6 +649,13 @@ def _gather_wrist_rows(source, rows, *, pinned, cache=None):
     return target.view(torch.bfloat16)
 
 
+def _cache_identity(attrs):
+    return {key: attrs[key] for key in (
+        "seed", "normalizer_sha256", "manifest_sha256", "slow_ckpt_sha256", "target_type",
+        "use_csdw_weights", "smoke_run", "checkpoint_format", "ema_applied", "euler_accum_dtype",
+    ) if key in attrs}
+
+
 class Stage2CachedFastDataset(Dataset):
 
     def __init__(
@@ -748,6 +763,7 @@ class Stage2CachedFastDataset(Dataset):
             vis_shape = ha["c_vis"].shape
             self.num_rollouts_k = int(chunk_shape[1])
             self.slow_ckpt_sha256 = str(ha.attrs.get("slow_ckpt_sha256", ""))
+            self.anchor_identity = _cache_identity(ha.attrs)
             self.anchor_visual_source = cache_visual_source(ha.attrs)
             self.anchor_visual_prefix_sha256 = str(ha.attrs.get("visual_prefix_sha256", ""))
             for key in ("has_holdout", "c1_evaluated", "c1_passed", "smoke_run"):
@@ -782,6 +798,7 @@ class Stage2CachedFastDataset(Dataset):
             self.deepstack_idx = int(hd.attrs.get("deepstack_idx", 0))
             self.visual_tap = str(hd.attrs.get("visual_tap", "deepstack"))
             self.token_layout = str(hd.attrs.get("token_layout", "merged_grid"))
+            self.wrist_identity = _cache_identity(hd.attrs)
             self.visual_source_v1 = cache_visual_source(hd.attrs)
             self.deepstack_visual_sha256 = str(hd.attrs.get("deepstack_visual_sha256", ""))
             self.wrist_allow_tf32: Optional[bool] = (

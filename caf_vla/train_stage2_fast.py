@@ -26,7 +26,7 @@ except Exception:
     pass
 from caf_vla.visual_identity import same_visual
 from caf_vla.precision import enforce_strict_fp32_no_tf32, peak10_milestones
-from caf_vla.ckpt_io import prepared_fast_input, stage_ckpt_for_load
+from caf_vla.ckpt_io import save_result_checkpoint, prepared_fast_input, stage_ckpt_for_load
 from caf_vla.data_pack import (
     context_rows,
     resident_context,
@@ -126,39 +126,31 @@ def stage2_schedule(steps_per_epoch, epochs, min_steps, max_steps=None, stop_at_
     return epochs, total
 
 
-def _validate_cache_identity(anchor, wrist, dataset):
-    from caf_vla.data_pack import open_wrist_cache
-
-    with h5py.File(anchor, "r") as ha, open_wrist_cache(wrist) as hw:
-        for key in (
-            "seed", "normalizer_sha256", "manifest_sha256", "slow_ckpt_sha256", "target_type",
-            "use_csdw_weights", "smoke_run",
-        ):
-            if key not in ha.attrs or ha.attrs[key] != hw.attrs.get(key):
-                raise RuntimeError(f"Cache identity mismatch for {key}")
-        if not isinstance(hw.attrs.get("smoke_run"), (bool, np.bool_)):
-            raise ValueError("Expected boolean wrist smoke_run attribute")
-        if bool(ha.attrs["use_csdw_weights"]):
-            raise RuntimeError("Stage-2 requires unweighted anchor inputs")
-        if ha.attrs["normalizer_sha256"] != dataset.normalizer_sha256:
-            raise RuntimeError("Cache normalizer mismatch")
-        for src in (ha, hw):
-            if src.attrs.get("checkpoint_format") != "raw_bf16" or bool(src.attrs.get("ema_applied", True)):
-                raise RuntimeError("Expected raw BF16 cache inputs")
-        if dataset.anchor_allow_tf32 is not False or dataset.wrist_allow_tf32 is not False:
-            raise RuntimeError("Stage-2 requires non-TF32 input caches")
-        if (
-            dataset.anchor_action_param_dtype != "torch.bfloat16"
-            or ha.attrs.get("euler_accum_dtype") != "torch.float32"
-        ):
-            raise RuntimeError("Expected BF16 slow weights and FP32 Euler rollout")
-        return int(ha.attrs["seed"])
-
-
-def _save_atomic(payload, path):
-    temp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    torch.save(payload, temp)
-    os.replace(temp, path)
+def _validate_cache_identity(dataset):
+    ha, hw = dataset.anchor_identity, dataset.wrist_identity
+    for key in (
+        "seed", "normalizer_sha256", "manifest_sha256", "slow_ckpt_sha256", "target_type",
+        "use_csdw_weights", "smoke_run",
+    ):
+        if key not in ha or ha[key] != hw.get(key):
+            raise RuntimeError(f"Cache identity mismatch for {key}")
+    if not isinstance(hw.get("smoke_run"), (bool, np.bool_)):
+        raise ValueError("Expected boolean wrist smoke_run attribute")
+    if bool(ha["use_csdw_weights"]):
+        raise RuntimeError("Stage-2 requires unweighted anchor inputs")
+    if ha["normalizer_sha256"] != dataset.normalizer_sha256:
+        raise RuntimeError("Cache normalizer mismatch")
+    for src in (ha, hw):
+        if src.get("checkpoint_format") != "raw_bf16" or bool(src.get("ema_applied", True)):
+            raise RuntimeError("Expected raw BF16 cache inputs")
+    if dataset.anchor_allow_tf32 is not False or dataset.wrist_allow_tf32 is not False:
+        raise RuntimeError("Stage-2 requires non-TF32 input caches")
+    if (
+        dataset.anchor_action_param_dtype != "torch.bfloat16"
+        or ha.get("euler_accum_dtype") != "torch.float32"
+    ):
+        raise RuntimeError("Expected BF16 slow weights and FP32 Euler rollout")
+    return int(ha["seed"])
 
 
 def _ema_soup(snapshots, buffers):
@@ -957,7 +949,7 @@ def train_fast_compensator(
         k4_empirical_plan_noise=k4_empirical_plan_noise,
         preloaded_episodes=cal.pop("preloaded_episodes", None),
     )
-    slow_seed = _validate_cache_identity(anchor_cache_h5, deepstack_cache_h5, ds)
+    slow_seed = _validate_cache_identity(ds)
     if ds.smoke_run is not smoke:
         raise ValueError("Cache and Stage-2 smoke identities disagree")
     if num_workers == 0:
@@ -1323,7 +1315,7 @@ def train_fast_compensator(
             "n_params": n_params,
         }
         payload.update(extra)
-        _save_atomic(payload, out_path / name)
+        save_result_checkpoint(payload, out_path / name)
         saved_ckpts_manifest[name] = name
 
     from scripts.cluster import OptionalWandbRun

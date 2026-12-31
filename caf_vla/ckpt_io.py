@@ -570,6 +570,53 @@ def _stat_sig(p: Path) -> Tuple[int, int, int, int, int]:
     return (int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns), int(st.st_ctime_ns))
 
 
+def save_result_checkpoint(payload, path):
+    import torch
+
+    path = Path(path)
+    temp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    receipt = path.with_name(f".{path.name}.sha256")
+    digest = hashlib.sha256()
+
+    class Writer:
+        def write(self, data):
+            count = output.write(data)
+            if count != len(data):
+                raise OSError("Incomplete checkpoint write")
+            digest.update(data)
+            return count
+
+        def flush(self):
+            output.flush()
+
+    try:
+        with temp.open("xb") as output:
+            torch.save(payload, Writer())
+        identity = _stat_sig(temp)
+        os.replace(temp, path)
+        with suppress(OSError):
+            current = _stat_sig(path)
+            if identity[:4] == current[:4]:
+                temp.write_text(json.dumps([current, digest.hexdigest()]), encoding="ascii")
+                os.replace(temp, receipt)
+    finally:
+        with suppress(OSError):
+            temp.unlink(missing_ok=True)
+
+
+def saved_result_sha(path, signature):
+    if os.environ.get("CAF_FAST_VERIFY", "1") != "1":
+        return None
+    try:
+        stamp = path.with_name(f".{path.name}.sha256")
+        ident, digest = json.loads(stamp.read_text(encoding="ascii"))
+        if ident == list(signature) and isinstance(digest, str) and re.fullmatch("[a-f0-9]{64}", digest):
+            return digest
+    except (OSError, TypeError, ValueError):
+        pass
+    return None
+
+
 class _CombinedStop:
     def __init__(self, primary, secondary):
         self._primary = primary

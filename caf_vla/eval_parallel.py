@@ -1,6 +1,7 @@
 from __future__ import annotations
 import argparse
 import hashlib
+import io
 import json
 import os
 
@@ -49,7 +50,7 @@ from caf_vla.geometry import (
     so3_log_np,
 )
 from caf_vla.starvla_slow import QwenGR00TCAFSlow
-from caf_vla.ckpt_io import stage_ckpt_for_load
+from caf_vla.ckpt_io import _stat_sig, stage_ckpt_for_load
 from caf_vla.precision import enforce_strict_fp32_no_tf32
 from caf_vla.robocasa_adapter import (
     RC_CAMERAS,
@@ -1333,6 +1334,37 @@ def _set_egl_device(gpu_id):
     configure_egl_env(target_id, os.environ, install_hook=True)
 
 
+def _eval_slow_identity(path):
+    from caf_vla.ckpt_io import saved_result_sha
+    from scripts.cluster import sha256_file
+
+    path = Path(path)
+    signature = list(_stat_sig(path))
+    digest = saved_result_sha(path, signature) or sha256_file(path)
+    if signature != list(_stat_sig(path)):
+        raise ValueError("Slow checkpoint changed during evaluation")
+    return digest, signature
+
+
+def _worker_slow_identity(job):
+    path = Path(job["slow_ckpt"])
+    signature = job.get("slow_source_stat")
+    if signature is not None and os.environ.get("CAF_FAST_VERIFY", "1") == "1":
+        if list(_stat_sig(path)) != signature:
+            raise ValueError("Slow checkpoint changed during evaluation")
+        return job["slow_ckpt_sha256"]
+    from caf_vla.cache_builder import compute_file_sha256
+
+    return compute_file_sha256(str(stage_ckpt_for_load(path)))
+
+
+def _read_eval_weight(path, expected):
+    raw = Path(stage_ckpt_for_load(path)).read_bytes()
+    if expected and hashlib.sha256(raw).hexdigest() != expected:
+        raise ValueError("Baseline checkpoint changed during evaluation")
+    return raw
+
+
 def _parallel_eval_worker(job: dict) -> List[dict]:
     os.environ.setdefault("OMP_NUM_THREADS", "1")
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
@@ -1347,7 +1379,7 @@ def _parallel_eval_worker(job: dict) -> List[dict]:
 
         _verify_hardware_renderer(active_context=False)
     enforce_strict_fp32_no_tf32()
-    from caf_vla.cache_builder import compute_file_sha256, load_slow_wrapper_from_ckpt
+    from caf_vla.cache_builder import load_slow_wrapper_from_ckpt
 
     pack_dir = Path(job["pack_dir"])
     manifest = read_manifest(str(pack_dir))
@@ -1386,7 +1418,7 @@ def _parallel_eval_worker(job: dict) -> List[dict]:
     policy_kind = job["policy_kind"]
     uses_cmd_slow = policy_kind in ("vla_cmd", "cmd_fresh", "cmd_stale", "spindle", "a2c2")
     expected_slow_target = "cmd" if uses_cmd_slow else "motion"
-    slow_ckpt_sha = compute_file_sha256(str(stage_ckpt_for_load(job["slow_ckpt"])))
+    slow_ckpt_sha = _worker_slow_identity(job)
     if job.get("slow_ckpt_sha256") != slow_ckpt_sha:
         raise ValueError("Slow checkpoint changed during evaluation")
     eff_eval_seed = int(job.get("eval_seed", job.get("model_seed", 42)))
@@ -1444,16 +1476,8 @@ def _parallel_eval_worker(job: dict) -> List[dict]:
     fast_model: Optional[FastCompensator] = None
     res_scale: Optional[ResidualScaleLike] = None
     if policy_kind in ("caf_vla", "caf_stale", "cmd_fresh", "cmd_stale"):
-        import hashlib
-        import io
-
-        assert job["fast_ckpt"] is not None, f"{policy_kind} requires --fast_ckpt!"
-        raw_fast_bytes = Path(stage_ckpt_for_load(job["fast_ckpt"])).read_bytes()
-        actual_fast_sha_w = hashlib.sha256(raw_fast_bytes).hexdigest()
-        if job.get("fast_ckpt_sha256"):
-            assert (
-                actual_fast_sha_w == job["fast_ckpt_sha256"]
-            ), f"Concurrent fast_ckpt modification detected during eval! worker={actual_fast_sha_w[:12]} vs main={str(job['fast_ckpt_sha256'])[:12]}"
+        assert job["fast_ckpt"] is not None, f"Policy {policy_kind} requires --fast_ckpt"
+        raw_fast_bytes = _read_eval_weight(job["fast_ckpt"], job.get("fast_ckpt_sha256"))
         f_ckpt = torch.load(io.BytesIO(raw_fast_bytes), map_location="cpu", weights_only=False)
         del raw_fast_bytes
         validate_compensation_checkpoint(f_ckpt, job["pool"], policy_kind, manifest)
@@ -1707,6 +1731,7 @@ def _parallel_eval_worker(job: dict) -> List[dict]:
     wid = int(job.get("worker_id", 0))
     total_assigned = len(job["episodes"])
     worker_gl_renderer: Optional[str] = None
+    baseline_bytes = None
     for task_name, ep_seeds in by_task.items():
         assert (
             task_name in horizon_map
@@ -1812,9 +1837,9 @@ def _parallel_eval_worker(job: dict) -> List[dict]:
         )
         baseline = None
         if policy_kind in ("spindle", "a2c2"):
-            path = stage_ckpt_for_load(job["fast_ckpt"])
-            if compute_file_sha256(str(path)) != job["fast_ckpt_sha256"]:
-                raise ValueError("Baseline checkpoint changed during evaluation")
+            if baseline_bytes is None:
+                baseline_bytes = _read_eval_weight(job["fast_ckpt"], job["fast_ckpt_sha256"])
+            path = io.BytesIO(baseline_bytes)
             if policy_kind == "spindle":
                 from caf_vla.spindle import Spindle
 
@@ -2221,10 +2246,7 @@ def main() -> None:
         for t in tasks:
             for s in seeds:
                 all_ep_pairs.append((t, s))
-    import io
-    from caf_vla.cache_builder import compute_file_sha256
-
-    slow_ckpt_sha = compute_file_sha256(str(stage_ckpt_for_load(args.slow_ckpt)))
+    slow_ckpt_sha, slow_source_stat = _eval_slow_identity(args.slow_ckpt)
     fast_ckpt_sha = None
     resolved_fast_cfg = None
     fast_ckpt_train_cfg = None
@@ -2311,6 +2333,7 @@ def main() -> None:
                 "pack_dir": args.pack_dir,
                 "config_yaml": args.config_yaml,
                 "slow_ckpt": args.slow_ckpt,
+                "slow_source_stat": slow_source_stat,
                 "slow_ckpt_sha256": slow_ckpt_sha,
                 "fast_ckpt": args.fast_ckpt,
                 "fast_ckpt_sha256": fast_ckpt_sha,

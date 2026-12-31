@@ -103,7 +103,7 @@ def main() -> None:
         assert tuple(ckpt["robot_names"]) == tuple(
             ds.robot_names
         ), f"fast_ckpt robot_names mismatch: {ckpt['robot_names']} != {ds.robot_names}"
-    slow_seed = _validate_cache_identity(args.anchor_h5, args.wrist_h5, ds)
+    slow_seed = _validate_cache_identity(ds)
     if ckpt["train_cfg"]["slow_seed"] != slow_seed or (args.task != "all" and args.task not in ds.manifest["tasks"]):
         raise ValueError("Mismatched slow seed or task")
     ds.preload_caches_to_ram()

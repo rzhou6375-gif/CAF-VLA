@@ -506,6 +506,20 @@ def episode_indices_to_frame_mask(manifest: dict, ep_indices: Sequence[int]) -> 
     return mask
 
 
+def _stitch_fold_rows(model_a, model_b, name, fold_a):
+    a, b = model_a[name], model_b[name]
+    if a.shape != b.shape or a.shape[0] != len(fold_a):
+        raise ValueError(f"OOF row mismatch: {name}")
+    result = np.empty(a.shape, dtype=a.dtype)
+    start = 0
+    for end in np.append(np.flatnonzero(fold_a[1:] != fold_a[:-1]) + 1, len(fold_a)):
+        if start < end:
+            source = b if fold_a[start] else a
+            result[start:end] = source[start:end]
+        start = end
+    return result
+
+
 def stitch_2fold_oof_plan_with_full_context(
     full_anchor_h5: str,
     model_trained_on_fold_a_h5: str,
@@ -552,10 +566,7 @@ def stitch_2fold_oof_plan_with_full_context(
             for name in ("pred_norm_chunks", "c_text", "c_vis"):
                 if hf[name].shape != hf_full[name].shape or hf[name].dtype != hf_full[name].dtype:
                     raise ValueError(f"OOF dataset mismatch: {name} in {tag}")
-        chunks_from_model_a = hf_model_a["pred_norm_chunks"][:]
-        chunks_from_model_b = hf_model_b["pred_norm_chunks"][:]
         expected_shape = hf_full["pred_norm_chunks"].shape
-        assert chunks_from_model_a.shape == chunks_from_model_b.shape == expected_shape
         mask_1d = np.asarray(is_fold_a_frame_mask, dtype=bool)
         assert mask_1d.shape == (expected_shape[0],)
         has_ids = (
@@ -582,16 +593,9 @@ def stitch_2fold_oof_plan_with_full_context(
                 assert np.array_equal(
                     rec_mask_b, ~mask_1d
                 ), "OOF COVERAGE/POLARITY ERROR: model_B fold_train_episode_ids do NOT cover ~is_fold_a_frame_mask!"
-        mask_4d = mask_1d[:, None, None, None]
-        mask_2d = mask_1d[:, None]
-        stitched_chunks = np.where(mask_4d, chunks_from_model_b, chunks_from_model_a)
-        ct_a = hf_model_a["c_text"][:]
-        ct_b = hf_model_b["c_text"][:]
-        cv_a = hf_model_a["c_vis"][:]
-        cv_b = hf_model_b["c_vis"][:]
-        assert ct_a.shape == ct_b.shape and cv_a.shape == cv_b.shape
-        stitched_ct = np.where(mask_2d, ct_b, ct_a).astype(np.float32)
-        stitched_cv = np.where(mask_2d, cv_b, cv_a).astype(np.float32)
+        stitched_chunks = _stitch_fold_rows(hf_model_a, hf_model_b, "pred_norm_chunks", mask_1d)
+        stitched_ct = _stitch_fold_rows(hf_model_a, hf_model_b, "c_text", mask_1d)
+        stitched_cv = _stitch_fold_rows(hf_model_a, hf_model_b, "c_vis", mask_1d)
         chunk_rows = _anchor_chunk_rows(
             expected_shape[0], int(np.prod(expected_shape[1:])), stitched_ct.shape[1], stitched_cv.shape[1]
         )

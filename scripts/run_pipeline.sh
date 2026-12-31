@@ -151,7 +151,7 @@ fi
 for env in "${required[@]}"; do
     dir="$REPO_DIR/.venv_$env"
     [[ -x "$dir/bin/python" ]] || { echo "Run bash scripts/setup_uv.sh for $env" >&2; exit 1; }
-    if [[ "${CAF_FRESH_INPUTS:-0}" == 1 && "$is_train_only" == 1 && "$CHECK_ENV_ONLY" == 0 && "${STRICT_VENV_STAMP:-0}" != 1 ]]; then
+    if [[ ( "${CAF_FRESH_INPUTS:-0}" == 1 || ( "${CAF_RESUME_INPUTS:-0}" == 1 && "${CAF_FAST_VERIFY:-1}" == 1 ) ) && "$is_train_only" == 1 && "$CHECK_ENV_ONLY" == 0 && "${STRICT_VENV_STAMP:-0}" != 1 ]]; then
         continue
     fi
     "$dir/bin/python" - "$env" "$dir/.caf_uv_ready.json" <<'PY'

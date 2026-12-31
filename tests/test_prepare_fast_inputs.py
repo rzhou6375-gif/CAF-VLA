@@ -466,3 +466,22 @@ def test_no_recopy_when_local_adoption_would_fail(offline, monkeypatch, state):
     monkeypatch.setattr(ckpt_io, "_copy_one_file", lambda *a, **kw: pytest.fail("unusable local copy"))
     cmd = SimpleNamespace(module="caf_vla.train_stage2_fast", args=["--anchor_cache_h5", str(src)])
     lf.stage_group_inputs(cmd, root, set(), threading.Event())
+
+
+def test_already_in_fast_defers_unused_backbone(offline, monkeypatch):
+    root, data, wrist = offline
+    run = wrist.parents[3]
+    finished = run / "cluster_queue/benchmark_train"
+    finished.mkdir(parents=True)
+    done_task = prep.MG12[0]
+    (finished / f"{done_task}.done").write_text("{}")
+    fit = run / "packs" / done_task / "fit_256.hdf5"
+    fit.parent.mkdir(parents=True)
+    fit.write_bytes(b"completed")
+    seen = []
+    monkeypatch.setattr(prep, "verified_bundle", lambda *_: pytest.fail("unused backbone"))
+    monkeypatch.setattr(prep, "_has_room", lambda size: True)
+    monkeypatch.setattr(prep, "stage_ckpt_for_load", lambda path, **kw: seen.append(path) or path)
+    prep.prepare(root, TAG)
+    assert data / prep.QWEN not in seen and data / prep.VLACT not in seen
+    assert fit not in seen

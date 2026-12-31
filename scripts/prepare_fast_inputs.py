@@ -13,7 +13,7 @@ from caf_vla.local_features import _available_bytes, _local_disk, wrist_capacity
 from caf_vla.local_features import cmd_wrist_finished
 from scripts.download_assets import QWEN, RESNET, VLACT
 from scripts.prepare_slow_backbone import verified_bundle
-from scripts.cluster import verify_job_outputs
+from scripts.cluster import matches_resume_data, verify_job_outputs
 from scripts.run_pipeline import MG12, _fast_resume_hint, _motion_train_keys, parse_candidates_spec
 
 
@@ -23,7 +23,7 @@ def prepare(root, tag):
     data = Path(os.environ.get("BASELINE_DATA_DIR") or root / "baselines_data").resolve(strict=True)
     run = root.with_name(f"{root.name}_{tag}") / "baselines_work" / tag
     contract = json.loads((run / "contract.json").read_text(encoding="utf-8"))
-    if contract.get("data_dir") != str(data) or not (run / "packs").is_dir():
+    if not matches_resume_data(contract.get("data_dir"), data, run) or not (run / "packs").is_dir():
         raise ValueError("Original offline run and packs are required")
     os.environ.setdefault("CAF_STAGE_CKPT", "auto")
     if os.environ["CAF_STAGE_CKPT"].strip().lower() in ("0", "off", "false", "no"):
@@ -39,11 +39,14 @@ def prepare(root, tag):
             return True
         return False
 
-    bundle = verified_bundle(data)
-    weights = [bundle[0] if bundle else data / QWEN]
     in_fast = _fast_resume_hint(run / "cluster_queue", (*MG12, "rc24"))
-    if not bundle and not in_fast:
-        weights.append(data / VLACT)
+    weights = []
+    if not in_fast:
+        if contract.get("data_dir") != str(data) and os.environ.get("CAF_FAST_VERIFY", "1") == "1":
+            bundle = verified_bundle(data, relocated=True)
+        else:
+            bundle = verified_bundle(data)
+        weights = [bundle[0]] if bundle else [data / QWEN, data / VLACT]
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(stage, weights))
         stage(data / RESNET)
@@ -84,7 +87,6 @@ def _rc_inputs(run, contract):
 def _prepare_features(run, stage, anchors):
     rc = run / "features" / "rc24"
     paths = [rc / f"{kind}_42" / "anchor.h5" for kind in ("motion", "cmd") if kind in anchors]
-    paths.extend(run / "packs" / task / "fit_256.hdf5" for task in ("rc24", *MG12))
     pending = []
     for task in MG12:
         try:
@@ -92,6 +94,7 @@ def _prepare_features(run, stage, anchors):
                 pending.append(task)
         except OSError:
             continue
+    paths.extend(run / "packs" / task / "fit_256.hdf5" for task in ("rc24", *pending))
     paths.extend(run / "features" / task / kind / name
                  for name in ("anchor.h5", "wrist.npy") for kind in ("motion_42", "cmd_42") for task in pending)
     remaining = 32 << 30

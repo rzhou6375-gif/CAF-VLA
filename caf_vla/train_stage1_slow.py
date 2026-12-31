@@ -2706,6 +2706,11 @@ def main() -> None:
     prefetch_factor = int(raw_pf or "8") if num_workers > 0 else None
     if prefetch_factor is not None and prefetch_factor <= 0:
         raise ValueError("CAF_PREFETCH_FACTOR must be positive")
+    if num_workers > 1 and dataset._enable_lowdim_cache:
+        import multiprocessing
+
+        if multiprocessing.get_start_method() == "fork":
+            dataset.preload_worker_columns()
     cfg.datasets.vla_data.num_workers = num_workers
     cfg.datasets.vla_data.prefetch_factor = prefetch_factor
     sampler = ResumeSampler(
