@@ -249,12 +249,15 @@ def local_cache_cap_gb(cache_root: Path, evictable_bytes: int = 0) -> float:
     return _cache_cap_for_free_bytes(shutil.disk_usage(cache_root).free + evictable_bytes)
 
 
-def _cache_cap_for_free_bytes(free_bytes: int) -> float:
-    free_gb = free_bytes / (1024**3)
+def _configured_cache_limit_gb():
     limit = float(os.environ.get("CAF_LOCAL_CKPT_MAX_GB") or DEFAULT_LOCAL_CKPT_MAX_GB)
     if not 0 < limit < float("inf"):
         raise CkptStageError("Invalid CAF_LOCAL_CKPT_MAX_GB")
-    return min(limit, 0.60 * free_gb)
+    return limit
+
+
+def _cache_cap_for_free_bytes(free_bytes: int) -> float:
+    return min(_configured_cache_limit_gb(), 0.60 * free_bytes / (1024**3))
 
 
 def _proc_stat(pid: int) -> Tuple[Optional[str], Optional[int]]:
@@ -470,12 +473,24 @@ def _clear_reservation(reservation: Path) -> None:
     reservation.with_suffix(".reserved.tmp").unlink(missing_ok=True)
 
 
-def _evict_lru_if_needed(cache_root: Path, needed_bytes: int, active_key: str) -> None:
+def _evict_lru_if_needed(cache_root: Path, needed_bytes: int, active_key: str, *, already_local=False) -> None:
     entries_root = cache_root / "entries"
     meta_root = cache_root / "meta"
     locks_root = cache_root / ".locks"
     hit_free_bytes = shutil.disk_usage(cache_root).free if needed_bytes == 0 else 0
-    min_free_bytes = needed_bytes + (2 << 30)
+    min_free_bytes = (0 if already_local else needed_bytes) + (2 << 30)
+    wrist_bytes = needed_bytes if already_local and needed_bytes > 40 << 30 else 0
+
+    def large_wrist(directory, size):
+        return size > 40 << 30 and directory.name.startswith("wrist.npy_")
+
+    def entry_bytes(directory):
+        nonlocal wrist_bytes
+        size = _dir_size_bytes(directory)
+        if large_wrist(directory, size):
+            wrist_bytes = max(wrist_bytes, size)
+        return size
+
     total_cache = evictable_bytes = reserved_cache = 0
     all_cands: List[Tuple[float, int, str, Path]] = []
     entries_by_key: Dict[str, List[Path]] = {}
@@ -494,7 +509,7 @@ def _evict_lru_if_needed(cache_root: Path, needed_bytes: int, active_key: str) -
         reservation = meta_root / f"{key}.reserved"
         if key == active_key:
             _clear_reservation(reservation)
-            total_cache += sum(_dir_size_bytes(d) for d in entries)
+            total_cache += sum(entry_bytes(d) for d in entries)
             continue
         with _key_lock(locks_root / f"{key}.lock", nonblocking=True) as got_lock:
             if got_lock:
@@ -503,7 +518,7 @@ def _evict_lru_if_needed(cache_root: Path, needed_bytes: int, active_key: str) -
                 for d in entries:
                     if not d.is_dir() or d.is_symlink():
                         continue
-                    sz = _dir_size_bytes(d)
+                    sz = entry_bytes(d)
                     total_cache += sz
                     if evictable:
                         lu = meta_root / f"{key}.last_used"
@@ -512,7 +527,7 @@ def _evict_lru_if_needed(cache_root: Path, needed_bytes: int, active_key: str) -
                         evictable_bytes += sz
             else:
                 reserved = _read_reservation(reservation)
-                sz = sum(_dir_size_bytes(d) for d in entries)
+                sz = sum(entry_bytes(d) for d in entries)
                 total_cache += sz
                 if reserved:
                     landed = _dir_size_bytes(entries[0], include_temporary=False) if len(entries) == 1 else 0
@@ -522,20 +537,22 @@ def _evict_lru_if_needed(cache_root: Path, needed_bytes: int, active_key: str) -
     if needed_bytes == 0:
         cap_gb = _cache_cap_for_free_bytes(hit_free_bytes + total_cache)
     else:
-        cap_gb = local_cache_cap_gb(cache_root, total_cache)
+        cap_gb = local_cache_cap_gb(cache_root, total_cache + (needed_bytes if already_local else 0))
+    if wrist_bytes:
+        cap_gb = min(_configured_cache_limit_gb(), cap_gb + 0.40 * wrist_bytes / (1 << 30))
     max_bytes = int(cap_gb * (1024**3))
     total_cache += reserved_cache
     if total_cache - evictable_bytes + needed_bytes > max_bytes:
         raise CkptStageError("Insufficient local cache space: checkpoint exceeds the local cache cap")
     if all_cands:
         now_s = time.time()
-        all_cands.sort(key=lambda x: x[0])
+        all_cands.sort(key=lambda x: (large_wrist(x[3], x[1]), x[0]))
 
         for enforce_grace in (True, False):
             for _mtime, sz, key, d in all_cands:
                 if not d.exists():
                     continue
-                if enforce_grace and (now_s - _mtime) < DEFAULT_EVICT_GRACE_S:
+                if enforce_grace and (large_wrist(d, sz) or (now_s - _mtime) < DEFAULT_EVICT_GRACE_S):
                     continue
                 free_b = shutil.disk_usage(cache_root).free
                 if total_cache + needed_bytes <= max_bytes and free_b >= min_free_bytes:

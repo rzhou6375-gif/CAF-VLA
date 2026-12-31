@@ -3571,7 +3571,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
             need_m42_stage or (not _stage_jobs_verified_fast("kitchen_post_train", post_jobs, post_in_digests))
         )
 
-        pack_fast = args.train_only and not mixed_csdw
+        pack_fast = args.train_only
         stage2_items = []
         if need_m42_stage or need_post_stage:
             stage2_items.append(
@@ -5309,8 +5309,11 @@ def main(argv=None):
                 )
                 raise ValueError(msg)
         contract = saved_c
-        if (resume_prebuilt and fast_assets and str(data) != saved_c.get("data_dir")
-                and matches_resume_data(saved_c.get("data_dir"), data, root)):
+        moved = str(data) != saved_c.get("data_dir")
+        if moved and local_fast and os.environ.get("CAF_RESUME_INPUTS") == "1":
+            if not matches_resume_data(saved_c, data) or not (root / "packs").is_dir():
+                raise ValueError("Expected the original data directory or an explicitly relocated offline run with packs")
+        if moved and resume_prebuilt and fast_assets:
             os.environ["_CAF_RELOCATED_RUN"] = str(root)
             queue.env["_CAF_RELOCATED_RUN"] = str(root)
             print("[RESUME] Reusing original completion records after storage migration", flush=True)

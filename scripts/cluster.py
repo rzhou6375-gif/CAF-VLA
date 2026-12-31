@@ -837,22 +837,24 @@ def failure_archive(directory, published_only=False):
     return target
 
 
-def matches_resume_data(saved, data, run):
+def matches_resume_data(contract, data):
+    saved = contract.get("data_dir")
     if saved == str(data):
         return True
-    target = re.fullmatch(r"/mnt/bn/bi-nas/([^/]+)/Data/Research/ZHOURU1/work_h100/baselines_data", str(data))
-    if not target or target[1] in (".", ".."):
-        return False
-    original = f"/mnt/bn/pistis/{target[1]}/DATASET/ZHOURU1/work_h100/baselines_data"
-    expected = data.parent.with_name(f"work_h100_{run.name}") / "baselines_work" / run.name
-    return saved == original and run == expected
+    return (
+        os.environ.get("CAF_ALLOW_RELOCATED_DATA") == "1"
+        and isinstance(saved, str) and Path(saved).is_absolute()
+        and data.is_absolute() and data.is_dir()
+        and contract.get("local_only") == "True" and contract.get("smoke") == "False"
+        and contract.get("rc_mode") == "rc24" and contract.get("rc_action_mode") == "12d"
+    )
 
 
 def _relocated_output(path):
     root = os.environ.get("_CAF_RELOCATED_RUN")
     return bool(root and os.environ.get("CAF_FAST_VERIFY", "1") == "1"
                 and os.environ.get("CAF_RESUME_INPUTS") == "1"
-                and Path(path).is_relative_to(root))
+                and ".." not in Path(path).parts and Path(path).is_relative_to(root))
 
 
 def slow_checkpoint_sha(path, record=None):
@@ -2332,15 +2334,23 @@ def _publication_fence(leases, cancel_path, stop):
         yield
 
 
+_feature_budget_lock = threading.Lock()
+_feature_reservations = {}
+
+
+def _release_feature_space(ticket):
+    with _feature_budget_lock:
+        _feature_reservations.pop(ticket)
+
+
 def _feature_scratch(cmd, target, env):
     if (env.get("CAF_LOCAL_FAST_TRAIN") != "1" or cmd.module != "caf_vla.cache_builder"
             or target.name not in ("anchor.h5", "wrist.npy") or "--out_c1_json" in cmd.args
             or "--pack_dir" not in cmd.args or "--smoke" in cmd.args
-            or (target.name == "wrist.npy" and target.parent.parent.name == "rc24")
             or not hasattr(os, "O_DIRECTORY")):
         return None
     from caf_vla.ckpt_io import _local_cache_root, is_nas_path
-    from caf_vla.local_features import _available_bytes, _local_disk
+    from caf_vla.local_features import _available_bytes, _feature_limit, _local_disk, _reserved_wrist_bytes
 
     try:
         if not is_nas_path(target.parent):
@@ -2348,17 +2358,29 @@ def _feature_scratch(cmd, target, env):
         pack = ROOT / cmd.args[cmd.args.index("--pack_dir") + 1]
         rows = sum(read_json(pack / "manifest.json")["fit_episode_lengths"])
         estimate = rows * (524288 if target.suffix == ".npy" else 65536) + (8 << 20)
-        if rows <= 0 or estimate > 40 << 30:
+        if rows <= 0 or estimate > _feature_limit(target):
             return None
         root = _local_cache_root()
         root.mkdir(parents=True, exist_ok=True)
         fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            if not _local_disk(fd) or _available_bytes(fd) < (80 << 30) + 8 * estimate:
+            if not _local_disk(fd):
                 return None
+            if (target.parts[-3:] == ("rc24", "motion_42", "wrist.npy")
+                    and _reserved_wrist_bytes(target, cmd_only=True)):
+                return None
+            with contextlib.ExitStack() as resources:
+                ticket = object()
+                with _feature_budget_lock:
+                    if _available_bytes(fd) < (80 << 30) + estimate + sum(_feature_reservations.values()):
+                        return None
+                    _feature_reservations[ticket] = estimate
+                resources.callback(_release_feature_space, ticket)
+                directory = resources.enter_context(tempfile.TemporaryDirectory(
+                    dir=root, prefix="feature-", ignore_cleanup_errors=True))
+                return Path(directory), resources.pop_all()
         finally:
             os.close(fd)
-        return tempfile.TemporaryDirectory(dir=root, prefix="feature-", ignore_cleanup_errors=True)
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, IndexError):
         return None
 
@@ -2429,7 +2451,7 @@ def _run_attempt(cmd, env, log, stop, lease):
     try:
         if scratch is not None:
             from caf_vla import ckpt_io
-            local = Path(scratch.name) / target.name
+            local = scratch[0] / target.name
             args[pos] = str(local)
             env = dict(env, CAF_FEATURE_ORIGIN=str(temp))
         if flag == "--out_pt" and target.exists():
@@ -2482,7 +2504,7 @@ def _run_attempt(cmd, env, log, stop, lease):
                     print(f"[PERF] phase=feature_cache_miss reason={type(exc).__name__}", flush=True)
     finally:
         if scratch is not None:
-            scratch.cleanup()
+            scratch[1].close()
         if flag == "--out_h5":
             temp.with_suffix(temp.suffix + ".tmp").unlink(missing_ok=True)
             for orphan in temp.parent.glob(f".{temp.name}.*"):
@@ -2761,8 +2783,13 @@ class Queue:
         generation = self.run_uuid or uuid.uuid4().hex
         cond = threading.Condition()
         free_slots = list(range(n_local))
-        dual_fast = self.env.get("CAF_FAST_PER_GPU") == "2" and all(it.width == 1 for it in items)
-        packing = dual_fast and any(it.share_fast_gpu for it in items)
+        wide_jobs = [it for it in items if it.width > 1]
+        dual_fast = self.env.get("CAF_FAST_PER_GPU") == "2" and (
+            self.env.get("CAF_COSCHEDULE_CSDW") == "1"
+            or all(it.stage.startswith("slow_csdw_") for it in wide_jobs)
+        )
+        packing = dual_fast and any(it.width == 1 and (it.share_fast_gpu or
+                                     (wide_jobs and it.stage == "benchmark_train")) for it in items)
         if any(it.share_fast_gpu or it.stage == "benchmark_train" for it in items):
             print(f"[SCHEDULE] local_gpus={n_local} fast_per_gpu={2 if dual_fast else 1}", flush=True)
         shared_slots = {}
@@ -2784,9 +2811,10 @@ class Queue:
             done = self.control / st / f"{k}.done"
             return done.is_file() and verify_job_outputs(done, self.contract_sha, raise_on_io=True, reuse_fast=reuse_fast)
 
-        def _deps_ready(it):
-            with cond:
-                done_snap = set(done_ids)
+        def _deps_ready(it, done_snap=None):
+            if done_snap is None:
+                with cond:
+                    done_snap = set(done_ids)
             for dep in it.deps:
                 if dep in item_map:
                     if dep not in done_snap:
@@ -2841,17 +2869,32 @@ class Queue:
             del free_slots[:width]
             return block
 
-        def _reserve(it, drain_gpu):
-            if packing and it.share_fast_gpu:
-                if free_slots:
-                    gpu = free_slots.pop(0)
+        def _drain_block(width):
+            def cost(block):
+                loads = [0 if i in free_slots else len(shared_slots.get(i, (i,))) for i in block]
+                return max(loads), sum(loads), -loads.count(0)
+
+            blocks = (range(i, i + width) for i in range(n_local - width + 1))
+            return min(blocks, key=cost)
+
+        def _reserve(it, draining):
+            if it.width == 1 and packing:
+                gpu = next((i for i in free_slots if i not in draining), None)
+                if gpu is not None:
+                    free_slots.remove(gpu)
+                    if not it.share_fast_gpu:
+                        return [gpu], gpu
                     shared_slots[gpu] = {gpu}
                     return [gpu], gpu
+                if not it.share_fast_gpu:
+                    return None
                 for gpu, slots in shared_slots.items():
-                    if gpu != drain_gpu and len(slots) == 1:
+                    if gpu not in draining and len(slots) == 1:
                         slot = gpu if gpu not in slots else gpu + n_local
                         slots.add(slot)
                         return [gpu], slot
+                return None
+            if draining:
                 return None
             block = _alloc_gpus(it.width)
             return (block, block[0]) if block else None
@@ -2924,7 +2967,7 @@ class Queue:
                         done.unlink(missing_ok=True)
                     inputs_sha = _digest_for(it)
                     env = slot_env(gpu_ids, slot_id, self.env)
-                    if packing and it.share_fast_gpu:
+                    if packing and it.share_fast_gpu and it.width == 1:
                         env["CAF_GPU_SHARED"] = "1"
                     env["CAF_JOB_LEASE"] = acquired.identity()
                     log = self.root / "logs" / it.stage / f"{it.key}.log"
@@ -2955,7 +2998,7 @@ class Queue:
                             with wrist_pool.use(cmd, env, ROOT) as launch_env:
                                 return _run_attempt(cmd, launch_env, log, self.stop, acquired)
 
-                        if dual_fast and it.stage == "benchmark_train" and not it.share_fast_gpu:
+                        if dual_fast and it.stage == "benchmark_train" and it.width == 1 and not it.share_fast_gpu:
                             def fast_variants(commands, record):
                                 _run_fast_variants(
                                     commands, record, dispatch, prepare,
@@ -3010,6 +3053,7 @@ class Queue:
 
         pending = list(items)
         backfilled = set()
+        waiting_wide = set()
         poll_io_errs = 0
         try:
             while pending and not self.stop.is_set():
@@ -3050,7 +3094,11 @@ class Queue:
                 launched = False
                 now_mono = time.monotonic()
                 waiting_pair = None
-                drain_gpu = None
+                draining = set()
+                with cond:
+                    ready_snapshot = set(done_ids) if packing and wide_jobs else None
+                if waiting_wide:
+                    pending.sort(key=lambda job: (job.stage, job.key) not in waiting_wide)
                 for it in pending:
                     if self.stop.is_set():
                         break
@@ -3061,12 +3109,12 @@ class Queue:
                         if now_mono < claim_backoff.get(ident, 0.0):
                             continue
                         n_free = len(free_slots)
-                        if packing and len(running_ids) >= 2 * n_local:
+                        if packing and not wide_jobs and len(running_ids) >= 2 * n_local:
                             break
                     if n_free == 0 and not packing:
                         break
                     try:
-                        if not _deps_ready(it):
+                        if not _deps_ready(it, ready_snapshot):
                             continue
                     except OSError:
                         poll_io_errs += 1
@@ -3080,11 +3128,6 @@ class Queue:
                             break
                         if it.width != 1:
                             continue
-                    if packing and not it.share_fast_gpu and n_free == 0:
-                        with cond:
-                            if drain_gpu is None:
-                                drain_gpu = next((gpu for gpu, slots in shared_slots.items() if len(slots) == 1), None)
-                        continue
                     if it.width > n_free and not packing:
                         if it.stage == "slow_csdw_2" and it.width == 2 and ident not in backfilled:
                             waiting_pair = ident
@@ -3095,7 +3138,19 @@ class Queue:
                             continue
                         if waiting_pair is not None and len(free_slots) >= 2:
                             break
-                        reservation = _reserve(it, drain_gpu)
+                        if packing and it.width > 1:
+                            block = _drain_block(it.width)
+                            if not all(i in free_slots for i in block):
+                                waiting_wide.add(ident)
+                                if not draining:
+                                    draining.update(block)
+                                continue
+                        if packing and it.width == 1 and not it.share_fast_gpu and not free_slots and not draining:
+                            gpu = next((i for i, slots in shared_slots.items() if len(slots) == 1), None)
+                            if gpu is not None:
+                                draining.add(gpu)
+                            continue
+                        reservation = _reserve(it, draining)
                         if reservation is None:
                             continue
                         alloc, slot_id = reservation

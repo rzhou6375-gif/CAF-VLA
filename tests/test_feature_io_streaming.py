@@ -193,3 +193,15 @@ def test_rgb_read_error_preserves_existing_cache(feature_pack, monkeypatch, kind
     assert output.read_bytes() == b"old cache"
     assert metadata.read_bytes() == b"old metadata"
     assert not list(feature_pack.glob(f".{output.name}.*.tmp"))
+
+
+@pytest.mark.parametrize("rows", [32, 64, 128, 256])
+def test_anchor_chunk_override_only_changes_layout(tmp_path, monkeypatch, rows):
+    monkeypatch.setenv("CAF_ANCHOR_CHUNK_ROWS", str(rows))
+    values = np.random.default_rng(7).standard_normal((259, 2560), dtype=np.float32)
+    n = cache._anchor_chunk_rows(len(values), 448, 2560)
+    assert n == rows and cache._anchor_chunk_rows(17, 448, 2560) == 17
+    with h5py.File(tmp_path / "anchor.h5", "w") as f:
+        f.create_dataset("c_vis", data=values, chunks=(n, 2560))
+    with h5py.File(tmp_path / "anchor.h5") as f:
+        assert f["c_vis"][:].tobytes() == values.tobytes()

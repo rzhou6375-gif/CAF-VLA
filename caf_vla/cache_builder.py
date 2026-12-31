@@ -67,8 +67,11 @@ def _rgb_batches(prefetch, frames, frame_start, count, batch_size, *, wrist_only
 
 
 def _anchor_chunk_rows(total_rows, *row_widths):
+    rows = int(os.environ.get("CAF_ANCHOR_CHUNK_ROWS", "32"))
+    if rows not in (32, 64, 128, 256):
+        raise ValueError("Anchor chunk rows must be 32, 64, 128 or 256")
     bytes_per_row = np.dtype("float32").itemsize * max(row_widths)
-    return max(1, min(total_rows, 32, (512 << 10) // bytes_per_row))
+    return max(1, min(total_rows, rows, (rows << 14) // bytes_per_row))
 
 
 @contextmanager

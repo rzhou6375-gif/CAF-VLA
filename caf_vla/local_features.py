@@ -126,6 +126,12 @@ def _feature_entry(io, root, real, sig):
     return rows, key, io._cache_entry(root, real, key)
 
 
+def _feature_limit(path):
+    if path.parts[-3:] in (("rc24", "motion_42", "wrist.npy"), ("rc24", "cmd_42", "wrist.npy")):
+        return 176 << 30
+    return 40 << 30
+
+
 def adopt_feature_file(source, local, published):
     import time
     from caf_vla import ckpt_io as io
@@ -135,7 +141,7 @@ def adopt_feature_file(source, local, published):
             or local.parent.parent != root or not local.parent.name.startswith("feature-")
             or local.resolve(strict=True) != local or source.is_symlink() or not io.is_nas_path(source)
             or not local.is_file() or local.stat().st_size != published[2] or published[2] <= 0
-            or published[2] > 40 << 30 or io._stat_sig(source) != published):
+            or published[2] > _feature_limit(source) or io._stat_sig(source) != published):
         return False
     real = source.resolve(strict=True)
     rows, key, entry = _feature_entry(io, root, real, published)
@@ -150,7 +156,7 @@ def adopt_feature_file(source, local, published):
         if not acquired or entry.exists() or ready.exists() or (meta / f"{key}.rejected.json").exists():
             return False
         with io._key_lock(locks / "allocation.lock", timeout_s=0.5):
-            io._evict_lru_if_needed(root, published[2], active_key=key)
+            io._evict_lru_if_needed(root, published[2], active_key=key, already_local=True)
             entry.mkdir()
             try:
                 os.replace(local, entry / source.name)
@@ -174,7 +180,7 @@ def cmd_wrist_finished(run):
     )
 
 
-def _reserved_wrist_bytes(path):
+def _reserved_wrist_bytes(path, *, cmd_only=False):
     from caf_vla import ckpt_io as io
 
     used = 0
@@ -189,19 +195,23 @@ def _reserved_wrist_bytes(path):
             size = local.stat().st_size
             if size <= _WRIST_MIN:
                 continue
+            key = local.parent.name.rsplit("_", 1)[-1]
+            meta = root / "meta"
+            ready = meta / f"{key}.ready.json"
+            cmd = path.parent.parent / "cmd_42" / "wrist.npy"
+            if cmd_only:
+                doc = json.loads(ready.read_text(encoding="utf-8"))
+                if not isinstance(doc, dict) or doc.get("src") != str(cmd.resolve()):
+                    continue
             used += size
             if path.parent.name != "motion_42" or local.is_symlink() or local.parent.is_symlink():
                 continue
             if not cmd_wrist_finished(path.parents[3]):
                 continue
-            key = local.parent.name.rsplit("_", 1)[-1]
-            meta = root / "meta"
-            ready = meta / f"{key}.ready.json"
             with io._key_lock(root / ".locks" / f"{key}.lock", nonblocking=True) as acquired:
                 if not acquired or io._has_live_pin(meta, key):
                     continue
                 doc = json.loads(ready.read_text(encoding="utf-8"))
-                cmd = path.parent.parent / "cmd_42" / "wrist.npy"
                 if (not isinstance(doc, dict) or doc.get("key") != key or doc.get("src") != str(cmd.resolve())
                         or doc.get("staged_files") != {"wrist.npy": list(io._stat_sig(local))}):
                     continue
@@ -225,6 +235,15 @@ class WristPool:
 
     @contextmanager
     def use(self, cmd, env, root):
+        if cmd.module == "caf_vla.cache_builder" and "--out_h5" in cmd.args:
+            target = root / cmd.args[cmd.args.index("--out_h5") + 1]
+            if target.parts[-3:] == ("rc24", "motion_42", "wrist.npy"):
+                with self._guard:
+                    if (not self._users and self._path == target.parent.parent / "cmd_42" / "wrist.npy"
+                            and cmd_wrist_finished(target.parents[3])):
+                        self.close()
+                        self._spec = self._prepared = self._backing = self._path = None
+                        self._attempted = False
         if cmd.module != "caf_vla.train_stage2_fast" or "--deepstack_cache_h5" not in cmd.args:
             yield env
             return

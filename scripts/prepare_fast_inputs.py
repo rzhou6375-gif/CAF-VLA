@@ -23,7 +23,7 @@ def prepare(root, tag):
     data = Path(os.environ.get("BASELINE_DATA_DIR") or root / "baselines_data").resolve(strict=True)
     run = root.with_name(f"{root.name}_{tag}") / "baselines_work" / tag
     contract = json.loads((run / "contract.json").read_text(encoding="utf-8"))
-    if not matches_resume_data(contract.get("data_dir"), data, run) or not (run / "packs").is_dir():
+    if not matches_resume_data(contract, data) or not (run / "packs").is_dir():
         raise ValueError("Original offline run and packs are required")
     os.environ.setdefault("CAF_STAGE_CKPT", "auto")
     if os.environ["CAF_STAGE_CKPT"].strip().lower() in ("0", "off", "false", "no"):

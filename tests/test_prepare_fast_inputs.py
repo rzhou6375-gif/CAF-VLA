@@ -485,3 +485,20 @@ def test_already_in_fast_defers_unused_backbone(offline, monkeypatch):
     prep.prepare(root, TAG)
     assert data / prep.QWEN not in seen and data / prep.VLACT not in seen
     assert fit not in seen
+
+
+def test_portable_resume_prepare_is_opt_in(offline, monkeypatch):
+    root, data, path = offline
+    contract = path.parents[3] / "contract.json"
+    doc = dict(data_dir=str(root.parent / "storage" / "inputs"), local_only="True", smoke="False",
+               rc_mode="rc24", rc_action_mode="12d")
+    contract.write_text(json.dumps(doc))
+    monkeypatch.delenv("CAF_ALLOW_RELOCATED_DATA", raising=False)
+    with pytest.raises(ValueError, match="Original offline run"):
+        prep.prepare(root, TAG)
+    monkeypatch.setenv("CAF_ALLOW_RELOCATED_DATA", "1")
+    prep.prepare(root, TAG)
+    assert json.loads(contract.read_text()) == doc
+    contract.write_text(json.dumps(dict(doc, smoke="True")))
+    with pytest.raises(ValueError, match="Original offline run"):
+        prep.prepare(root, TAG)
