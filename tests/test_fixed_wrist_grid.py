@@ -119,3 +119,25 @@ def test_anchor_eval_reuses_mode_only_for_fully_evaluating_policy(initial_mode, 
     torch.testing.assert_close(result["pred_norm_chunks"], torch.zeros(1, 1, 16, 7))
     torch.testing.assert_close(result["c_text"], torch.ones(1, 2))
     torch.testing.assert_close(result["c_vis"], torch.zeros(1, 2))
+
+
+def test_rollout_reuses_only_positions_and_only_within_that_episode():
+    tap = DeepStackWristExtractor(_Visual(), visual_tap="pre_merger").eval()
+    rng = torch.Generator().manual_seed(16)
+    frames = [torch.randint(0, 256, (1, 256, 256, 3), dtype=torch.uint8, generator=rng) for _ in range(3)]
+    expected = [tap(frame) for frame in frames]
+    assert tap.rollout_reader() is tap
+    with torch.inference_mode(), patch.object(tap.visual, "rot_pos_emb", wraps=tap.visual.rot_pos_emb) as pos:
+        reader = tap.rollout_reader()
+        before = torch.get_rng_state()
+        for x, y in zip(frames, expected):
+            torch.testing.assert_close(reader(x), y, rtol=0, atol=0)
+        assert pos.call_count == 1
+        assert torch.equal(before, torch.get_rng_state())
+        reader(torch.cat(frames))
+        assert pos.call_count == 2
+        tap.rollout_reader()(frames[0])
+        assert pos.call_count == 3
+        tap.train()
+        assert tap.rollout_reader() is tap
+        assert tap.visual.training

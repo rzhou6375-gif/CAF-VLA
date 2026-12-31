@@ -3,6 +3,7 @@ import copy
 import inspect
 import math
 from dataclasses import dataclass
+from functools import partial
 from typing import Dict, Literal, Optional, Sequence, Tuple, Union
 import numpy as np
 import torch
@@ -173,12 +174,17 @@ class DeepStackWristExtractor(nn.Module):
             grid_thw[:, 0] = 1
         return (pixel_values, grid_thw)
 
+    def rollout_reader(self):
+        if not torch.is_inference_mode_enabled() or any(m.training for m in self.modules()):
+            return self
+        return partial(self, _rollout_grid={})
+
     @torch.no_grad()
-    def forward(self, img_uint8_bhwc: torch.Tensor) -> torch.Tensor:
+    def forward(self, img_uint8_bhwc: torch.Tensor, *, _rollout_grid=None) -> torch.Tensor:
         pv, grid_thw = self.gpu_patchify_256(img_uint8_bhwc)
         batch_size = grid_thw.shape[0]
         fixed_grid_side = 256 // self.patch_size if batch_size else None
-        return self._forward_from_patches(pv, grid_thw, batch_size, fixed_grid_side)
+        return self._forward_from_patches(pv, grid_thw, batch_size, fixed_grid_side, _rollout_grid)
 
     @torch.no_grad()
     def forward_from_patches(
@@ -188,11 +194,14 @@ class DeepStackWristExtractor(nn.Module):
 
     def _forward_from_patches(
         self, pixel_values: torch.Tensor, grid_thw: torch.Tensor, batch_size: int,
-        fixed_grid_side: Optional[int] = None,
+        fixed_grid_side: Optional[int] = None, rollout_grid=None,
     ) -> torch.Tensor:
         vis = self.visual
         was_training = vis.training
-        vis.eval()
+        if was_training or self.training or not torch.is_inference_mode_enabled():
+            rollout_grid = None
+        if rollout_grid is None:
+            vis.eval()
         try:
             v_dtype = self._vis_dtype()
             v_dev = self._vis_device()
@@ -201,14 +210,18 @@ class DeepStackWristExtractor(nn.Module):
             use_bf16 = pixel_values.is_cuda and v_dtype == torch.bfloat16
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                 hs = vis.patch_embed(pixel_values)
-                pos_embeds = vis.fast_pos_embed_interpolate(grid_thw)
-                hs = hs + pos_embeds
-                rotary_pos_emb = vis.rot_pos_emb(grid_thw)
-                seq_len, _ = hs.size()
-                hs = hs.reshape(seq_len, -1)
-                rotary_pos_emb = rotary_pos_emb.reshape(seq_len, -1)
-                emb = torch.cat((rotary_pos_emb, rotary_pos_emb), dim=-1)
-                position_embeddings = (emb.cos(), emb.sin())
+                key = (fixed_grid_side, batch_size, v_dev, v_dtype)
+                cached = rollout_grid.get(key) if rollout_grid is not None else None
+                if cached is None:
+                    pos_embeds = vis.fast_pos_embed_interpolate(grid_thw)
+                    rotary_pos_emb = vis.rot_pos_emb(grid_thw).reshape(hs.size(0), -1)
+                    emb = torch.cat((rotary_pos_emb, rotary_pos_emb), dim=-1)
+                    position_embeddings = (emb.cos(), emb.sin())
+                    if rollout_grid is not None:
+                        rollout_grid[key] = (pos_embeds, position_embeddings)
+                else:
+                    pos_embeds, position_embeddings = cached
+                hs = (hs + pos_embeds).reshape(hs.size(0), -1)
                 if fixed_grid_side is None:
                     seqlens = torch.repeat_interleave(grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0])
                     cu_seqlens = F.pad(seqlens.cumsum(dim=0, dtype=torch.int32), (1, 0), value=0)
@@ -246,7 +259,8 @@ class DeepStackWristExtractor(nn.Module):
                 merged = vis.deepstack_merger_list[self.deepstack_idx](hs)
             return merged.reshape(batch_size, -1, self.out_dim)
         finally:
-            vis.train(was_training)
+            if rollout_grid is None:
+                vis.train(was_training)
 
 
 def masked_dual_pool_vlm_hidden(

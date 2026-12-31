@@ -1359,6 +1359,7 @@ def test_robocasa_registry_order_and_manual_camera_contract(monkeypatch):
     for offscreen in (True, False):
         kwargs = evaluation._make_eval_env_from_manifest({}, "CloseDrawer", seed=7, offscreen=offscreen).env
         assert kwargs["has_offscreen_renderer"] is offscreen and kwargs["use_camera_obs"] is False
+        assert kwargs["renderer"] == "mujoco" and kwargs["has_renderer"] is False
         assert kwargs["layout_and_style_ids"] == [rc.TEST_LAYOUTS[2]] and kwargs["seed"] == 7
         assert kwargs["controller_configs"] == {"controller": None, "robot": "PandaOmron"}
         assert kwargs["obj_instance_split"] == "B" and kwargs["camera_names"] == list(rc.RC_CAMERAS)

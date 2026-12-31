@@ -626,6 +626,7 @@ def run_single_episode_lockstep(
     if fast_model is not None:
         assert not fast_model.training, "fast_model MUST be in eval() mode during rollout!"
     pred_chunk_norm: Optional[np.ndarray] = None
+    base_chunk = None
     plan_chunk_anchor: Optional[torch.Tensor] = None
     b_chunk_raw: Optional[np.ndarray] = None
     c_text_anchor: Optional[torch.Tensor] = None
@@ -672,6 +673,10 @@ def run_single_episode_lockstep(
     fast_uses_wrist = fast_model is not None and bool(
         getattr(fast_model, "use_wrist_vis", fast_model.mode != "proprio_only")
     )
+    wrist_reader = slow_wrapper.deepstack if fast_uses_wrist else None
+    if wrist_reader is not None and hasattr(wrist_reader, "rollout_reader"):
+        wrist_reader = wrist_reader.rollout_reader()
+    step_indices = torch.arange(spec.exec_horizon, device=device, dtype=torch.long).split(1) if fast_model is not None else ()
     needs_live_vis = fast_uses_wrist and getattr(fast_model, "visual_readout_mode", "live_kv") != "anchor_kv"
     cuda_avail = torch.cuda.is_available() and device.startswith("cuda")
 
@@ -770,6 +775,8 @@ def run_single_episode_lockstep(
                 raise ValueError("Action mode differs from loaded slow policy")
             plan_chunk_anchor = full_plan[None, :, :7]
             pred_chunk_norm = plan_chunk_anchor[0].cpu().numpy()
+            if rc and spec.rc_action_mode == "12d":
+                base_chunk = full_plan[:, 7:].cpu().numpy()
             if not np.isfinite(pred_chunk_norm).all():
                 raise FloatingPointError(
                     f"Non-finite slow plan chunk on {task_name} seed={ep_seed} step={step}!"
@@ -800,7 +807,7 @@ def run_single_episode_lockstep(
                 )
             if fast_uses_wrist:
                 wr_t0 = torch.from_numpy(wr_img[None]).to(device=device)
-                raw_vis0 = slow_wrapper.deepstack(wr_t0)
+                raw_vis0 = wrist_reader(wr_t0)
                 vis_anchor = raw_vis0.to(dtype=torch.bfloat16).float() if cuda_avail else raw_vis0.float()
             else:
                 vis_anchor = None
@@ -809,7 +816,7 @@ def run_single_episode_lockstep(
                 stale_grip_anchor = _encode_grip(cur_grip)
                 stale_rot6d_anchor = st11_raw[3:9].copy()
                 dm_arr = (
-                    np.asarray(dm_realized_list, dtype=np.float32)
+                    np.asarray(dm_realized_list[-4:], dtype=np.float32)
                     if dm_realized_list
                     else np.zeros((0, 6), np.float32)
                 )
@@ -826,14 +833,14 @@ def run_single_episode_lockstep(
         if reference is not None:
             g_cmd_slow = s_g_slow
         g_cmd = g_cmd_slow
-        is_base_drive = bool(rc and spec.rc_action_mode == "12d" and float(full_plan[h, 11]) > 0.0)
+        is_base_drive = bool(base_chunk is not None and float(base_chunk[h, 4]) > 0.0)
         if spec.policy_kind == "spindle":
             if profile_latency and cuda_avail:
                 torch.cuda.synchronize()
             t_f0 = time.perf_counter()
             current = extract_11d_static_state(cur_pos, cur_quat, cur_grip)
             sp_cmd = (
-                np.r_[b_chunk_raw[h], g_cmd_slow, np.clip(full_plan[h, 7:].cpu().numpy(), -1.0, 1.0)]
+                np.r_[b_chunk_raw[h], g_cmd_slow, np.clip(base_chunk[h], -1.0, 1.0)]
                 if (rc and spec.rc_action_mode == "12d")
                 else np.r_[b_chunk_raw[h], g_cmd_slow]
             )
@@ -913,7 +920,7 @@ def run_single_episode_lockstep(
                     else:
                         assert wr_img is not None
                         wr_t = torch.from_numpy(wr_img[None]).to(device=device)
-                        raw_vis = slow_wrapper.deepstack(wr_t)
+                        raw_vis = wrist_reader(wr_t)
                         vis_tok = raw_vis.to(dtype=torch.bfloat16).float() if cuda_avail else raw_vis.float()
                 else:
                     vis_tok = None
@@ -926,7 +933,7 @@ def run_single_episode_lockstep(
                     grip_n = _encode_grip(cur_grip)
                     rot6d_cur = extract_11d_static_state(cur_pos, cur_quat, cur_grip)[3:9]
                     dm_arr = (
-                        np.asarray(dm_realized_list, dtype=np.float32)
+                        np.asarray(dm_realized_list[-4:], dtype=np.float32)
                         if dm_realized_list
                         else np.zeros((0, 6), np.float32)
                     )
@@ -955,7 +962,7 @@ def run_single_episode_lockstep(
                     c_text=c_text_anchor,
                     c_vis=c_vis_anchor,
                     cond_39d=torch.from_numpy(cond_vec[None]).to(device=device, dtype=torch.float32),
-                    step_h=torch.tensor([h], device=device, dtype=torch.long),
+                    step_h=step_indices[h],
                     plan_chunk_norm=plan_chunk_anchor,
                     vis_anchor_tokens=vis_anchor,
                     override_q_value=spec.override_q_value,
@@ -963,7 +970,7 @@ def run_single_episode_lockstep(
                     disable_plan_kv_delta=spec.disable_plan_kv_delta,
                     robot_idx=robot_idx_tensor,
                     override_paired_gain=spec.override_paired_gain,
-                    obs_step_h=torch.tensor([obs_h_val], device=device, dtype=torch.long),
+                    obs_step_h=step_indices[obs_h_val],
                 )
                 if not torch.isfinite(out["r_mix_std"]).all():
                     raise FloatingPointError(
@@ -1048,7 +1055,7 @@ def run_single_episode_lockstep(
                 f"Non-finite 7D control action on {task_name} seed={ep_seed} step={step}: {act_7d}"
             )
         if rc and spec.rc_action_mode == "12d":
-            act_7d = np.concatenate((act_7d, np.clip(full_plan[h, 7:].cpu().numpy(), -1.0, 1.0)))
+            act_7d = np.concatenate((act_7d, np.clip(base_chunk[h], -1.0, 1.0)))
         issued_action = adapt_action(act_7d, spec.rc_action_mode) if rc else act_7d
         action_trace_rows.append(issued_action)
         if record_fail:
@@ -1216,13 +1223,17 @@ def _make_eval_env_from_manifest(
     env_perturb: Optional[dict] = None,
     seed=42,
     purpose: str = "evaluation",
+    defer_offscreen: bool = False,
 ):
     if task_name in RC_HORIZONS:
         if env_perturb:
             raise ValueError("RoboCasa perturbation calibration is unavailable")
-        return LocalRobotEnv(
-            create_eval_env(task_name, seed, image_size=image_size, offscreen=offscreen, purpose=purpose)
+        env = create_eval_env(
+            task_name, seed, image_size=image_size, offscreen=offscreen and not defer_offscreen, purpose=purpose
         )
+        if defer_offscreen and offscreen:
+            env.has_offscreen_renderer = True
+        return LocalRobotEnv(env)
     import copy
     import robosuite
     import mimicgen
@@ -1848,7 +1859,8 @@ def _parallel_eval_worker(job: dict) -> List[dict]:
                         env.close()
                         env = None
                     env = _make_eval_env_from_manifest(
-                        manifest, task_name, max_steps=max_steps, seed=ep_s, env_perturb=spec.env_perturb
+                        manifest, task_name, max_steps=max_steps, seed=ep_s, env_perturb=spec.env_perturb,
+                        defer_offscreen=True,
                     )
                 res = run_single_episode_lockstep(
                     env=env,
@@ -1883,7 +1895,9 @@ def _parallel_eval_worker(job: dict) -> List[dict]:
                 res["actual_action_param_dtype"] = worker_actual_act_dtype
                 res["actual_allow_tf32"] = worker_actual_allow_tf32
                 res["actual_float32_matmul_precision"] = worker_actual_matmul_prec
-                if worker_gl_renderer is None and (not job.get("smoke", False)) and hasattr(env, "sim"):
+                if (worker_gl_renderer is None or task_name in RC_HORIZONS) and (
+                    not job.get("smoke", False)
+                ) and hasattr(env, "sim"):
                     from caf_vla.build_pack import _verify_hardware_renderer
 
                     _, worker_gl_renderer = _verify_hardware_renderer(active_context=True)
@@ -1900,6 +1914,34 @@ def _parallel_eval_worker(job: dict) -> List[dict]:
             if env is not None:
                 env.close()
     return results
+
+
+def _eval_worker_timeout():
+    raw = os.environ.get("CAF_EVAL_WORKER_TIMEOUT_SEC", "").strip()
+    seconds = float(raw or 0)
+    if not np.isfinite(seconds) or seconds < 0:
+        raise ValueError("CAF_EVAL_WORKER_TIMEOUT_SEC must be finite and non-negative")
+    return max(60.0, seconds) if seconds else None
+
+
+def _wait_for_eval_workers(procs, timeout_sec):
+    deadline = None if timeout_sec is None else time.monotonic() + timeout_sec
+    remaining = {wi: (gpu, proc) for wi, gpu, proc in procs}
+    while remaining:
+        failed = []
+        for wi, (gpu, proc) in list(remaining.items()):
+            rc = proc.poll()
+            if rc is not None:
+                remaining.pop(wi)
+                if rc != 0:
+                    failed.append((wi, gpu, rc))
+        if failed:
+            return failed
+        if remaining and deadline is not None and time.monotonic() > deadline:
+            return [(wi, gpu, "timeout") for wi, (gpu, _) in remaining.items()]
+        if remaining:
+            time.sleep(0.5)
+    return []
 
 
 def main() -> None:
@@ -2320,11 +2362,10 @@ def main() -> None:
     else:
         parent_cvd = [x.strip() for x in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if x.strip()]
         nested = []
-        timeout_sec = max(60.0, float(os.environ.get("CAF_EVAL_WORKER_TIMEOUT_SEC", "14400")))
+        timeout_sec = _eval_worker_timeout()
         with tempfile.TemporaryDirectory(prefix="caf_eval_shards_") as tmp_dir:
             procs = []
             out_files = []
-            failed = []
             try:
                 for wi, job in enumerate(jobs):
                     g_logical = int(job["gpu_id"])
@@ -2355,25 +2396,9 @@ def main() -> None:
                     ]
                     procs.append((wi, phys_gpu, subprocess.Popen(cmd, env=w_env)))
                     out_files.append(of)
-                    time.sleep(1.5)
-                deadline = time.monotonic() + timeout_sec
-                remaining = {wi: (phys_gpu, p) for wi, phys_gpu, p in procs}
-                while remaining:
-                    for wi in list(remaining):
-                        phys_gpu, p = remaining[wi]
-                        rc = p.poll()
-                        if rc is not None:
-                            remaining.pop(wi)
-                            if rc != 0:
-                                failed.append((wi, phys_gpu, rc))
-                    if failed:
-                        break
-                    if remaining and time.monotonic() > deadline:
-                        for wi, (phys_gpu, _) in remaining.items():
-                            failed.append((wi, phys_gpu, "timeout"))
-                        break
-                    if remaining:
-                        time.sleep(0.5)
+                    if wi + 1 < len(jobs):
+                        time.sleep(1.5)
+                failed = _wait_for_eval_workers(procs, timeout_sec)
             finally:
                 for _, _, p in procs:
                     if p.poll() is None:

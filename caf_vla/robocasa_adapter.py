@@ -227,6 +227,7 @@ def create_eval_env(
         controller_configs=load_composite_controller_config(controller=None, robot="PandaOmron"),
         has_renderer=False,
         has_offscreen_renderer=offscreen,
+        renderer="mujoco",
         ignore_done=True,
         use_object_obs=True,
         use_camera_obs=False,

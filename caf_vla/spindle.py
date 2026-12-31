@@ -381,7 +381,7 @@ def main():
                     if any(lo <= seed <= hi for lo, hi in SEED_POOLS.values()):
                         raise ValueError("Calibration seed collides with evaluation")
                     env = _make_eval_env_from_manifest(
-                        manifest, task, max_steps=horizon, seed=seed, purpose="calibration"
+                        manifest, task, max_steps=horizon, seed=seed, purpose="calibration", defer_offscreen=True
                     )
                     rows = []
                     try:
@@ -401,7 +401,7 @@ def main():
                             robot_names=tuple(sb["robot_names"]),
                             calibration_rows=rows,
                         )
-                        if (not verified_gl) and (not args.smoke) and hasattr(env, "sim"):
+                        if (not verified_gl or task in RC_HORIZONS) and (not args.smoke) and hasattr(env, "sim"):
                             from caf_vla.build_pack import _verify_hardware_renderer
 
                             _verify_hardware_renderer(active_context=True)
